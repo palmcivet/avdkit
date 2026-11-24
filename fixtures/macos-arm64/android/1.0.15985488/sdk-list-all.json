@@ -1,0 +1,11 @@
+{
+  "command": ["android", "--sdk=<SDK>", "sdk", "list", "--all"],
+  "status": 0,
+  "stdout": "Installed packages:\n  emulator                                                 37.1.11          Android Emulator\n  platform-tools                                           37.0.1           Android SDK Platform-Tools\n  platforms/android-36                                     2.0.0            Android SDK Platform 36\n  system-images/android-36/google_apis_playstore/arm64-v8a 7.0.0            Google Play ARM 64 v8a System Image\n\nAvailable packages:\n  build-tools/36.0.0                                       36.0.0 (+4)      Android SDK Build-Tools 36\n  cmdline-tools/latest                                     19.0.0           Android SDK Command-line Tools (latest)\n  platforms/android-35                                     2.0.0 (+1)       Android SDK Platform 35\n  system-images/android-35/default/arm64-v8a               5.0.0            ARM 64 v8a System Image\n  system-images/android-35/google_apis/arm64-v8a           9.0.0            Google APIs ARM 64 v8a System Image\n  system-images/android-35/google_apis/x86_64              9.0.0            Google APIs Intel x86_64 Atom System Image\n  system-images/android-36/google_apis/arm64-v8a           7.0.0 (+1)       Google APIs ARM 64 v8a System Image\n  system-images/android-36/google_apis/x86_64              7.0.0            Google APIs Intel x86_64 Atom System Image\n",
+  "stderr": "",
+  "captured_at": "2026-09-29",
+  "redactions": [
+    "SDK root replaced with <SDK>",
+    "package list trimmed to representative categories and ABIs"
+  ]
+}

@@ -7,6 +7,17 @@ use std::{
 
 pub mod discovery;
 
+/// Standard license filename for Android SDK packages.
+pub const ANDROID_SDK_LICENSE_ID: &str = "android-sdk-license";
+
+/// Standard SHA-1 hash for `android-sdk-license`.
+pub const ANDROID_SDK_LICENSE_HASH: &str = "24333f8a63b6825ea9c5514f83c2829b004d1fee";
+
+/// Checks whether the standard `android-sdk-license` hash has been accepted in `sdk_root`.
+pub fn android_sdk_license_accepted(sdk_root: &Path) -> bool {
+    license_hash_accepted(sdk_root, ANDROID_SDK_LICENSE_ID, ANDROID_SDK_LICENSE_HASH)
+}
+
 /// Checks one known license hash without depending on command output or prompts.
 ///
 /// Missing, unreadable, or malformed license files are treated as not accepted.
@@ -74,6 +85,14 @@ mod tests {
             "../android-sdk-license",
             "expected-hash"
         ));
+        assert!(!android_sdk_license_accepted(&sdk_root));
+
+        fs::write(
+            licenses.join(ANDROID_SDK_LICENSE_ID),
+            format!("{ANDROID_SDK_LICENSE_HASH}\n"),
+        )
+        .unwrap();
+        assert!(android_sdk_license_accepted(&sdk_root));
 
         fs::remove_dir_all(sdk_root).unwrap();
     }

@@ -9,6 +9,7 @@
 mod backend;
 mod executor;
 mod operation;
+mod packages;
 mod planner;
 mod routing;
 mod runtime;
@@ -21,8 +22,8 @@ pub use model::{
     CpuArchitecture, CreateDeviceDraft, Device, Diagnostic, Envelope, EnvironmentDiagnostic,
     EnvironmentDiagnosticCode, EnvironmentReport, EnvironmentSnapshot, EnvironmentValue, Error,
     ErrorCode, Event, Field, HardwareConfig, Host, KitConfig, LicenseAcceptance, LogStream,
-    ModelError, OperationResult, Package, PackageId, PackageKind, Plan, PlanIntent, PlanKind,
-    PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
+    ModelError, OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan, PlanIntent,
+    PlanKind, PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
     ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, Serial, StartOptions, Timeouts,
     ToolNames, ToolPreference, ToolSource, ToolState, ToolStatus, ValueSource, PRODUCT_NAME,
     SCHEMA_VERSION,
@@ -97,26 +98,94 @@ impl Kit {
         Ok(report.snapshot.installed_packages)
     }
 
-    /// Lists SDK packages available for installation.
-    pub async fn list_available(&self) -> Result<Vec<Package>, Error> {
+    /// Lists SDK packages available for installation in the remote repository.
+    pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, Error> {
         self.require_capability(CapabilityId::PackagesListAvailable)?;
-        Ok(Vec::new())
+        let report = self.read_report()?;
+        debug_assert_eq!(
+            Router.selected(CapabilityId::PackagesListAvailable, &report.snapshot)?,
+            Implementation::AndroidCli
+        );
+        packages::list_available(
+            &report.snapshot,
+            self.config.policy.android_cli_metrics,
+            &filter,
+        )
+        .await
     }
 
     /// Starts an SDK package installation operation.
-    pub fn install(&self, _package: PackageId) -> Operation {
-        match self.require_capability(CapabilityId::PackagesInstall) {
-            Ok(()) => Operation::not_implemented("packages.install"),
-            Err(error) => Operation::failed(error),
+    pub fn install(&self, package: PackageId) -> Operation {
+        if let Err(error) = package.validate() {
+            return Operation::failed(Error::from(error));
         }
+        if let Err(error) = self.require_capability(CapabilityId::PackagesInstall) {
+            return Operation::failed(error);
+        }
+        let snapshot = match self.read_report() {
+            Ok(report) => report.snapshot,
+            Err(error) => return Operation::failed(error),
+        };
+        let policy = self.config.policy.clone();
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(packages::execute_install(
+                package,
+                snapshot,
+                policy,
+                events,
+                cancellation,
+            ))
+        })
     }
 
     /// Starts an SDK package removal operation.
-    pub fn remove(&self, _package: PackageId) -> Operation {
-        match self.require_capability(CapabilityId::PackagesRemove) {
-            Ok(()) => Operation::not_implemented("packages.remove"),
-            Err(error) => Operation::failed(error),
+    pub fn remove(&self, package: PackageId) -> Operation {
+        if let Err(error) = package.validate() {
+            return Operation::failed(Error::from(error));
         }
+        if let Err(error) = self.require_capability(CapabilityId::PackagesRemove) {
+            return Operation::failed(error);
+        }
+        let snapshot = match self.read_report() {
+            Ok(report) => report.snapshot,
+            Err(error) => return Operation::failed(error),
+        };
+        let metrics = self.config.policy.android_cli_metrics;
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(packages::execute_remove(
+                package,
+                snapshot,
+                metrics,
+                events,
+                cancellation,
+            ))
+        })
+    }
+
+    /// Starts an SDK package update operation for one package or all installed packages.
+    pub fn update(&self, package: Option<PackageId>) -> Operation {
+        if let Some(ref id) = package {
+            if let Err(error) = id.validate() {
+                return Operation::failed(Error::from(error));
+            }
+        }
+        if let Err(error) = self.require_capability(CapabilityId::PackagesUpdate) {
+            return Operation::failed(error);
+        }
+        let snapshot = match self.read_report() {
+            Ok(report) => report.snapshot,
+            Err(error) => return Operation::failed(error),
+        };
+        let policy = self.config.policy.clone();
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(packages::execute_update(
+                package,
+                snapshot,
+                policy,
+                events,
+                cancellation,
+            ))
+        })
     }
 
     /// Scans AVD metadata files on the async runtime's blocking pool.
@@ -503,7 +572,13 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_operation_completes() {
-        let operation = kit().install(draft().image);
+        let operation = kit().start(
+            draft().id,
+            StartOptions {
+                cold: true,
+                ..StartOptions::default()
+            },
+        );
         assert!(operation.next_event().await.is_none());
         let error = operation.result().await.unwrap_err();
         assert_eq!(error.code, ErrorCode::CapabilityUnavailable);

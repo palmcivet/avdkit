@@ -8,8 +8,8 @@ use std::{
 
 use model::{
     Diagnostic, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentSnapshot,
-    EnvironmentValue, Error, ErrorCode, Field, Package, PackageId, PackageKind, Reason, ReasonCode,
-    Revision, ToolSource, ToolState, ToolStatus, ValueSource,
+    EnvironmentValue, Error, ErrorCode, Field, Package, PackageId, Reason, ReasonCode, Revision,
+    ToolSource, ToolState, ToolStatus, ValueSource,
 };
 use process::{CommandSpec, Runner};
 
@@ -466,6 +466,18 @@ fn scan_sdk(sdk_root: &Path, names: &model::ToolNames) -> SdkScan {
         &mut scan.packages,
         &mut scan.diagnostics,
     );
+    collect_packages(
+        &sdk_root.join("platforms"),
+        3,
+        &mut scan.packages,
+        &mut scan.diagnostics,
+    );
+    collect_packages(
+        &sdk_root.join("build-tools"),
+        3,
+        &mut scan.packages,
+        &mut scan.diagnostics,
+    );
     scan.packages.sort_by(|left, right| {
         left.id
             .render_semicolon()
@@ -628,60 +640,7 @@ fn infer_package_id(source_properties: &Path) -> Option<PackageId> {
 }
 
 fn package_id(value: &str) -> Option<PackageId> {
-    let segments = value
-        .split([';', '/'])
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    let first = *segments.first()?;
-    let id = match first {
-        "system-images" if segments.len() >= 4 => PackageId {
-            kind: PackageKind::SystemImage,
-            api: Some(
-                segments[1]
-                    .strip_prefix("android-")
-                    .unwrap_or(segments[1])
-                    .into(),
-            ),
-            tag: Some(segments[2].into()),
-            abi: Some(segments[3].into()),
-            qualifier: (segments.len() > 4).then(|| segments[4..].join("/")),
-        },
-        "platforms" => PackageId {
-            kind: PackageKind::Platform,
-            api: segments.get(1).map(|value| (*value).into()),
-            tag: None,
-            abi: None,
-            qualifier: (segments.len() > 2).then(|| segments[2..].join("/")),
-        },
-        "build-tools" => PackageId {
-            kind: PackageKind::BuildTools,
-            api: segments.get(1).map(|value| (*value).into()),
-            tag: None,
-            abi: None,
-            qualifier: (segments.len() > 2).then(|| segments[2..].join("/")),
-        },
-        "emulator" => simple_package(PackageKind::Emulator, &segments),
-        "platform-tools" => simple_package(PackageKind::PlatformTools, &segments),
-        "cmdline-tools" => simple_package(PackageKind::CommandLineTools, &segments),
-        _ => PackageId {
-            kind: PackageKind::Other,
-            api: None,
-            tag: None,
-            abi: None,
-            qualifier: Some(segments.join("/")),
-        },
-    };
-    Some(id)
-}
-
-fn simple_package(kind: PackageKind, segments: &[&str]) -> PackageId {
-    PackageId {
-        kind,
-        api: None,
-        tag: None,
-        abi: None,
-        qualifier: (segments.len() > 1).then(|| segments[1..].join("/")),
-    }
+    PackageId::parse(value).ok()
 }
 
 fn collect_packages(
@@ -758,6 +717,7 @@ fn error_diagnostic(message: &str, error: Error) -> EnvironmentDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::PackageKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(1);

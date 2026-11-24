@@ -357,19 +357,7 @@ fn validate_image(image: &model::PackageId) -> Result<(), Error> {
             "device image must be a system image",
         ));
     }
-    for (value, name) in [
-        (image.api.as_deref(), "API"),
-        (image.tag.as_deref(), "tag"),
-        (image.abi.as_deref(), "ABI"),
-    ] {
-        if !matches!(value, Some(value) if !value.is_empty()) {
-            return Err(Error::new(
-                ErrorCode::InvalidInput,
-                format!("device image {name} is missing"),
-            ));
-        }
-    }
-    Ok(())
+    image.validate().map_err(Error::from)
 }
 
 async fn verify_created_device(
@@ -571,12 +559,12 @@ fn lock_keys(draft: &CreateDeviceDraft) -> Vec<String> {
     keys
 }
 
-struct ProcessWriteLock {
+pub(crate) struct ProcessWriteLock {
     keys: Vec<String>,
 }
 
 impl ProcessWriteLock {
-    fn acquire(keys: Vec<String>) -> Result<Self, Error> {
+    pub(crate) fn acquire(keys: Vec<String>) -> Result<Self, Error> {
         let active = ACTIVE_WRITES.get_or_init(|| Mutex::new(HashSet::new()));
         let mut active = active
             .lock()
@@ -605,12 +593,12 @@ impl Drop for ProcessWriteLock {
     }
 }
 
-struct DirectoryLocks {
+pub(crate) struct DirectoryLocks {
     paths: Vec<PathBuf>,
 }
 
 impl DirectoryLocks {
-    fn acquire(root: &Path, keys: &[String]) -> Result<Self, Error> {
+    pub(crate) fn acquire(root: &Path, keys: &[String]) -> Result<Self, Error> {
         fs::create_dir_all(root).map_err(|error| io_error("create AVD directory", root, error))?;
         let mut locks = Self { paths: Vec::new() };
         for key in keys {

@@ -107,7 +107,7 @@ deserialize_validated_identifier!(Serial);
 deserialize_validated_identifier!(ProfileId);
 
 /// Structured identifier of an Android SDK package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PackageId {
     /// Package category and root directory.
     pub kind: PackageKind,
@@ -119,6 +119,33 @@ pub struct PackageId {
     pub abi: Option<String>,
     /// Remaining package-specific path suffix.
     pub qualifier: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PackageId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            kind: PackageKind,
+            api: Option<String>,
+            tag: Option<String>,
+            abi: Option<String>,
+            qualifier: Option<String>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let id = Self {
+            kind: raw.kind,
+            api: raw.api,
+            tag: raw.tag,
+            abi: raw.abi,
+            qualifier: raw.qualifier,
+        };
+        id.validate().map_err(serde::de::Error::custom)?;
+        Ok(id)
+    }
 }
 
 impl PackageId {
@@ -152,6 +179,144 @@ impl PackageId {
     /// Renders the identifier as an SDK-relative slash path.
     pub fn render_slash(&self) -> String {
         self.segments().join("/")
+    }
+
+    /// Validates that the package identifier contains only safe, non-empty path segments
+    /// and satisfies category-specific field requirements.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        let raw_string = self.render_slash();
+        let segments = self.segments();
+        if segments.is_empty() {
+            return Err(ModelError::EmptyIdentifier);
+        }
+        for segment in &segments {
+            if segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || segment.contains('\\')
+                || segment.contains('*')
+                || segment
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(ModelError::InvalidIdentifier(raw_string));
+            }
+        }
+        match self.kind {
+            PackageKind::SystemImage => {
+                if self.api.as_deref().map_or(true, str::is_empty)
+                    || self.tag.as_deref().map_or(true, str::is_empty)
+                    || self.abi.as_deref().map_or(true, str::is_empty)
+                {
+                    return Err(ModelError::InvalidIdentifier(raw_string));
+                }
+            }
+            PackageKind::Platform | PackageKind::BuildTools => {
+                if self.api.as_deref().map_or(true, str::is_empty) {
+                    return Err(ModelError::InvalidIdentifier(raw_string));
+                }
+            }
+            PackageKind::Other => {
+                if self.qualifier.as_deref().map_or(true, str::is_empty) {
+                    return Err(ModelError::InvalidIdentifier(raw_string));
+                }
+            }
+            PackageKind::Emulator
+            | PackageKind::PlatformTools
+            | PackageKind::CommandLineTools => {}
+        }
+        Ok(())
+    }
+
+    /// Parses a semicolon- or slash-separated SDK package path.
+    pub fn parse(value: &str) -> Result<Self, ModelError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(ModelError::EmptyIdentifier);
+        }
+        if trimmed.contains('\\') || trimmed.contains('*') {
+            return Err(ModelError::InvalidIdentifier(value.into()));
+        }
+        let segments = trimmed
+            .split([';', '/'])
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>();
+        if segments.is_empty()
+            || segments
+                .iter()
+                .any(|segment| *segment == "." || *segment == "..")
+        {
+            return Err(ModelError::InvalidIdentifier(value.into()));
+        }
+        let id = match segments[0] {
+            "system-images" if segments.len() >= 4 => Self {
+                kind: PackageKind::SystemImage,
+                api: Some(
+                    segments[1]
+                        .strip_prefix("android-")
+                        .unwrap_or(segments[1])
+                        .into(),
+                ),
+                tag: Some(segments[2].into()),
+                abi: Some(segments[3].into()),
+                qualifier: (segments.len() > 4).then(|| segments[4..].join("/")),
+            },
+            "system-images" => return Err(ModelError::InvalidIdentifier(value.into())),
+            "platforms" if segments.len() >= 2 => Self {
+                kind: PackageKind::Platform,
+                api: Some(segments[1].into()),
+                tag: None,
+                abi: None,
+                qualifier: (segments.len() > 2).then(|| segments[2..].join("/")),
+            },
+            "platforms" => return Err(ModelError::InvalidIdentifier(value.into())),
+            "build-tools" if segments.len() >= 2 => Self {
+                kind: PackageKind::BuildTools,
+                api: Some(segments[1].into()),
+                tag: None,
+                abi: None,
+                qualifier: (segments.len() > 2).then(|| segments[2..].join("/")),
+            },
+            "build-tools" => return Err(ModelError::InvalidIdentifier(value.into())),
+            "emulator" => Self {
+                kind: PackageKind::Emulator,
+                api: None,
+                tag: None,
+                abi: None,
+                qualifier: (segments.len() > 1).then(|| segments[1..].join("/")),
+            },
+            "platform-tools" => Self {
+                kind: PackageKind::PlatformTools,
+                api: None,
+                tag: None,
+                abi: None,
+                qualifier: (segments.len() > 1).then(|| segments[1..].join("/")),
+            },
+            "cmdline-tools" => Self {
+                kind: PackageKind::CommandLineTools,
+                api: None,
+                tag: None,
+                abi: None,
+                qualifier: (segments.len() > 1).then(|| segments[1..].join("/")),
+            },
+            _ => Self {
+                kind: PackageKind::Other,
+                api: None,
+                tag: None,
+                abi: None,
+                qualifier: Some(segments.join("/")),
+            },
+        };
+        id.validate()?;
+        Ok(id)
+    }
+}
+
+impl FromStr for PackageId {
+    type Err = ModelError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
     }
 }
 
@@ -281,6 +446,21 @@ impl PartialOrd for Revision {
     }
 }
 
+impl fmt::Display for Revision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, component) in self.components.iter().enumerate() {
+            if index > 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{component}")?;
+        }
+        if let Some(suffix) = &self.suffix {
+            write!(f, "-{suffix}")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +509,28 @@ mod tests {
         assert_eq!(revision.components, [37, 1]);
         assert_eq!(revision.suffix, None);
         assert!(serde_json::from_str::<Revision>(r#"{"components":[],"suffix":null}"#).is_err());
+    }
+
+    #[test]
+    fn package_id_parses_and_validates_paths() {
+        let sys_img =
+            PackageId::parse("system-images/android-36/google_apis_playstore/arm64-v8a").unwrap();
+        assert_eq!(sys_img.kind, PackageKind::SystemImage);
+        assert_eq!(sys_img.api.as_deref(), Some("36"));
+        assert_eq!(sys_img.tag.as_deref(), Some("google_apis_playstore"));
+        assert_eq!(sys_img.abi.as_deref(), Some("arm64-v8a"));
+
+        let platform = PackageId::parse("platforms;android-35").unwrap();
+        assert_eq!(platform.kind, PackageKind::Platform);
+        assert_eq!(platform.api.as_deref(), Some("android-35"));
+
+        assert!(PackageId::parse("").is_err());
+        assert!(PackageId::parse("system-images/android-36").is_err());
+        assert!(PackageId::parse("system-images/../android-36/google_apis/arm64-v8a").is_err());
+        assert!(PackageId::parse("system-images/*").is_err());
+        assert!(serde_json::from_str::<PackageId>(
+            r#"{"kind":"system_image","api":null,"tag":"google_apis","abi":"arm64-v8a","qualifier":null}"#
+        )
+        .is_err());
     }
 }

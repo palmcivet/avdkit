@@ -245,6 +245,20 @@ pub struct Package {
     pub installed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PackageFilter {
+    pub kind: Option<PackageKind>,
+    pub api: Option<String>,
+    pub tag: Option<String>,
+    pub abi: Option<String>,
+    pub all_abis: bool,
+}
+
+#[uniffi::export]
+pub fn default_package_filter() -> PackageFilter {
+    PackageFilter::from(core::PackageFilter::default())
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ToolStatus {
     pub name: String,
@@ -405,6 +419,7 @@ pub enum Event {
 pub enum OperationResult {
     PackageInstalled { package: PackageId },
     PackageRemoved { package: PackageId },
+    PackagesUpdated { package: Option<PackageId> },
     DeviceDeleted { id: String },
     DeviceStarted { instance: RunningInstance },
     DeviceStopped { id: String },
@@ -493,9 +508,9 @@ impl Kit {
             .map_err(BindingError::from)
     }
 
-    pub async fn list_available(&self) -> Result<Vec<Package>, BindingError> {
+    pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, BindingError> {
         self.inner
-            .list_available()
+            .list_available(filter.into())
             .await
             .map(|values| values.into_iter().map(Package::from).collect())
             .map_err(BindingError::from)
@@ -546,6 +561,10 @@ impl Kit {
 
     pub async fn remove(&self, package: PackageId) -> Arc<Operation> {
         Operation::new(self.inner.remove(package.into()))
+    }
+
+    pub async fn update(&self, package: Option<PackageId>) -> Arc<Operation> {
+        Operation::new(self.inner.update(package.map(core::PackageId::from)))
     }
 
     pub async fn delete_device(&self, id: String) -> Result<Arc<Operation>, BindingError> {
@@ -704,22 +723,10 @@ fn u32_field(value: core::Field<u32>) -> U32Field {
 
 fn revision_field(value: core::Field<core::Revision>) -> StringField {
     match value {
-        core::Field::Present { value } => {
-            let mut rendered = value
-                .components
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(".");
-            if let Some(suffix) = value.suffix {
-                rendered.push('-');
-                rendered.push_str(&suffix);
-            }
-            StringField {
-                state: FieldState::Present,
-                value: Some(rendered),
-            }
-        }
+        core::Field::Present { value } => StringField {
+            state: FieldState::Present,
+            value: Some(value.to_string()),
+        },
         core::Field::Unavailable => StringField {
             state: FieldState::Unavailable,
             value: None,
@@ -971,6 +978,30 @@ impl From<core::Package> for Package {
     }
 }
 
+impl From<core::PackageFilter> for PackageFilter {
+    fn from(value: core::PackageFilter) -> Self {
+        Self {
+            kind: value.kind.map(PackageKind::from),
+            api: value.api,
+            tag: value.tag,
+            abi: value.abi,
+            all_abis: value.all_abis,
+        }
+    }
+}
+
+impl From<PackageFilter> for core::PackageFilter {
+    fn from(value: PackageFilter) -> Self {
+        Self {
+            kind: value.kind.map(core::PackageKind::from),
+            api: value.api,
+            tag: value.tag,
+            abi: value.abi,
+            all_abis: value.all_abis,
+        }
+    }
+}
+
 impl From<core::ToolStatus> for ToolStatus {
     fn from(value: core::ToolStatus) -> Self {
         Self {
@@ -1205,6 +1236,9 @@ impl From<core::OperationResult> for OperationResult {
             },
             core::OperationResult::PackageRemoved { package } => Self::PackageRemoved {
                 package: package.into(),
+            },
+            core::OperationResult::PackagesUpdated { package } => Self::PackagesUpdated {
+                package: package.map(PackageId::from),
             },
             core::OperationResult::DeviceDeleted { id } => {
                 Self::DeviceDeleted { id: id.to_string() }

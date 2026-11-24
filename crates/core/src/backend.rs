@@ -9,6 +9,7 @@ use model::{EnvironmentSnapshot, Error, ErrorCode, ToolState};
 use process::{CancellationToken, CommandSpec, Runner};
 
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PACKAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -25,6 +26,25 @@ pub(crate) trait Backend: Send + Sync {
         cancellation: &'a CancellationToken,
         timeout: Duration,
     ) -> BoxFuture<'a, Result<process::Output, Error>>;
+
+    fn execute_streaming<'a>(
+        &'a self,
+        invocation: drivers::Invocation,
+        cancellation: &'a CancellationToken,
+        timeout: Duration,
+        observer: process::StreamObserver,
+    ) -> BoxFuture<'a, Result<process::Output, Error>> {
+        Box::pin(async move {
+            let output = self.execute(invocation, cancellation, timeout).await?;
+            for line in output.stdout.lines() {
+                observer(model::LogStream::Stdout, line);
+            }
+            for line in output.stderr.lines() {
+                observer(model::LogStream::Stderr, line);
+            }
+            Ok(output)
+        })
+    }
 
     fn spawn_detached(
         &self,
@@ -74,6 +94,21 @@ impl Backend for RealBackend {
             invocation.command(),
             timeout,
             cancellation,
+        ))
+    }
+
+    fn execute_streaming<'a>(
+        &'a self,
+        invocation: drivers::Invocation,
+        cancellation: &'a CancellationToken,
+        timeout: Duration,
+        observer: process::StreamObserver,
+    ) -> BoxFuture<'a, Result<process::Output, Error>> {
+        Box::pin(self.runner.run_streaming_with_timeout(
+            invocation.command(),
+            timeout,
+            cancellation,
+            observer,
         ))
     }
 

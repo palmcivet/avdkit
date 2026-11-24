@@ -4,11 +4,19 @@ use std::{
     collections::BTreeMap,
     fs::OpenOptions,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use model::{Error, ErrorCode};
-use tokio::{io::AsyncWriteExt, process::Command, sync::watch, time::sleep};
+use model::{Error, ErrorCode, LogStream};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::watch,
+    time::sleep,
+};
+
+pub type StreamObserver = Arc<dyn Fn(LogStream, &str) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 pub struct CommandSpec {
@@ -152,7 +160,7 @@ impl Runner {
         spec: CommandSpec,
         duration: Duration,
     ) -> Result<Output, Error> {
-        self.run_controlled(spec, duration, None).await
+        self.run_controlled(spec, duration, None, None).await
     }
 
     pub async fn run_cancellable_with_timeout(
@@ -161,7 +169,28 @@ impl Runner {
         duration: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Output, Error> {
-        self.run_controlled(spec, duration, Some(cancellation))
+        self.run_controlled(spec, duration, Some(cancellation), None)
+            .await
+    }
+
+    pub async fn run_streaming(
+        &self,
+        spec: CommandSpec,
+        cancellation: &CancellationToken,
+        observer: StreamObserver,
+    ) -> Result<Output, Error> {
+        self.run_streaming_with_timeout(spec, self.default_timeout, cancellation, observer)
+            .await
+    }
+
+    pub async fn run_streaming_with_timeout(
+        &self,
+        spec: CommandSpec,
+        duration: Duration,
+        cancellation: &CancellationToken,
+        observer: StreamObserver,
+    ) -> Result<Output, Error> {
+        self.run_controlled(spec, duration, Some(cancellation), Some(observer))
             .await
     }
 
@@ -170,6 +199,7 @@ impl Runner {
         spec: CommandSpec,
         duration: Duration,
         cancellation: Option<&CancellationToken>,
+        observer: Option<StreamObserver>,
     ) -> Result<Output, Error> {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(cancelled_error());
@@ -206,18 +236,42 @@ impl Runner {
             }
         }
 
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "missing child stdout pipe"))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "missing child stderr pipe"))?;
+
+        let collect = async {
+            let stdout_observer = observer.clone();
+            let stderr_observer = observer;
+            let (status, stdout, stderr) = tokio::try_join!(
+                async { child.wait().await.map_err(wait_error) },
+                read_stream(stdout_pipe, LogStream::Stdout, stdout_observer),
+                read_stream(stderr_pipe, LogStream::Stderr, stderr_observer),
+            )?;
+            Ok::<Output, Error>(Output {
+                status: status.code(),
+                stdout,
+                stderr,
+            })
+        };
+
         let result = if let Some(cancellation) = cancellation {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(cancelled_error()),
                 _ = sleep(duration) => Err(timeout_error(duration)),
-                result = child.wait_with_output() => result.map_err(wait_error),
+                result = collect => result,
             }
         } else {
             tokio::select! {
                 biased;
                 _ = sleep(duration) => Err(timeout_error(duration)),
-                result = child.wait_with_output() => result.map_err(wait_error),
+                result = collect => result,
             }
         };
 
@@ -226,15 +280,54 @@ impl Runner {
                 if let Some(group) = &mut process_group {
                     group.disarm();
                 }
-                Ok(Output {
-                    status: output.status.code(),
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                })
+                Ok(output)
             }
             Err(error) => Err(error),
         }
     }
+}
+
+async fn read_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    stream: LogStream,
+    observer: Option<StreamObserver>,
+) -> Result<String, Error> {
+    let mut full = Vec::new();
+    let mut pending = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let count = reader.read(&mut chunk).await.map_err(wait_error)?;
+        if count == 0 {
+            break;
+        }
+        let slice = &chunk[..count];
+        full.extend_from_slice(slice);
+        if let Some(observer) = &observer {
+            for &byte in slice {
+                if byte == b'\n' || byte == b'\r' {
+                    emit_pending_segment(&mut pending, stream, observer);
+                } else {
+                    pending.push(byte);
+                }
+            }
+        }
+    }
+    if let Some(observer) = &observer {
+        emit_pending_segment(&mut pending, stream, observer);
+    }
+    Ok(String::from_utf8_lossy(&full).into_owned())
+}
+
+fn emit_pending_segment(pending: &mut Vec<u8>, stream: LogStream, observer: &StreamObserver) {
+    if pending.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(pending);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        observer(stream, trimmed);
+    }
+    pending.clear();
 }
 
 fn spawn_error(error: std::io::Error) -> Error {
@@ -298,9 +391,44 @@ mod tests {
                 println!("helper stdout");
                 eprintln!("helper stderr");
             }
+            Ok("stream") => {
+                use std::io::Write;
+                print!("step 1\rstep 2\n");
+                std::io::stdout().flush().unwrap();
+                eprintln!("warn 1");
+            }
             Ok("sleep") => thread::sleep(Duration::from_secs(120)),
             _ => {}
         }
+    }
+
+    #[tokio::test]
+    async fn streams_output_segments_and_retains_full_output() {
+        let observed = Arc::new( std::sync::Mutex::new(Vec::<(LogStream, String)>::new()));
+        let observed_for_cb = Arc::clone(&observed);
+        let cancellation = CancellationToken::new();
+        let output = Runner::default()
+            .run_streaming(
+                helper_spec("stream"),
+                &cancellation,
+                Arc::new(move |stream, line| {
+                    observed_for_cb.lock().unwrap().push((stream, line.into()));
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.status, Some(0));
+        assert!(output.stdout.contains("step 1\rstep 2"));
+        let lines = observed.lock().unwrap();
+        assert!(lines
+            .iter()
+            .any(|(stream, line)| *stream == LogStream::Stdout && line == "step 1"));
+        assert!(lines
+            .iter()
+            .any(|(stream, line)| *stream == LogStream::Stdout && line == "step 2"));
+        assert!(lines
+            .iter()
+            .any(|(stream, line)| *stream == LogStream::Stderr && line == "warn 1"));
     }
 
     #[tokio::test]

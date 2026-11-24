@@ -1,6 +1,6 @@
 use std::{path::PathBuf, str::FromStr};
 
-use model::{Diagnostic, Error, ErrorCode, ProfileId, Revision};
+use model::{Diagnostic, Error, ErrorCode, Field, Package, PackageId, ProfileId, Revision};
 use process::Output;
 
 use crate::NormalizedOutput;
@@ -61,6 +61,91 @@ pub fn parse_profiles(output: &Output) -> Result<Vec<ProfileId>, Error> {
         .collect()
 }
 
+pub fn parse_sdk_list(output: &Output) -> Result<Vec<Package>, Error> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Installed,
+        Available,
+    }
+
+    let normalized = NormalizedOutput::from(output);
+    reject_known_error(output, &normalized)?;
+    if normalized.status != Some(0) {
+        return Err(unrecognized(output, "Android CLI sdk list command failed"));
+    }
+
+    let mut section = Section::None;
+    let mut saw_available_section = false;
+    let mut available = Vec::new();
+
+    for line in &normalized.stdout {
+        if line == "Installed packages:" {
+            section = Section::Installed;
+            continue;
+        }
+        if line == "Available packages:" {
+            section = Section::Available;
+            saw_available_section = true;
+            continue;
+        }
+        if line.starts_with("(no installed packages") || line.starts_with("(no available packages")
+        {
+            continue;
+        }
+        match section {
+            Section::None => {
+                return Err(unrecognized(
+                    output,
+                    "Android CLI sdk list output has unexpected header",
+                ));
+            }
+            Section::Installed => {
+                let _ = parse_sdk_list_line(output, line, true)?;
+            }
+            Section::Available => {
+                available.push(parse_sdk_list_line(output, line, false)?);
+            }
+        }
+    }
+
+    if !saw_available_section {
+        return Err(unrecognized(
+            output,
+            "Android CLI sdk list output is missing available packages section",
+        ));
+    }
+
+    Ok(available)
+}
+
+fn parse_sdk_list_line(output: &Output, line: &str, installed: bool) -> Result<Package, Error> {
+    let mut tokens = line.split_whitespace();
+    let Some(path_token) = tokens.next() else {
+        return Err(unrecognized(output, "Android CLI sdk list line is empty"));
+    };
+    let Some(version_token) = tokens.next() else {
+        return Err(unrecognized(
+            output,
+            "Android CLI sdk list line is missing version",
+        ));
+    };
+    let id = PackageId::parse(path_token)
+        .map_err(|_| unrecognized(output, "Android CLI package identifier is invalid"))?;
+    let revision = if version_token.eq_ignore_ascii_case("unknown") {
+        Field::Unavailable
+    } else {
+        let rev = Revision::from_str(version_token)
+            .map_err(|_| unrecognized(output, "Android CLI package revision is invalid"))?;
+        Field::present(rev)
+    };
+    Ok(Package {
+        id,
+        revision,
+        installed,
+    })
+}
+
 pub fn check_known_errors(output: &Output) -> Result<(), Error> {
     let normalized = NormalizedOutput::from(output);
     reject_known_error(output, &normalized)
@@ -96,8 +181,25 @@ fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<
                 ErrorCode::NameConflict,
                 "Android virtual device already exists",
             ))
-        } else if line.starts_with("Package ") && line.ends_with(" not found.") {
+        } else if (line.starts_with("Package ") && line.ends_with(" not found."))
+            || line == "None of the specified packages were found."
+        {
             Some((ErrorCode::PackageNotFound, "Android SDK package not found"))
+        } else if line.contains("No remote reference found") {
+            Some((
+                ErrorCode::PreconditionFailed,
+                "Android SDK remote repository index is unavailable",
+            ))
+        } else if line.contains("The requested update includes a downgrade") {
+            Some((
+                ErrorCode::PreconditionFailed,
+                "Android SDK package update requires --force to downgrade",
+            ))
+        } else if line.starts_with("Checksum verification failed") {
+            Some((
+                ErrorCode::Internal,
+                "Android SDK package checksum verification failed",
+            ))
         } else {
             None
         };
@@ -196,6 +298,37 @@ mod tests {
         assert_eq!(
             parse_version(&output).unwrap_err().code,
             ErrorCode::PreconditionFailed
+        );
+    }
+
+    #[test]
+    fn replays_recorded_sdk_list_output() {
+        let output = Fixture::load(include_str!(
+            "../../../fixtures/macos-arm64/android/1.0.15985488/sdk-list-all.json"
+        ))
+        .output();
+        let packages = parse_sdk_list(&output).unwrap();
+        assert_eq!(packages.len(), 8);
+        assert!(packages.iter().all(|package| !package.installed));
+        let image = packages
+            .iter()
+            .find(|pkg| {
+                pkg.id.render_slash() == "system-images/android-36/google_apis/arm64-v8a"
+            })
+            .unwrap();
+        assert_eq!(image.revision.as_value().unwrap().components, [7]);
+    }
+
+    #[test]
+    fn rejects_sdk_list_without_available_section() {
+        let output = Output {
+            status: Some(0),
+            stdout: "Installed packages:\n  emulator  37.1.11  Android Emulator\n".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            parse_sdk_list(&output).unwrap_err().code,
+            ErrorCode::ToolOutputUnrecognized
         );
     }
 }

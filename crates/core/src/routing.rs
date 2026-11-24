@@ -72,7 +72,7 @@ impl Router {
             Id::PackagesListAvailable
             | Id::PackagesInstall
             | Id::PackagesRemove
-            | Id::PackagesUpdate => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], false),
+            | Id::PackagesUpdate => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
             Id::DevicesList | Id::DevicesGet => (vec![candidate(Impl::AvdFiles, &[])], true),
             Id::DevicesProfiles => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
             Id::DevicesPlanCreate => (
@@ -330,6 +330,23 @@ mod tests {
             implementations(CapabilityId::PackagesListInstalled),
             [Implementation::InstalledSdkFiles]
         );
+        for id in [
+            CapabilityId::PackagesListAvailable,
+            CapabilityId::PackagesInstall,
+            CapabilityId::PackagesRemove,
+            CapabilityId::PackagesUpdate,
+        ] {
+            assert_eq!(implementations(id), [Implementation::AndroidCli]);
+            assert!(matches!(
+                state(&snapshot(&["android"]), id),
+                CapabilityState::Available { implementation } if implementation == "android_cli"
+            ));
+            assert!(matches!(
+                state(&snapshot(&[]), id),
+                CapabilityState::Unavailable { reasons }
+                    if reasons.iter().any(|reason| reason.code == ReasonCode::ToolNotFound)
+            ));
+        }
     }
 
     #[test]

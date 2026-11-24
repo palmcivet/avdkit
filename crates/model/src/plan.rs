@@ -102,6 +102,11 @@ pub enum OperationResult {
         /// Removed package.
         package: PackageId,
     },
+    /// One or all installed SDK packages were updated.
+    PackagesUpdated {
+        /// Specific package requested for update, or `None` when updating all packages.
+        package: Option<PackageId>,
+    },
     /// An AVD was deleted.
     DeviceDeleted {
         /// Deleted AVD identifier.

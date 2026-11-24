@@ -38,7 +38,8 @@ pub use config::{
     AndroidCliMetrics, KitConfig, LicenseAcceptance, Policy, Timeouts, ToolPreference,
 };
 pub use device::{
-    BootStatus, Device, HardwareConfig, Package, Profile, RunningInstance, StartOptions,
+    BootStatus, Device, HardwareConfig, Package, PackageFilter, Profile, RunningInstance,
+    StartOptions,
 };
 pub use envelope::{Envelope, SCHEMA_VERSION};
 pub use environment::{

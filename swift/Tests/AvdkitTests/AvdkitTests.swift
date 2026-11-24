@@ -14,7 +14,7 @@ func rejectedOperationHasNoEventsAndAFinalError() async throws {
     let kit = try Kit(config: defaultKitConfig())
     let package = PackageId(
         kind: .systemImage,
-        api: "999",
+        api: nil,
         tag: "google_apis",
         abi: "arm64-v8a",
         qualifier: nil
@@ -27,7 +27,7 @@ func rejectedOperationHasNoEventsAndAFinalError() async throws {
     #expect(events.isEmpty)
     do {
         _ = try await operation.value()
-        Issue.record("unsupported installation should fail")
+        Issue.record("invalid package installation should fail")
     } catch {
         // The generated BindingError is the expected final value.
     }

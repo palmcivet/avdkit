@@ -1,0 +1,914 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use model::{
+    AndroidCliMetrics, EnvironmentSnapshot, Error, ErrorCode, Event, LicenseAcceptance,
+    OperationResult, Package, PackageFilter, PackageId, Policy,
+};
+use process::CancellationToken;
+use tokio::{sync::mpsc, time::sleep};
+
+use crate::{
+    backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT, PACKAGE_TIMEOUT},
+    executor::{DirectoryLocks, ProcessWriteLock},
+};
+
+const PACKAGE_LOCK_KEY: &str = "sdk_packages";
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+pub(crate) async fn list_available(
+    snapshot: &EnvironmentSnapshot,
+    metrics: AndroidCliMetrics,
+    filter: &PackageFilter,
+) -> Result<Vec<Package>, Error> {
+    list_available_with_backend(snapshot, metrics, filter, &RealBackend::new()).await
+}
+
+async fn list_available_with_backend(
+    snapshot: &EnvironmentSnapshot,
+    metrics: AndroidCliMetrics,
+    filter: &PackageFilter,
+    backend: &dyn Backend,
+) -> Result<Vec<Package>, Error> {
+    let android = tool_path(snapshot, &snapshot.tool_names.android)?;
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let invocation = drivers::Invocation::android(
+        android,
+        &snapshot.paths.sdk_root,
+        metrics,
+        ["sdk".into(), "list".into(), "--all".into()],
+    )
+    .with_environment(&environment);
+    let cancellation = CancellationToken::new();
+    let output = backend
+        .execute(invocation, &cancellation, COMMAND_TIMEOUT)
+        .await?;
+    let packages = drivers::android::parse_sdk_list(&output)?;
+    let host_abi = snapshot.host.android_abi.as_value().map(String::as_str);
+    Ok(packages
+        .into_iter()
+        .filter(|package| filter.matches(&package.id, host_abi))
+        .collect())
+}
+
+pub(crate) async fn execute_install(
+    package: PackageId,
+    snapshot: EnvironmentSnapshot,
+    policy: Policy,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_install_with_backend(
+        package,
+        snapshot,
+        policy,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+pub(crate) async fn execute_remove(
+    package: PackageId,
+    snapshot: EnvironmentSnapshot,
+    metrics: AndroidCliMetrics,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_remove_with_backend(
+        package,
+        snapshot,
+        metrics,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+pub(crate) async fn execute_update(
+    package: Option<PackageId>,
+    snapshot: EnvironmentSnapshot,
+    policy: Policy,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_update_with_backend(
+        package,
+        snapshot,
+        policy,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+struct PackageOperationGuard {
+    android: PathBuf,
+    _process_lock: ProcessWriteLock,
+    _directory_locks: DirectoryLocks,
+}
+
+async fn acquire_package_guard(
+    snapshot: &EnvironmentSnapshot,
+    license_policy: Option<LicenseAcceptance>,
+    cancellation: &CancellationToken,
+) -> Result<PackageOperationGuard, Error> {
+    check_cancelled(cancellation)?;
+    let process_lock = ProcessWriteLock::acquire(vec![PACKAGE_LOCK_KEY.into()])?;
+    let android = tool_path(snapshot, &snapshot.tool_names.android)?;
+    if let Some(policy) = license_policy {
+        require_license_accepted(&snapshot.paths.sdk_root, policy)?;
+    }
+    let directory_locks = blocking({
+        let root = snapshot.paths.sdk_root.clone();
+        move || DirectoryLocks::acquire(&root, &[PACKAGE_LOCK_KEY.into()])
+    })
+    .await?;
+    check_cancelled(cancellation)?;
+    Ok(PackageOperationGuard {
+        android,
+        _process_lock: process_lock,
+        _directory_locks: directory_locks,
+    })
+}
+
+async fn execute_install_with_backend(
+    package: PackageId,
+    snapshot: EnvironmentSnapshot,
+    policy: Policy,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    package.validate().map_err(Error::from)?;
+    let guard =
+        acquire_package_guard(&snapshot, Some(policy.license_acceptance), &cancellation).await?;
+
+    let package_path = package.render_slash();
+    start_step(
+        &events,
+        "install",
+        &format!("install SDK package {package_path}"),
+    );
+
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let invocation = drivers::Invocation::android(
+        guard.android.clone(),
+        &snapshot.paths.sdk_root,
+        policy.android_cli_metrics,
+        ["sdk".into(), "install".into(), package_path.clone()],
+    )
+    .with_environment(&environment);
+
+    let output = run_with_progress(
+        backend.as_ref(),
+        invocation,
+        &snapshot.paths.sdk_root,
+        &events,
+        &cancellation,
+    )
+    .await
+    .map_err(|error| failed(error, "install"))?;
+
+    drivers::android::require_success(&output, "Android CLI failed to install the SDK package")
+        .map_err(|error| failed(error, "install"))?;
+
+    let installed_on_disk = blocking({
+        let dir = snapshot.paths.sdk_root.join(&package_path);
+        move || Ok(dir.is_dir())
+    })
+    .await
+    .map_err(|error| failed(error, "install"))?;
+    if !installed_on_disk {
+        return Err(failed(
+            Error::new(
+                ErrorCode::Internal,
+                format!("SDK package {package_path} was not materialized on disk after install"),
+            ),
+            "install",
+        ));
+    }
+
+    let _ = events.send(Event::Progress { ratio: Some(1.0) });
+    finish_step(&events, "install", "SDK package installed");
+    drop(guard);
+    Ok(OperationResult::PackageInstalled { package })
+}
+
+async fn execute_remove_with_backend(
+    package: PackageId,
+    snapshot: EnvironmentSnapshot,
+    metrics: AndroidCliMetrics,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    package.validate().map_err(Error::from)?;
+    let guard = acquire_package_guard(&snapshot, None, &cancellation).await?;
+
+    let package_path = package.render_slash();
+    start_step(
+        &events,
+        "remove",
+        &format!("remove SDK package {package_path}"),
+    );
+
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let invocation = drivers::Invocation::android(
+        guard.android.clone(),
+        &snapshot.paths.sdk_root,
+        metrics,
+        ["sdk".into(), "remove".into(), package_path.clone()],
+    )
+    .with_environment(&environment);
+
+    let observer = log_observer(&events, None, None);
+    let output = backend
+        .execute_streaming(invocation, &cancellation, PACKAGE_TIMEOUT, observer)
+        .await
+        .map_err(|error| failed(error, "remove"))?;
+
+    drivers::android::require_success(&output, "Android CLI failed to remove the SDK package")
+        .map_err(|error| failed(error, "remove"))?;
+
+    let remains = blocking({
+        let sdk_root = snapshot.paths.sdk_root.clone();
+        let package = package.clone();
+        move || {
+            cleanup_empty_package_parents(&sdk_root, &package);
+            Ok(sdk_root.join(package.render_slash()).exists())
+        }
+    })
+    .await
+    .map_err(|error| failed(error, "remove"))?;
+    if remains {
+        return Err(failed(
+            Error::new(
+                ErrorCode::Internal,
+                format!("SDK package {package_path} remained on disk after removal"),
+            ),
+            "remove",
+        ));
+    }
+
+    finish_step(&events, "remove", "SDK package removed");
+    drop(guard);
+    Ok(OperationResult::PackageRemoved { package })
+}
+
+async fn execute_update_with_backend(
+    package: Option<PackageId>,
+    snapshot: EnvironmentSnapshot,
+    policy: Policy,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    if let Some(package) = &package {
+        package.validate().map_err(Error::from)?;
+    }
+    let guard =
+        acquire_package_guard(&snapshot, Some(policy.license_acceptance), &cancellation).await?;
+
+    let description = match &package {
+        Some(id) => format!("update SDK package {}", id.render_slash()),
+        None => "update installed SDK packages".into(),
+    };
+    start_step(&events, "update", &description);
+
+    let mut args = vec!["sdk".to_owned(), "update".to_owned()];
+    if let Some(id) = &package {
+        args.push(id.render_slash());
+    }
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let invocation = drivers::Invocation::android(
+        guard.android.clone(),
+        &snapshot.paths.sdk_root,
+        policy.android_cli_metrics,
+        args,
+    )
+    .with_environment(&environment);
+
+    let output = run_with_progress(
+        backend.as_ref(),
+        invocation,
+        &snapshot.paths.sdk_root,
+        &events,
+        &cancellation,
+    )
+    .await
+    .map_err(|error| failed(error, "update"))?;
+
+    drivers::android::require_success(&output, "Android CLI failed to update SDK packages")
+        .map_err(|error| failed(error, "update"))?;
+
+    let _ = events.send(Event::Progress { ratio: Some(1.0) });
+    finish_step(&events, "update", "SDK packages updated");
+    drop(guard);
+    Ok(OperationResult::PackagesUpdated { package })
+}
+
+fn require_license_accepted(sdk_root: &Path, policy: LicenseAcceptance) -> Result<(), Error> {
+    match policy {
+        LicenseAcceptance::Never => {
+            if ::environment::android_sdk_license_accepted(sdk_root) {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorCode::PreconditionFailed,
+                    format!(
+                        "Android SDK license {} has not been accepted",
+                        ::environment::ANDROID_SDK_LICENSE_ID
+                    ),
+                ))
+            }
+        }
+        LicenseAcceptance::Allow => Ok(()),
+    }
+}
+
+async fn run_with_progress(
+    backend: &dyn Backend,
+    invocation: drivers::Invocation,
+    sdk_root: &Path,
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+) -> Result<process::Output, Error> {
+    let last_ratio = Arc::new(Mutex::new(None::<Option<f64>>));
+    let monitor_stop = CancellationToken::new();
+    let monitor_handle = {
+        let sdk_root = sdk_root.to_path_buf();
+        let events = events.clone();
+        let last_ratio = Arc::clone(&last_ratio);
+        let monitor_stop = monitor_stop.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(progress) = probe_part_progress(&sdk_root) {
+                    emit_progress_if_changed(&events, &last_ratio, progress);
+                }
+                tokio::select! {
+                    _ = monitor_stop.cancelled() => break,
+                    _ = sleep(PROGRESS_POLL_INTERVAL) => {}
+                }
+            }
+        })
+    };
+
+    let observer = log_observer(
+        events,
+        Some(sdk_root.to_path_buf()),
+        Some(Arc::clone(&last_ratio)),
+    );
+    let result = backend
+        .execute_streaming(invocation, cancellation, PACKAGE_TIMEOUT, observer)
+        .await;
+    monitor_stop.cancel();
+    let _ = monitor_handle.await;
+
+    if let Err(ref error) = result {
+        if matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout) {
+            cleanup_part_files(sdk_root);
+        }
+    }
+    result
+}
+
+fn log_observer(
+    events: &mpsc::UnboundedSender<Event>,
+    sdk_root: Option<PathBuf>,
+    last_ratio: Option<Arc<Mutex<Option<Option<f64>>>>>,
+) -> process::StreamObserver {
+    let events = events.clone();
+    Arc::new(move |stream, line| {
+        let _ = events.send(Event::Log {
+            stream,
+            line: line.into(),
+        });
+        if let (Some(sdk_root), Some(last_ratio)) = (&sdk_root, &last_ratio) {
+            if let Some(progress) = probe_part_progress(sdk_root) {
+                emit_progress_if_changed(&events, last_ratio, progress);
+            } else if line.contains("https://") || line.contains("http://") {
+                emit_progress_if_changed(&events, last_ratio, None);
+            }
+        }
+    })
+}
+
+fn emit_progress_if_changed(
+    events: &mpsc::UnboundedSender<Event>,
+    last_ratio: &Arc<Mutex<Option<Option<f64>>>>,
+    next: Option<f64>,
+) {
+    let mut guard = last_ratio.lock().unwrap();
+    let changed = match (*guard, next) {
+        (None, _) => true,
+        (Some(None), Some(_)) => true,
+        (Some(Some(prev)), Some(curr)) => (curr - prev).abs() >= 0.005,
+        _ => false,
+    };
+    if changed {
+        *guard = Some(next);
+        let _ = events.send(Event::Progress { ratio: next });
+    }
+}
+
+/// Probes `<sdk>/.sdk/arch/*.part` and matches archive SHAs against `<sdk>/.sdk/objects/*`
+/// to compute download progress.
+pub(crate) fn probe_part_progress(sdk_root: &Path) -> Option<Option<f64>> {
+    let arch_dir = sdk_root.join(".sdk/arch");
+    let entries = fs::read_dir(&arch_dir).ok()?;
+    let mut part_files = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(sha) = name.strip_suffix(".part") {
+            if let Ok(metadata) = entry.metadata() {
+                part_files.push((sha.to_ascii_lowercase(), metadata.len()));
+            }
+        }
+    }
+    if part_files.is_empty() {
+        return None;
+    }
+
+    let expected_sizes = read_archive_expected_sizes(&sdk_root.join(".sdk/objects"));
+    let mut current_total = 0_u64;
+    let mut expected_total = 0_u64;
+    for (sha, current_len) in &part_files {
+        if let Some(&expected) = expected_sizes.get(sha) {
+            if expected > 0 {
+                current_total = current_total.saturating_add(*current_len);
+                expected_total = expected_total.saturating_add(expected);
+            }
+        }
+    }
+
+    if expected_total > 0 {
+        let ratio = (current_total as f64 / expected_total as f64).clamp(0.0, 1.0);
+        Some(Some(ratio))
+    } else {
+        Some(None)
+    }
+}
+
+/// Scans materialized SDK index protobuf objects under `<sdk>/.sdk/objects` for
+/// `(field 4: varint size, field 5: 40-byte hex archive SHA-1)` pairs.
+fn read_archive_expected_sizes(objects_dir: &Path) -> BTreeMap<String, u64> {
+    let mut sizes = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(objects_dir) else {
+        return sizes;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 64 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        extract_sha_sizes_from_proto(&bytes, &mut sizes);
+    }
+    sizes
+}
+
+fn extract_sha_sizes_from_proto(bytes: &[u8], sizes: &mut BTreeMap<String, u64>) {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x20 {
+            if let Some((size, next)) = read_varint(&bytes[index + 1..]) {
+                let sha_tag_index = index + 1 + next;
+                if sha_tag_index + 2 + 40 <= bytes.len()
+                    && bytes[sha_tag_index] == 0x2a
+                    && bytes[sha_tag_index + 1] == 40
+                {
+                    let sha_bytes = &bytes[sha_tag_index + 2..sha_tag_index + 42];
+                    if sha_bytes.iter().all(u8::is_ascii_hexdigit) {
+                        if let Ok(sha) = std::str::from_utf8(sha_bytes) {
+                            sizes.insert(sha.to_ascii_lowercase(), size);
+                            index = sha_tag_index + 42;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+}
+
+fn read_varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    for (index, &byte) in bytes.iter().take(10).enumerate() {
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn cleanup_part_files(sdk_root: &Path) {
+    let arch_dir = sdk_root.join(".sdk/arch");
+    let Ok(entries) = fs::read_dir(arch_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".part"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes empty directories left behind by `android sdk remove` along the package path,
+/// stopping before `sdk_root`.
+pub(crate) fn cleanup_empty_package_parents(sdk_root: &Path, package: &PackageId) {
+    let package_dir = sdk_root.join(package.render_slash());
+    let mut current = Some(package_dir.as_path());
+    while let Some(dir) = current {
+        if dir == sdk_root || !dir.starts_with(sdk_root) {
+            break;
+        }
+        if dir.exists() && fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn start_step(events: &mpsc::UnboundedSender<Event>, step: &str, message: &str) {
+    let _ = events.send(Event::StepStarted {
+        step: step.into(),
+        message: message.into(),
+    });
+}
+
+fn finish_step(events: &mpsc::UnboundedSender<Event>, step: &str, message: &str) {
+    let _ = events.send(Event::StepFinished {
+        step: step.into(),
+        message: message.into(),
+    });
+}
+
+fn failed(mut error: Error, step: &str) -> Error {
+    error.failed_step = Some(step.into());
+    error
+}
+
+fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Error> {
+    if cancellation.is_cancelled() {
+        Err(Error::new(ErrorCode::Cancelled, "operation cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BoxFuture, ChildProcess};
+    use model::{
+        CpuArchitecture, Field, Host, LogStream, PackageKind, Platform, PlatformPaths, ToolNames,
+        ToolSource, ToolState, ToolStatus, ValueSource,
+    };
+    use process::CommandSpec;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_root(suffix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "{}pkg_{}_{}_{suffix}",
+            model::test_avd_prefix(),
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn snapshot(root: &Path) -> EnvironmentSnapshot {
+        let sdk_root = root.join("sdk");
+        fs::create_dir_all(&sdk_root).unwrap();
+        EnvironmentSnapshot {
+            host: Host {
+                platform: Platform::MacOs,
+                architecture: CpuArchitecture::Arm64,
+                android_abi: Field::present("arm64-v8a".into()),
+                supported: true,
+            },
+            paths: PlatformPaths {
+                sdk_root,
+                user_root: root.join("user"),
+                avd_root: root.join("user/avd"),
+                runtime_root: root.join("runtime"),
+                data_root: root.join("data"),
+            },
+            sdk_root_source: ValueSource::CallerOverride,
+            environment: Vec::new(),
+            tool_names: ToolNames {
+                android: "android".into(),
+                adb: "adb".into(),
+                emulator: "emulator".into(),
+                sdkmanager: "sdkmanager".into(),
+                avdmanager: "avdmanager".into(),
+            },
+            tools: vec![ToolStatus {
+                name: "android".into(),
+                path: Some(PathBuf::from("/bin/android")),
+                version: Field::Unavailable,
+                state: ToolState::Available,
+                source: Some(ToolSource::SearchPath),
+                package: None,
+                reasons: Vec::new(),
+                diagnostic: None,
+            }],
+            legacy_tools: Vec::new(),
+            installed_packages: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn accept_license(sdk_root: &Path) {
+        let licenses = sdk_root.join("licenses");
+        fs::create_dir_all(&licenses).unwrap();
+        fs::write(
+            licenses.join(::environment::ANDROID_SDK_LICENSE_ID),
+            format!("{}\n", ::environment::ANDROID_SDK_LICENSE_HASH),
+        )
+        .unwrap();
+    }
+
+    struct FakePackageBackend;
+
+    impl Backend for FakePackageBackend {
+        fn spawn_detached(
+            &self,
+            _spec: CommandSpec,
+            _stdout_path: &Path,
+            _stderr_path: &Path,
+            _cancellation: &CancellationToken,
+        ) -> Result<Box<dyn ChildProcess>, Error> {
+            unreachable!()
+        }
+
+        fn process_executable(&self, _pid: u32) -> Result<Option<PathBuf>, Error> {
+            Ok(None)
+        }
+
+        fn signal(&self, _pid: u32, _signal: platform::ProcessSignal) -> Result<(), Error> {
+            unreachable!()
+        }
+
+        fn execute<'a>(
+            &'a self,
+            invocation: drivers::Invocation,
+            _cancellation: &'a CancellationToken,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, Result<process::Output, Error>> {
+            Box::pin(async move {
+                if invocation.args.iter().any(|arg| arg == "list") {
+                    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                        "../../../fixtures/macos-arm64/android/1.0.15985488/sdk-list-all.json"
+                    ))
+                    .unwrap();
+                    return Ok(process::Output {
+                        status: Some(0),
+                        stdout: fixture["stdout"].as_str().unwrap().to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(process::Output {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn execute_streaming<'a>(
+            &'a self,
+            invocation: drivers::Invocation,
+            _cancellation: &'a CancellationToken,
+            _timeout: Duration,
+            observer: process::StreamObserver,
+        ) -> BoxFuture<'a, Result<process::Output, Error>> {
+            Box::pin(async move {
+                let sdk_root = PathBuf::from(&invocation.environment["ANDROID_SDK_ROOT"]);
+                if invocation.args.iter().any(|arg| arg == "install") {
+                    let pkg = invocation.args.last().unwrap();
+                    let sha = "5b91ef80a5eb60d7b7167528db259c2a12d20e9c";
+                    let objects_dir = sdk_root.join(".sdk/objects");
+                    let arch_dir = sdk_root.join(".sdk/arch");
+                    fs::create_dir_all(&objects_dir).unwrap();
+                    fs::create_dir_all(&arch_dir).unwrap();
+
+                    // Write a materialized SDK entry with size = 1000 bytes (varint 0xe8 0x07) and 40-char sha
+                    let mut proto = vec![0x20, 0xe8, 0x07, 0x2a, 40];
+                    proto.extend_from_slice(sha.as_bytes());
+                    fs::write(objects_dir.join("materialized"), proto).unwrap();
+
+                    let part_path = arch_dir.join(format!("{sha}.part"));
+                    fs::write(&part_path, vec![0_u8; 500]).unwrap();
+                    observer(
+                        LogStream::Stdout,
+                        "https://dl.google.com/android/repository/sys-img.zip...",
+                    );
+                    let _ = fs::remove_file(&part_path);
+                    fs::create_dir_all(sdk_root.join(pkg)).unwrap();
+                    return Ok(process::Output {
+                        status: Some(0),
+                        stdout: "https://dl.google.com/android/repository/sys-img.zip...\n".into(),
+                        stderr: String::new(),
+                    });
+                }
+                if invocation.args.iter().any(|arg| arg == "remove") {
+                    let pkg = invocation.args.last().unwrap();
+                    let pkg_dir = sdk_root.join(pkg);
+                    let _ = fs::remove_file(pkg_dir.join("source.properties"));
+                    let _ = fs::remove_dir(&pkg_dir);
+                    observer(LogStream::Stdout, &format!("Removed {pkg}"));
+                    return Ok(process::Output {
+                        status: Some(0),
+                        stdout: format!("Removed {pkg}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                if invocation.args.iter().any(|arg| arg == "update") {
+                    observer(LogStream::Stdout, "Updated packages");
+                    return Ok(process::Output {
+                        status: Some(0),
+                        stdout: "Updated packages\n".into(),
+                        stderr: String::new(),
+                    });
+                }
+                unreachable!()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn list_available_filters_by_host_abi_api_and_tag() {
+        let root = temp_root("list");
+        let snapshot = snapshot(&root);
+        let backend = FakePackageBackend;
+
+        let default_packages = list_available_with_backend(
+            &snapshot,
+            AndroidCliMetrics::Inherit,
+            &PackageFilter::default(),
+            &backend,
+        )
+        .await
+        .unwrap();
+        assert!(default_packages
+            .iter()
+            .filter(|pkg| pkg.id.kind == PackageKind::SystemImage)
+            .all(|pkg| pkg.id.abi.as_deref() == Some("arm64-v8a")));
+
+        let filtered = list_available_with_backend(
+            &snapshot,
+            AndroidCliMetrics::Inherit,
+            &PackageFilter {
+                kind: Some(PackageKind::SystemImage),
+                api: Some("35".into()),
+                tag: Some("google_apis".into()),
+                abi: Some("x86_64".into()),
+                all_abis: false,
+            },
+            &backend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered[0].id.render_slash(),
+            "system-images/android-35/google_apis/x86_64"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_rejects_unaccepted_license_and_reports_progress_when_accepted() {
+        let root = temp_root("install");
+        let snapshot = snapshot(&root);
+        let package =
+            PackageId::parse("system-images/android-35/google_apis/arm64-v8a").unwrap();
+        let (events, mut rx) = mpsc::unbounded_channel();
+
+        let err = execute_install_with_backend(
+            package.clone(),
+            snapshot.clone(),
+            Policy::default(),
+            events,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PreconditionFailed);
+        assert!(rx.try_recv().is_err());
+
+        accept_license(&snapshot.paths.sdk_root);
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let result = execute_install_with_backend(
+            package.clone(),
+            snapshot.clone(),
+            Policy::default(),
+            events,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, OperationResult::PackageInstalled { package });
+
+        let collected = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(collected.iter().any(|event| matches!(
+            event,
+            Event::Progress { ratio: Some(r) } if (*r - 0.5).abs() < 0.01
+        )));
+        assert!(collected.iter().any(|event| matches!(
+            event,
+            Event::Progress { ratio: Some(r) } if (*r - 1.0).abs() < f64::EPSILON
+        )));
+        assert!(collected
+            .iter()
+            .any(|event| matches!(event, Event::Log { .. })));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_cleans_up_empty_parent_directories_under_sdk_root() {
+        let root = temp_root("remove");
+        let snapshot = snapshot(&root);
+        let package =
+            PackageId::parse("system-images/android-35/google_apis/arm64-v8a").unwrap();
+        let pkg_dir = snapshot.paths.sdk_root.join(package.render_slash());
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("source.properties"), "Pkg.Revision=9.0.0\n").unwrap();
+        // Keep another sibling under system-images/android-36 so system-images itself stays
+        fs::create_dir_all(snapshot.paths.sdk_root.join("system-images/android-36")).unwrap();
+
+        let (events, _rx) = mpsc::unbounded_channel();
+        let result = execute_remove_with_backend(
+            package.clone(),
+            snapshot.clone(),
+            AndroidCliMetrics::Inherit,
+            events,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, OperationResult::PackageRemoved { package });
+        assert!(!snapshot
+            .paths
+            .sdk_root
+            .join("system-images/android-35")
+            .exists());
+        assert!(snapshot.paths.sdk_root.join("system-images").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_checks_license_and_returns_packages_updated() {
+        let root = temp_root("update");
+        let snapshot = snapshot(&root);
+        accept_license(&snapshot.paths.sdk_root);
+
+        let (events, _rx) = mpsc::unbounded_channel();
+        let result = execute_update_with_backend(
+            None,
+            snapshot.clone(),
+            Policy::default(),
+            events,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, OperationResult::PackagesUpdated { package: None });
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -7,8 +7,8 @@ use std::{
 use clap::{Parser, Subcommand};
 use kit::{
     test_avd_prefix, AvdId, CreateDeviceDraft, Envelope, Error, ErrorCode, Event, Field,
-    HardwareConfig, Kit, KitConfig, Operation, PackageId, PackageKind, Plan, ProfileId,
-    SCHEMA_VERSION,
+    HardwareConfig, Kit, KitConfig, Operation, Package, PackageFilter, PackageId, PackageKind,
+    Plan, ProfileId, SCHEMA_VERSION,
 };
 
 #[derive(Debug, Parser)]
@@ -25,6 +25,10 @@ enum Command {
     Environment,
     Capabilities,
     Refresh,
+    Packages {
+        #[command(subcommand)]
+        command: PackagesCommand,
+    },
     Devices {
         #[command(subcommand)]
         command: DevicesCommand,
@@ -36,6 +40,36 @@ enum Command {
     Runtime {
         #[command(subcommand)]
         command: RuntimeCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PackagesCommand {
+    ListInstalled,
+    ListAvailable {
+        #[arg(long)]
+        api: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        abi: Option<String>,
+        #[arg(long)]
+        all_abis: bool,
+    },
+    Install {
+        package: String,
+        #[arg(long)]
+        approve: bool,
+    },
+    Remove {
+        package: String,
+        #[arg(long)]
+        approve: bool,
+    },
+    Update {
+        package: Option<String>,
+        #[arg(long)]
+        approve: bool,
     },
 }
 
@@ -164,6 +198,66 @@ async fn run(cli: Cli) -> Result<(), CliFailure> {
                 println!("environment refreshed");
             }
         }
+        Command::Packages { command } => match command {
+            PackagesCommand::ListInstalled => {
+                let packages = kit.list_installed().await?;
+                render_packages(&packages, cli.json);
+            }
+            PackagesCommand::ListAvailable {
+                api,
+                tag,
+                abi,
+                all_abis,
+            } => {
+                let packages = kit
+                    .list_available(PackageFilter {
+                        kind: None,
+                        api,
+                        tag,
+                        abi,
+                        all_abis,
+                    })
+                    .await?;
+                render_packages(&packages, cli.json);
+            }
+            PackagesCommand::Install { package, approve } => {
+                if !approve {
+                    return Err(Error::new(
+                        ErrorCode::InvalidInput,
+                        "package installation requires --approve",
+                    )
+                    .into());
+                }
+                let id = PackageId::parse(&package).map_err(Error::from)?;
+                run_operation(kit.install(id), cli.json).await?;
+            }
+            PackagesCommand::Remove { package, approve } => {
+                if !approve {
+                    return Err(Error::new(
+                        ErrorCode::InvalidInput,
+                        "package removal requires --approve",
+                    )
+                    .into());
+                }
+                let id = PackageId::parse(&package).map_err(Error::from)?;
+                run_operation(kit.remove(id), cli.json).await?;
+            }
+            PackagesCommand::Update { package, approve } => {
+                if !approve {
+                    return Err(Error::new(
+                        ErrorCode::InvalidInput,
+                        "package update requires --approve",
+                    )
+                    .into());
+                }
+                let id = package
+                    .as_deref()
+                    .map(PackageId::parse)
+                    .transpose()
+                    .map_err(Error::from)?;
+                run_operation(kit.update(id), cli.json).await?;
+            }
+        },
         Command::Devices { command } => match command {
             DevicesCommand::List => {
                 let devices = kit.list_devices().await?;
@@ -389,29 +483,13 @@ fn render_event(event: &Event) {
 }
 
 fn parse_image(value: &str) -> Result<PackageId, Error> {
-    let normalized = value.replace(';', "/");
-    let segments = normalized
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    if segments.len() < 4 || segments[0] != "system-images" {
-        return Err(Error::new(
+    match PackageId::parse(value) {
+        Ok(id) if id.kind == PackageKind::SystemImage => Ok(id),
+        _ => Err(Error::new(
             ErrorCode::InvalidInput,
             "image must be system-images;android-<api>;<tag>;<abi>",
-        ));
+        )),
     }
-    Ok(PackageId {
-        kind: PackageKind::SystemImage,
-        api: Some(
-            segments[1]
-                .strip_prefix("android-")
-                .unwrap_or(segments[1])
-                .into(),
-        ),
-        tag: Some(segments[2].into()),
-        abi: Some(segments[3].into()),
-        qualifier: (segments.len() > 4).then(|| segments[4..].join("/")),
-    })
 }
 
 fn read_plan(path: &Path) -> Result<Plan, Error> {
@@ -457,6 +535,23 @@ fn render_plan(plan: &Plan, json: bool) {
         println!("plan: {} ({:?})", plan.id, plan.kind);
         for step in &plan.steps {
             println!("  {}: {}", step.id, step.description);
+        }
+    }
+}
+
+fn render_packages(packages: &[Package], json: bool) {
+    if json {
+        println!("{}", render_json(&Envelope::new(packages)));
+    } else {
+        for package in packages {
+            match &package.revision {
+                Field::Present { value } => {
+                    println!("{}\t{value}", package.id.render_slash());
+                }
+                Field::Unavailable | Field::Inapplicable => {
+                    println!("{}", package.id.render_slash());
+                }
+            }
         }
     }
 }

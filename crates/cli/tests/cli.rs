@@ -135,6 +135,17 @@ fn destructive_device_commands_require_approval() {
     for arguments in [
         vec!["devices", "delete", "avdkit_test_cli"],
         vec!["devices", "cleanup-tests"],
+        vec![
+            "packages",
+            "install",
+            "system-images/android-36/google_apis/arm64-v8a",
+        ],
+        vec![
+            "packages",
+            "remove",
+            "system-images/android-36/google_apis/arm64-v8a",
+        ],
+        vec!["packages", "update"],
     ] {
         let output = command().args(arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -143,6 +154,18 @@ fn destructive_device_commands_require_approval() {
             "{output:?}"
         );
     }
+}
+
+#[test]
+fn lists_installed_packages_in_json() {
+    let output = command()
+        .args(["--json", "packages", "list-installed"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["schema_version"], "0.1.0");
+    assert!(response["data"].is_array());
 }
 
 #[test]
