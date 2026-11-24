@@ -149,24 +149,19 @@ mod tests {
 
     #[test]
     fn parses_property_and_console_avd_names() {
+        let name = format!("{}phone", model::test_avd_prefix());
         let property = Output {
             status: Some(0),
-            stdout: "avdkit_test_phone\n".into(),
+            stdout: format!("{name}\n"),
             stderr: String::new(),
         };
-        assert_eq!(
-            parse_avd_name(&property).unwrap().unwrap().as_str(),
-            "avdkit_test_phone"
-        );
+        assert_eq!(parse_avd_name(&property).unwrap().unwrap().as_str(), name);
         let console = Output {
             status: Some(0),
-            stdout: "avdkit_test_phone\nOK\n".into(),
+            stdout: format!("{name}\nOK\n"),
             stderr: String::new(),
         };
-        assert_eq!(
-            parse_avd_name(&console).unwrap().unwrap().as_str(),
-            "avdkit_test_phone"
-        );
+        assert_eq!(parse_avd_name(&console).unwrap().unwrap().as_str(), name);
     }
 
     #[test]

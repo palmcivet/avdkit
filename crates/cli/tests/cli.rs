@@ -19,10 +19,15 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
 fn plan_path(suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "avdkit-cli-{}-{}-{suffix}.json",
+        "{}cli_{}_{}_{suffix}.json",
+        kit::test_avd_prefix(),
         std::process::id(),
         NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+fn test_id(suffix: &str) -> String {
+    format!("{}{suffix}", kit::test_avd_prefix())
 }
 
 #[test]
@@ -60,14 +65,16 @@ fn operation_errors_exit_with_one_and_keep_the_json_contract() {
 #[test]
 fn creates_shows_and_requires_approval_for_plans() {
     let path = plan_path("approval");
+    let id = test_id("cli");
+    let profile = test_id("profile");
     let output = command()
         .args([
             "plan",
             "create",
             "--id",
-            "avdkit_test_cli",
+            &id,
             "--profile",
-            "avdkit_test_profile",
+            &profile,
             "--image",
             "system-images;android-999;google_apis;arm64-v8a",
             "--output",
@@ -99,12 +106,13 @@ fn creates_shows_and_requires_approval_for_plans() {
 #[test]
 fn plan_files_carry_and_check_the_schema_version() {
     let path = plan_path("schema");
+    let id = test_id("cli_schema");
     let output = command()
         .args([
             "plan",
             "create",
             "--id",
-            "avdkit_test_cli_schema",
+            &id,
             "--profile",
             "medium_phone",
             "--image",
@@ -132,8 +140,9 @@ fn plan_files_carry_and_check_the_schema_version() {
 
 #[test]
 fn destructive_device_commands_require_approval() {
+    let id = test_id("cli");
     for arguments in [
-        vec!["devices", "delete", "avdkit_test_cli"],
+        vec!["devices", "delete", id.as_str()],
         vec!["devices", "cleanup-tests"],
         vec![
             "packages",
@@ -171,14 +180,16 @@ fn lists_installed_packages_in_json() {
 #[test]
 fn json_long_operation_ends_with_an_ndjson_error_result() {
     let path = plan_path("ndjson");
+    let id = test_id("cli_ndjson");
+    let profile = test_id("profile_ndjson");
     let create = command()
         .args([
             "plan",
             "create",
             "--id",
-            "avdkit_test_cli_ndjson",
+            &id,
             "--profile",
-            "avdkit_test_profile_ndjson",
+            &profile,
             "--image",
             "system-images;android-999;google_apis;arm64-v8a",
             "--output",

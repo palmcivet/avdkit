@@ -13,7 +13,10 @@ use model::{
 use process::CancellationToken;
 use tokio::sync::mpsc;
 
-use crate::backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT};
+use crate::{
+    backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT},
+    operation::{check_cancelled, failed_step as failed, finish_step, start_step},
+};
 
 static ACTIVE_WRITES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -481,20 +484,6 @@ fn require_package(
     }
 }
 
-fn start_step(events: &mpsc::UnboundedSender<Event>, step: &str, message: &str) {
-    let _ = events.send(Event::StepStarted {
-        step: step.into(),
-        message: message.into(),
-    });
-}
-
-fn finish_step(events: &mpsc::UnboundedSender<Event>, step: &str, message: &str) {
-    let _ = events.send(Event::StepFinished {
-        step: step.into(),
-        message: message.into(),
-    });
-}
-
 fn emit_output(events: &mpsc::UnboundedSender<Event>, output: &process::Output) {
     for line in output.stdout.lines() {
         let _ = events.send(Event::Log {
@@ -507,19 +496,6 @@ fn emit_output(events: &mpsc::UnboundedSender<Event>, output: &process::Output) 
             stream: LogStream::Stderr,
             line: line.into(),
         });
-    }
-}
-
-fn failed(mut error: Error, step: &str) -> Error {
-    error.failed_step = Some(step.into());
-    error
-}
-
-fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Error> {
-    if cancellation.is_cancelled() {
-        Err(Error::new(ErrorCode::Cancelled, "operation cancelled"))
-    } else {
-        Ok(())
     }
 }
 

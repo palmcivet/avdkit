@@ -74,7 +74,7 @@ impl Operation {
         } else {
             let _ = result_tx.send(Err(Error::new(
                 ErrorCode::Internal,
-                "an async runtime is required to execute a plan",
+                "an async runtime is required to start an operation",
             )));
         }
         operation
@@ -121,5 +121,40 @@ impl Operation {
             result: Mutex::new(Some(result)),
             cancellation,
         }
+    }
+}
+
+pub(crate) fn start_step(
+    events: &mpsc::UnboundedSender<Event>,
+    step: &str,
+    message: impl Into<String>,
+) {
+    let _ = events.send(Event::StepStarted {
+        step: step.into(),
+        message: message.into(),
+    });
+}
+
+pub(crate) fn finish_step(
+    events: &mpsc::UnboundedSender<Event>,
+    step: &str,
+    message: impl Into<String>,
+) {
+    let _ = events.send(Event::StepFinished {
+        step: step.into(),
+        message: message.into(),
+    });
+}
+
+pub(crate) fn failed_step(mut error: Error, step: &str) -> Error {
+    error.failed_step = Some(step.into());
+    error
+}
+
+pub(crate) fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Error> {
+    if cancellation.is_cancelled() {
+        Err(Error::new(ErrorCode::Cancelled, "operation cancelled"))
+    } else {
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-/// Temporary product name. Other identifiers are derived from this value.
+/// Single product name constant from which runtime identifiers are derived.
 pub const PRODUCT_NAME: &str = "avdkit";
 
 /// Returns the environment-variable prefix derived from [`PRODUCT_NAME`].

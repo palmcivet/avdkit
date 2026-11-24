@@ -237,14 +237,8 @@ impl Kit {
             Router.selected(CapabilityId::DevicesProfiles, &report.snapshot)?,
             Implementation::AndroidCli
         );
-        let executable = report
-            .snapshot
-            .tools
-            .iter()
-            .find(|tool| tool.name == report.snapshot.tool_names.android)
-            .filter(|tool| tool.state == ToolState::Available)
-            .and_then(|tool| tool.path.clone())
-            .ok_or_else(|| Error::new(ErrorCode::ToolNotFound, "Android CLI was not found"))?;
+        let executable =
+            backend::tool_path(&report.snapshot, &report.snapshot.tool_names.android)?;
         let environment = drivers::ToolEnvironment::from(&report.snapshot.paths);
         let invocation = drivers::Invocation::android(
             executable,

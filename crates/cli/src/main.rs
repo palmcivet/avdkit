@@ -12,7 +12,11 @@ use kit::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "avdkit", version, about = "Android virtual device management")]
+#[command(
+    name = kit::PRODUCT_NAME,
+    version,
+    about = "Android virtual device management"
+)]
 struct Cli {
     #[arg(long, global = true)]
     json: bool,

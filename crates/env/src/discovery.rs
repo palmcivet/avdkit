@@ -724,7 +724,8 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!(
-            "avdkit-env-discovery-{}-{}",
+            "{}env_discovery_{}_{}",
+            model::test_avd_prefix(),
             std::process::id(),
             NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed)
         ))

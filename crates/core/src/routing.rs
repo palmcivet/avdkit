@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_routes_match_the_p0_preferences() {
+    fn fixed_routes_match_default_preferences() {
         assert_eq!(
             implementations(CapabilityId::DevicesList),
             [Implementation::AvdFiles]

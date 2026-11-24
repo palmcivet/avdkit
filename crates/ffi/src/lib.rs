@@ -1,4 +1,4 @@
-//! UniFFI boundary shared by Swift and future foreign-language outlets.
+//! UniFFI foreign-language binding boundary.
 //!
 //! Core enums are `#[non_exhaustive]`, while foreign enums are frozen. Values
 //! added by a newer core map to an existing fallback where one is meaningful,

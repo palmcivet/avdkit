@@ -16,6 +16,7 @@ use tokio::{sync::mpsc, time::sleep};
 use crate::{
     backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT, PACKAGE_TIMEOUT},
     executor::{DirectoryLocks, ProcessWriteLock},
+    operation::{check_cancelled, failed_step as failed, finish_step, start_step},
 };
 
 const PACKAGE_LOCK_KEY: &str = "sdk_packages";
@@ -156,7 +157,7 @@ async fn execute_install_with_backend(
     start_step(
         &events,
         "install",
-        &format!("install SDK package {package_path}"),
+        format!("install SDK package {package_path}"),
     );
 
     let environment = drivers::ToolEnvironment::from(&snapshot.paths);
@@ -218,7 +219,7 @@ async fn execute_remove_with_backend(
     start_step(
         &events,
         "remove",
-        &format!("remove SDK package {package_path}"),
+        format!("remove SDK package {package_path}"),
     );
 
     let environment = drivers::ToolEnvironment::from(&snapshot.paths);
@@ -282,7 +283,7 @@ async fn execute_update_with_backend(
         Some(id) => format!("update SDK package {}", id.render_slash()),
         None => "update installed SDK packages".into(),
     };
-    start_step(&events, "update", &description);
+    start_step(&events, "update", description);
 
     let mut args = vec!["sdk".to_owned(), "update".to_owned()];
     if let Some(id) = &package {
@@ -551,33 +552,6 @@ pub(crate) fn cleanup_empty_package_parents(sdk_root: &Path, package: &PackageId
             break;
         }
         current = dir.parent();
-    }
-}
-
-fn start_step(events: &mpsc::UnboundedSender<Event>, step: &str, message: &str) {
-    let _ = events.send(Event::StepStarted {
-        step: step.into(),
-        message: message.into(),
-    });
-}
-
-fn finish_step(events: &mpsc::UnboundedSender<Event>, step: &str, message: &str) {
-    let _ = events.send(Event::StepFinished {
-        step: step.into(),
-        message: message.into(),
-    });
-}
-
-fn failed(mut error: Error, step: &str) -> Error {
-    error.failed_step = Some(step.into());
-    error
-}
-
-fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Error> {
-    if cancellation.is_cancelled() {
-        Err(Error::new(ErrorCode::Cancelled, "operation cancelled"))
-    } else {
-        Ok(())
     }
 }
 

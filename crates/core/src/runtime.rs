@@ -7,7 +7,10 @@ use model::{
 use process::CancellationToken;
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::backend::{blocking, tool_path, Backend, RealBackend};
+use crate::{
+    backend::{blocking, tool_path, Backend, RealBackend},
+    operation::{finish_step as send_finished, start_step as send_started},
+};
 
 const ADB_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -889,20 +892,6 @@ fn launch_error(id: &AvdId, status: Option<i32>, stdout_path: &Path, stderr_path
         exit_status: status,
     }));
     error
-}
-
-fn send_started(events: &mpsc::UnboundedSender<Event>, step: &str, message: impl Into<String>) {
-    let _ = events.send(Event::StepStarted {
-        step: step.into(),
-        message: message.into(),
-    });
-}
-
-fn send_finished(events: &mpsc::UnboundedSender<Event>, step: &str, message: impl Into<String>) {
-    let _ = events.send(Event::StepFinished {
-        step: step.into(),
-        message: message.into(),
-    });
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> Error {

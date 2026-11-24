@@ -8,8 +8,9 @@ use std::{
 
 use avdfs as _;
 use avdkit::{
-    test_avd_prefix, AvdId, BootStatus, CreateDeviceDraft, ErrorCode, HardwareConfig, Kit,
-    KitConfig, Operation, OperationResult, PackageKind, ProfileId, StartOptions,
+    environment_prefix, test_avd_prefix, AvdId, BootStatus, CreateDeviceDraft, ErrorCode,
+    HardwareConfig, Kit, KitConfig, Operation, OperationResult, PackageKind, ProfileId,
+    StartOptions,
 };
 use drivers as _;
 use environment as _;
@@ -18,7 +19,9 @@ use platform as _;
 use process as _;
 use serde_json as _;
 
-const ENABLE: &str = "AVDKIT_INTEGRATION";
+fn integration_enabled() -> bool {
+    env::var(format!("{}INTEGRATION", environment_prefix())).as_deref() == Ok("1")
+}
 
 struct IsolatedAndroidHome {
     root: PathBuf,
@@ -139,7 +142,7 @@ fn sdk_root() -> PathBuf {
 
 #[tokio::test]
 async fn create_start_stop_delete_lifecycle() {
-    if env::var(ENABLE).as_deref() != Ok("1") {
+    if !integration_enabled() {
         return;
     }
 
@@ -219,7 +222,7 @@ async fn create_start_stop_delete_lifecycle() {
             id: id.clone(),
             profile,
             image,
-            display_name: Some("avdkit integration test".into()),
+            display_name: Some("Integration Test Device".into()),
             hardware: HardwareConfig::default(),
         })
         .unwrap();

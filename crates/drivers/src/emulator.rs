@@ -57,9 +57,10 @@ mod tests {
 
     #[test]
     fn filters_emulator_log_lines_from_avd_names() {
+        let name = format!("{}phone", model::test_avd_prefix());
         let output = Output {
             status: Some(0),
-            stdout: "INFO | emulator startup\navdkit_test_phone\n".into(),
+            stdout: format!("INFO | emulator startup\n{name}\n"),
             stderr: String::new(),
         };
         assert_eq!(parse_avd_ids(&output).unwrap().len(), 1);
