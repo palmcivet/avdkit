@@ -114,7 +114,7 @@ let result = operation.result().await?;
 
 `next_event()` 与 `result()` 使用共享引用，便于 UniFFI 对象安全地跨 Swift Task 使用；最终结果仍只能取得一次。返回 `Operation` 的方法必须在当前 Tokio 运行时内调用，否则操作立即以 `internal` 结束。丢弃 `Operation` 不会取消后台任务，需要停止时显式调用 `cancel()`。能力检查或参数校验在启动前失败的操作不产生事件，事件流直接结束，最终结果是该错误。
 
-启动会在新会话中运行 emulator，等待发现、adb 和开机就绪；目标已在运行时不重复启动，而是等待现有实例就绪。停止先使用 adb，再按超时升级到进程组信号。删除调用 Android CLI，并在完成后确认索引和目录都已消失。SDK 包安装与移除调用返回 `capability_unavailable`，原因是 `not_implemented`。
+启动会在新会话中运行 emulator，等待发现、adb 和开机就绪；目标已在运行时不重复启动，而是等待现有实例就绪。停止先使用 adb，再按超时升级到进程组信号。删除调用 Android CLI，并在完成后确认索引和目录都已消失。SDK 包安装、移除与更新同样以 `Operation` 执行，提供实时日志、下载进度和执行后磁盘校验，见[SDK 包](packages.md)。
 
 ### 组合操作：先生成 `Plan`
 

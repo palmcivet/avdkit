@@ -56,7 +56,7 @@ Android CLI 1.0.x 已实测在 AVD 不存在、AVD 名称冲突和 SDK 包不存
 
 ### Android CLI
 
-已实现版本号、`emulator create --list-profiles` 的六个预设机型，以及 AVD 不存在、名称冲突、SDK 包不存在的错误识别。预设机型已经接入 `Kit.profiles()`。版本解析和错误分类目前只在驱动测试中使用。
+已实现版本号、`info sdk` 路径、`emulator create --list-profiles` 的六个预设机型、`sdk list --all` 的远程可安装包列表，以及首次运行未完成、AVD 不存在、名称冲突、SDK 包不存在、缺少远端仓库索引、更新触发降级和归档校验失败的错误识别。这些解析与错误分类均已接入环境探测、`Kit` 查询和长任务执行器。实测行为见 [Android CLI SDK 包管理](../findings/android-cli-sdk.md)。
 
 ### emulator
 

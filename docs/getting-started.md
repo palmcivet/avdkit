@@ -64,6 +64,7 @@ let profiles = kit.profiles().await?;
 ## 下一步
 
 - 理解能力、策略和三种操作形态：[概念](guide/concepts.md)
+- 查询与管理 SDK 包：[SDK 包](guide/packages.md)
 - 列出已有设备：[设备](guide/devices.md)
 - 创建、启动、停止：[创建计划](guide/plans.md)、[运行时](guide/runtime.md)
 - 命令一览：[命令行](guide/cli.md)

@@ -32,7 +32,7 @@ CommandSpec
 
 ## 超时与错误
 
-`Runner` 提供 `run`、`run_with_timeout`、`run_cancellable` 和 `run_cancellable_with_timeout`。
+`Runner` 提供批量读取的 `run`、`run_with_timeout`、`run_cancellable`、`run_cancellable_with_timeout`，以及流式读取的 `run_streaming`、`run_streaming_with_timeout`。
 
 超时返回稳定错误码 `timeout`。可执行文件不存在返回 `tool_not_found`；其他启动和等待 I/O 错误返回 `internal`。这些错误表示进程没有产生可供驱动解释的完整结果。工具已经运行但输出格式未知时，使用的是驱动层的 `tool_output_unrecognized`。
 
@@ -66,8 +66,11 @@ Unix 上，`platform` 在启动前为每次普通调用建立独立进程组。�
 
 emulator 主进程则要在创建它的 CLI 或应用退出后继续运行。`spawn_detached` 让它成为新会话首进程，把 stdout、stderr 写入文件且不设置 `kill_on_drop`；之后由运行实例发现与停止流程接管，见[运行时](../guide/runtime.md)。
 
-## 当前输出模型的限制
+## 流式输出与完整捕获并存
 
-现有 `Runner` 在命令结束后一次性返回完整输出，适合环境探测和短查询。它不提供逐行事件，因此不能用于实现实时下载进度。
+`Runner` 同时支持两种读取模式：
 
-即使没有流式 API，stdout 和 stderr 也始终被读取，避免子进程因为管道写满而阻塞。
+- 环境探测与短查询不需要中间事件，在命令结束后直接使用完整 `Output`。
+- SDK 包安装、移除与更新等长任务通过 `run_streaming_with_timeout` 注册 `StreamObserver`：子进程输出按 LF（`\n`）与 CR（`\r`）实时切分并回调给执行器以产生 `Event::Log`，同时完整字节仍累积为最终 `Output`，供命令结束后的驱动错误分类与诊断使用。
+
+无论是否注册流式回调，stdout 和 stderr 都始终并发读取，避免子进程因为管道写满而阻塞。

@@ -16,30 +16,33 @@
 
 补救（`Remedy`）可以指向另一次库操作，或给出调用方需在库外完成的步骤。`RemedyKind` 为 `library_operation` 或 `manual`。
 
-区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`packages_install` 在任何环境都是 `not_implemented`。
+区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`runtime_start_custom` 在任何环境都是 `not_implemented`。
 
 ## 当前能力
 
-实现名是路由选中的候选，例如 `android_cli`、`avd_files`、`emulator`。未支持的平台上，下列已接入能力仍会变为 `unavailable`，原因包含 `platform_not_supported`。
+实现名是路由选中的候选，例如 `android_cli`、`avd_files`、`emulator_binary`。未支持的平台上，下列已接入能力仍会变为 `unavailable`，原因包含 `platform_not_supported`。
 
 | ID | 当前行为 |
 | --- | --- |
 | `environment` | 返回缓存的环境报告 |
 | `capabilities` | 返回能力矩阵 |
 | `refresh` | 重新探测并替换快照 |
-| `packages_list_installed` | 返回快照中扫描到的已安装包 |
+| `packages_list_installed` | 返回快照中扫描到的已安装包，实现名 `installed_sdk_files` |
+| `packages_list_available` | 查询远程可安装包并按 API / tag / ABI 过滤，实现名 `android_cli` |
+| `packages_install` | 许可预检后安装 SDK 包并报告进度，实现名 `android_cli` |
+| `packages_remove` | 移除 SDK 包并清理残留空父目录，实现名 `android_cli` |
+| `packages_update` | 许可预检后更新指定包或全部已安装包，实现名 `android_cli` |
 | `devices_list` / `devices_get` | 读 AVD 文件，实现名 `avd_files` |
 | `devices_profiles` | Android CLI 六个预设档位 |
 | `devices_plan_create` | 执行创建计划；编译计划本身不检查此能力 |
 | `devices_delete` | 删除设备，要求 Android CLI 与标准 AVD 布局 |
 | `runtime_running` | adb 与发现文件 |
 | `runtime_boot_status` | 开机探测 |
-| `runtime_start` | 预设参数启动 emulator |
+| `runtime_start` | 预设参数启动 emulator，实现名 `emulator_binary` |
 | `runtime_stop` | 优先 `adb emu kill` |
 
 下列入口已出现在公开枚举中，调用返回 `capability_unavailable`，原因是 `not_implemented`：
 
-- `packages_list_available`、`packages_install`、`packages_remove`、`packages_update`
 - `devices_plan_create_custom_hardware`、`devices_plan_edit`、`devices_plan_move`、`devices_plan_duplicate`
 - `runtime_start_custom`、`runtime_stop_all`
 - `snapshots_list`、`snapshots_save`、`snapshots_load`、`snapshots_delete`

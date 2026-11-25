@@ -14,11 +14,21 @@ Rust 门面、CLI JSON 和 Swift 绑定共享 `model` 中的稳定语义。CLI �
 avdkit environment
 avdkit capabilities
 avdkit refresh
+avdkit packages list-installed
+avdkit packages list-available [--api <api>] [--tag <tag>] [--abi <abi>] [--all-abis]
 avdkit devices list
 avdkit devices get <id>
 avdkit devices profiles
 avdkit runtime running
 avdkit runtime boot-status <id>
+```
+
+SDK 包变更（要求显式 `--approve`）：
+
+```text
+avdkit packages install <package> --approve
+avdkit packages remove <package> --approve
+avdkit packages update [<package>] --approve
 ```
 
 生命周期：

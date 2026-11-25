@@ -42,8 +42,10 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`，只
 - `platform-tools/source.properties` 与 adb
 - `cmdline-tools/*/source.properties` 及对应的 sdkmanager、avdmanager
 - `system-images/**/source.properties`
+- `platforms/**/source.properties`
+- `build-tools/**/source.properties`
 
-`Pkg.Revision` 转换为统一的 `Revision`。部分官方包不写 `Pkg.Path`，此时从 `source.properties` 的 SDK 相对目录推导包 ID。已安装工具包和系统镜像进入 `installed_packages`，`Kit::list_installed()` 直接返回这份快照数据。
+`Pkg.Revision` 转换为统一的 `Revision`。部分官方包不写 `Pkg.Path`，此时从 `source.properties` 的 SDK 相对目录推导包 ID。已安装工具包、平台、构建工具和系统镜像进入 `installed_packages`，`Kit::list_installed()` 直接返回这份快照数据。
 
 `cmdline-tools` 在当前实现中只进入环境报告，不参与领域路由，也不检查 Java。`tools/bin` 下的旧工具单独进入 `legacy_tools`，状态为 `report_only`，不会成为任何操作的实现。
 

@@ -109,12 +109,13 @@ model     → 无 workspace 依赖
 当前真正贯通公开出口的功能是：
 
 - 环境探测、能力查询与刷新
+- SDK 包列表（已安装与远程可安装）、安装、移除与更新
 - Android CLI 预设机型查询
 - AVD 文件设备列表与详情
 - 创建计划编译与执行
 - AVD 删除与测试设备清扫
 - 运行实例、开机状态、启动与停止
-- CLI 计划与生命周期出口
+- CLI 包管理、计划与生命周期出口
 - Swift UniFFI 绑定和仅含 macOS arm64 切片的 XCFramework
 
 其他公开入口返回结构化的 `capability_unavailable`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。

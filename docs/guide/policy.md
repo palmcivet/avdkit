@@ -42,7 +42,7 @@ Android CLI 在空 SDK 中创建设备时，可能顺带下载 emulator、platfo
 
 `explicit_install` 默认为 `true`，表示调用方可以明确请求安装、更新或删除 SDK 包。
 
-这只是权限。操作仍需要相应能力和预检通过。包管理执行入口当前返回 `capability_unavailable`，原因是 `not_implemented`，因此默认允许也不会触发安装。
+这只是权限。操作仍需要 `packages_install`、`packages_remove` 或 `packages_update` 能力可用，且通过许可哈希预检。
 
 ### 从不代为接受许可
 
@@ -54,7 +54,7 @@ Android CLI 在空 SDK 中创建设备时，可能顺带下载 emulator、platfo
 - 内容格式无效：未接受
 - 没有匹配哈希：未接受
 
-avdkit 不解析工具的交互提示，因为提示文本会随 Android 工具版本变化。
+Android CLI 执行 `sdk install` 或 `sdk update` 时会自动向 `<sdk>/licenses/` 写入许可哈希而不提示用户。因此当 `license_acceptance` 为 `never` 时，`install` 和 `update` 会在启动工具前预检 `<sdk>/licenses/android-sdk-license`，未接受时直接返回 `precondition_failed`。avdkit 不解析工具的交互提示，因为提示文本会随 Android 工具版本变化。
 
 ### 允许 AVD 文件操作
 
