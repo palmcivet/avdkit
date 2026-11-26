@@ -13,8 +13,6 @@ pub mod capability;
 pub mod config;
 /// Device, profile, package, and runtime records.
 pub mod device;
-/// Versioned serialized response wrapper.
-pub mod envelope;
 /// Environment snapshots, tool status, and capability matrices.
 pub mod environment;
 /// Stable errors and diagnostics.
@@ -41,7 +39,6 @@ pub use device::{
     BootStatus, DefaultBootMode, Device, GpuMode, HardwareConfig, Package, PackageFilter, Profile,
     RunningInstance, ScreenOrientation, StartOptions,
 };
-pub use envelope::{Envelope, SCHEMA_VERSION};
 pub use environment::{
     CapabilityMatrix, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
     EnvironmentSnapshot, EnvironmentValue, ToolSource, ToolState, ToolStatus, ValueSource,

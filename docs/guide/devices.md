@@ -33,13 +33,6 @@ for profile in profiles {
 }
 ```
 
-命令行：
-
-```sh
-avdkit devices profiles
-avdkit --json devices profiles
-```
-
 Android CLI 返回六个固定档位：`large_desktop`、`medium_desktop`、`medium_phone`、`medium_tablet`、`small_desktop`、`small_phone`。这不是 `avdmanager list device` 的完整设备目录。
 
 这条命令只提供 ID。Android CLI 没有可靠显示名称，因此 `display_name` 为 `unavailable`。avdkit 不把 `medium_phone` 猜成 `Medium Phone`。
@@ -75,13 +68,6 @@ Kit.profiles
 let devices = kit.list_devices().await?;
 let device = kit.get_device(&id).await?;
 ```
-
-```sh
-avdkit devices list
-avdkit devices get <id>
-```
-
-两个命令都支持全局 `--json`。
 
 `android emulator list --long` 使用按字符数补齐的文本表格。AVD 显示名称包含 CJK 字符时，显示宽度和字符数不同，后续列会错位。因此设备列表和详情的主数据源是 AVD 文件：
 

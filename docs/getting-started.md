@@ -1,6 +1,6 @@
 # 快速开始
 
-本文带你从源码构建 CLI，完成本机环境、能力和预设机型的第一次查询。概念和架构见[概念](guide/concepts.md)与[架构](explanation/architecture.md)。
+本文带你引入 `avdkit` crate，完成本机环境、能力和预设机型的第一次查询。概念和架构见[概念](guide/concepts.md)与[架构](explanation/architecture.md)。
 
 ## 前置条件
 
@@ -17,54 +17,43 @@ SDK 根目录按 `KitConfig.sdk_root`、`ANDROID_HOME`、`ANDROID_SDK_ROOT` 的�
 
 测试与实验只能创建带测试前缀的 AVD。前缀由品牌常量派生，当前为 `avdkit_test_`。不要用本库操作没有该前缀的设备，除非你明确知道自己在管理真实环境。
 
-## 构建
+## 引入依赖
 
-在仓库根目录：
+Rust 调用方只依赖包 `avdkit`（位于仓库 `crates/core`）。正式名称确定前不发布到 crates.io，通过 Git 或路径依赖引入：
 
-```sh
-cargo build -p avdkit-cli
+```toml
+[dependencies]
+avdkit = { git = "https://github.com/<owner>/<repo>", package = "avdkit" }
 ```
 
-可执行文件名为 `avdkit`。也可以不安装，直接：
+在仓库根目录可以编译并运行全部单元测试：
 
 ```sh
-cargo run -p avdkit-cli -- --help
+cargo test --workspace
 ```
 
-Rust 调用方依赖 workspace 包 `avdkit`（crate 目录是 `crates/core`）。正式名称确定前不发布到 crates.io，只通过 Git 或路径依赖使用。
-
-Swift 绑定需要另外构建 XCFramework，见 [Swift](guide/swift.md)。
+Swift 绑定需要构建 XCFramework，见 [Swift](guide/swift.md)。
 
 ## 第一次查询
 
-先看本机环境和能力：
-
-```sh
-cargo run -p avdkit-cli -- environment
-cargo run -p avdkit-cli -- capabilities
-```
-
-加上 `--json` 得到 `Envelope<T>`，字段与 Rust / Swift 共用同一套 `model`：
-
-```sh
-cargo run -p avdkit-cli -- --json devices profiles
-```
-
-成功时，`devices_profiles` 的能力状态为 `available`，实现名为 `android_cli`。Android CLI 不在 PATH 或 SDK 中时，该能力为 `unavailable`，原因是 `tool_not_found`，而不是 `not_implemented`。
-
-等价的 Rust 调用：
+构造 `Kit` 并查询本机环境、能力与预设机型：
 
 ```rust
 use avdkit::{Kit, KitConfig};
 
 let kit = Kit::new_async(KitConfig::default()).await?;
+
+let environment = kit.environment().await?;
+let capabilities = kit.capabilities().await?;
 let profiles = kit.profiles().await?;
 ```
+
+成功时，`devices_profiles` 的能力状态为 `available`，实现名为 `android_cli`。Android CLI 不在 PATH 或 SDK 中时，该能力为 `unavailable`，原因是 `tool_not_found`，而不是 `not_implemented`。所有返回类型与 Swift 绑定共用同一套可序列化的 `model` 契约。
 
 ## 下一步
 
 - 理解能力、策略和三种操作形态：[概念](guide/concepts.md)
 - 查询与管理 SDK 包：[SDK 包](guide/packages.md)
 - 列出已有设备：[设备](guide/devices.md)
-- 创建、启动、停止：[创建计划](guide/plans.md)、[运行时](guide/runtime.md)
-- 命令一览：[命令行](guide/cli.md)
+- 创建、启动、停止：[组合计划](guide/plans.md)、[运行时](guide/runtime.md)
+- 在 Swift 应用中接入：[Swift](guide/swift.md)

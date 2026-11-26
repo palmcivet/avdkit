@@ -21,14 +21,14 @@ pub use model::{
     environment_prefix, test_avd_prefix, AndroidCliMetrics, AvdId, BootStatus, Capability,
     CapabilityId, CapabilityMatrix, CapabilityState, Compensation, CompensationResult,
     CpuArchitecture, CreateDeviceDraft, DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft,
-    EditDeviceDraft, Envelope, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
+    EditDeviceDraft, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
     EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig,
     Host, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError, MoveDeviceDraft,
     OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan, PlanIntent, PlanKind,
     PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
     ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, ScreenOrientation, Serial,
     StartOptions, Timeouts, ToolNames, ToolPreference, ToolSource, ToolState, ToolStatus,
-    ValueSource, PRODUCT_NAME, SCHEMA_VERSION,
+    ValueSource, PRODUCT_NAME,
 };
 pub use operation::Operation;
 use routing::{Implementation, Router};

@@ -41,7 +41,7 @@ CommandSpec
 `CancellationToken` 可以克隆。任意克隆调用 `cancel()` 后，状态永久保持为已取消；重复取消没有额外副作用；尚未开始的调用不会启动进程；正在等待的调用返回 `cancelled`。
 
 ```text
-Swift Task / CLI 信号
+Swift Task / 调用方取消
   → Operation.cancel()
   → CancellationToken
   → Runner
@@ -64,7 +64,7 @@ Unix 上，`platform` 在启动前为每次普通调用建立独立进程组。�
 
 `Runner` 拥有短生命周期命令：查询、安装、删除和控制命令应当随调用结束而结束。
 
-emulator 主进程则要在创建它的 CLI 或应用退出后继续运行。`spawn_detached` 让它成为新会话首进程，把 stdout、stderr 写入文件且不设置 `kill_on_drop`；之后由运行实例发现与停止流程接管，见[运行时](../guide/runtime.md)。
+emulator 主进程则要在启动它的调用进程或宿主应用退出后继续运行。`spawn_detached` 让它成为新会话首进程，把 stdout、stderr 写入文件且不设置 `kill_on_drop`；之后由运行实例发现与停止流程接管，见[运行时](../guide/runtime.md)。
 
 ## 流式输出与完整捕获并存
 

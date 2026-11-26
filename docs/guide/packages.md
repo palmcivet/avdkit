@@ -32,14 +32,6 @@ let available = kit
     .await?;
 ```
 
-命令行：
-
-```sh
-avdkit packages list-installed
-avdkit packages list-available --api 36 --tag google_apis_playstore
-avdkit --json packages list-available --all-abis
-```
-
 `packages_list_installed` 的实现名为 `installed_sdk_files`，直接返回环境快照扫描到的包列表，不依赖外部工具。
 
 `packages_list_available` 的实现名为 `android_cli`，调用 `android --sdk=<SDK> sdk list --all` 并解析 `Available packages:` 区块。`PackageFilter` 默认将系统镜像限制为当前主机的 `host.android_abi`（例如 Apple Silicon 上只返回 `arm64-v8a`），避免返回本机无法原生运行的架构；设置 `all_abis: true` 或显式指定 `abi` 时返回对应架构。
@@ -60,15 +52,6 @@ while let Some(event) = operation.next_event().await {
 
 let result = operation.result().await?;
 kit.refresh().await?;
-```
-
-命令行要求显式传入 `--approve`：
-
-```sh
-avdkit packages install system-images/android-36/google_apis/arm64-v8a --approve
-avdkit packages remove system-images/android-36/google_apis/arm64-v8a --approve
-avdkit packages update --approve
-avdkit packages update emulator --approve
 ```
 
 `update(None)` 更新全部已安装包，`update(Some(id))` 只更新指定包，完成后返回 `OperationResult::PackagesUpdated { package }`。安装或移除完成后若需在 `list_installed()` 中看到最新快照，调用 `kit.refresh().await?`。

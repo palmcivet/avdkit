@@ -41,7 +41,7 @@ flowchart LR
 
 `model` 定义所有出口共用的记录、枚举、错误码、能力和计划。这里的类型可以序列化，但不执行 I/O，也不依赖 workspace 中的其他 crate。
 
-字段进入 `model`，意味着 Rust、CLI JSON 和语言绑定要共享它的语义。工具临时输出不应直接进入这一层。
+字段进入 `model`，意味着 Rust API 和语言绑定要共享它的语义。工具临时输出不应直接进入这一层。
 
 ### 平台与执行原语：`platform`、`process`、`avdfs`
 
@@ -75,9 +75,7 @@ flowchart LR
 
 固定工具选择由可单独测试的领域路由完成；预检、计划补偿和公共模型转换也属于这一层。Rust 调用方只需要依赖包 `avdkit`，不需要直接依赖内部 crate。
 
-### 出口：`cli`、`ffi`
-
-`cli` 将 `Kit` 映射为人类可读输出、查询 JSON 和长任务 NDJSON，并提供计划审批执行与运行时命令。
+### 出口：`ffi`
 
 `ffi` 用 UniFFI 导出 `Kit`、公共记录与枚举、异步方法和 `Operation`。Swift 易用层适配 `AsyncThrowingStream` 与 Task 取消；构建脚本生成 macOS arm64 XCFramework。
 
@@ -86,7 +84,7 @@ flowchart LR
 依赖始终从出口和领域层指向基础层，不能反向引用：
 
 ```text
-cli / ffi → core
+ffi       → core
 core      → env, drivers, avdfs, process, platform, model
 env       → drivers, process, platform, model
 drivers   → process, model
@@ -113,9 +111,8 @@ model     → 无 workspace 依赖
 - Android CLI 预设机型查询
 - AVD 文件设备列表与详情
 - 创建计划编译与执行
-- AVD 删除与测试设备清扫
+- AVD 删除
 - 运行实例、开机状态、启动与停止
-- CLI 包管理、计划与生命周期出口
 - Swift UniFFI 绑定和仅含 macOS arm64 切片的 XCFramework
 
 其他公开入口返回结构化的 `capability_unavailable`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。

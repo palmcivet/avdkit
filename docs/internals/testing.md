@@ -1,6 +1,6 @@
 # 测试
 
-公开基线同时约束编译器版本、Rust API、序列化格式、命令行行为和异步执行边界。它们共同保证调用方升级代码时，不会因为内部实现变化而静默得到不同的契约。
+公开基线同时约束编译器版本、Rust API、序列化格式和异步执行边界。它们共同保证调用方升级代码时，不会因为内部实现变化而静默得到不同的契约。
 
 ## Rust 版本与发布边界
 
@@ -30,21 +30,8 @@ Rust 调用方只依赖 `avdkit` 包。它重新导出的公共模型在 `model`
 - `CapabilityMatrix` 的可用与不可用状态
 - `Plan`、步骤和补偿
 - `Error`、失败步骤和底层诊断
-- CLI 使用 `Envelope<Error>` 输出的完整响应
 
-golden 文件会捕获字段改名、标签方式、字段顺序和结构层级变化。修改公共格式时必须显式更新 fixture，并同时判断是否需要调整 `SCHEMA_VERSION`。
-
-## CLI 进程级测试
-
-CLI 集成测试启动真实 `avdkit` 可执行文件，而不是只调用内部函数。测试覆盖：
-
-- 嵌套命令解析和成功 JSON 响应
-- Clap 用法错误返回退出码 `2`
-- 领域输入错误返回退出码 `2`
-- 计划创建、展示和显式审批
-- 长任务最终错误作为 NDJSON 最后一行输出
-
-查询成功响应写入 stdout，查询错误和诊断写入 stderr。长任务的事件和最终成功或错误全部写入 stdout，脚本只读取一条 NDJSON 流即可取得完整生命周期。
+golden 文件会捕获字段改名、标签方式、字段顺序和结构层级变化。修改公共格式时必须显式更新 fixture，避免无意破坏跨语言序列化契约。
 
 ## Blocking 边界
 
@@ -54,7 +41,7 @@ CLI 集成测试启动真实 `avdkit` 可执行文件，而不是只调用内部
 - `Kit::list_devices()` 和 `Kit::get_device()` 使用 blocking pool 扫描和读取 AVD 文件
 - blocking 任务无法完成时统一映射为 `internal`
 
-同步的 `Kit::new()` 仍可供没有异步运行时的调用方使用，并明确在当前线程完成探测。异步应用和 CLI 使用 `Kit::new_async()`。
+同步的 `Kit::new()` 仍可供没有异步运行时的调用方使用，并明确在当前线程完成探测。异步调用方使用 `Kit::new_async()`。
 
 ## 设备文件单元测试
 
@@ -82,6 +69,6 @@ AVDKIT_INTEGRATION=1 cargo test -p avdkit --test macos_arm64_integration -- --no
 8. 重复停止，验证幂等成功
 9. 删除 AVD 并确认设备查询返回 `device_not_found`
 
-测试作用域退出时还会按 AVD ID 查找并停止残留 emulator，再删除隔离目录。CLI 的 `devices cleanup-tests --approve` 可清扫默认 Android 用户目录中所有带测试前缀的残留 AVD；它会先幂等停止，再删除每个设备。
+测试作用域退出时还会按 AVD ID 查找并停止残留 emulator，再删除隔离目录。
 
 测试只消费已经安装的系统镜像，不隐式下载、不接受许可协议。没有兼容镜像时测试会明确失败并提示先安装镜像，避免常规集成测试意外产生数 GB 网络流量。

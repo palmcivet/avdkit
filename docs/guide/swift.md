@@ -1,6 +1,6 @@
 # Swift
 
-Rust 门面、CLI JSON 和 Swift 绑定共享 `model` 中的稳定语义。Swift 出口只负责语言运行时适配，不重新解释 Android 工具输出。
+Rust 门面和 Swift 绑定共享 `model` 中的稳定语义。Swift 出口只负责语言运行时适配，不重新解释 Android 工具输出。
 
 ## UniFFI 边界
 

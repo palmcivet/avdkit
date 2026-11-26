@@ -54,7 +54,7 @@ pub enum Event {
     Log {
         /// Stream that emitted the line.
         stream: LogStream,
-        /// Line content without outlet-specific formatting.
+        /// Line content without trailing line terminators.
         line: String,
     },
     /// The operation encountered a non-fatal condition.

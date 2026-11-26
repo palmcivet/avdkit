@@ -103,7 +103,7 @@ impl CapabilityId {
         Self::SnapshotsDelete,
     ];
 
-    /// Returns the stable snake-case identifier used by text outlets.
+    /// Returns the stable snake-case identifier.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Environment => "environment",
@@ -180,7 +180,7 @@ pub enum ReasonCode {
 }
 
 impl ReasonCode {
-    /// Returns the stable snake-case code used by text outlets.
+    /// Returns the stable snake-case code.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotImplemented => "not_implemented",

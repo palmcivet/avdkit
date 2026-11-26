@@ -1,6 +1,6 @@
 # 错误与 JSON
 
-所有出口共享 `model` 中的 `Error`、`Envelope` 和字段命名。调用方应匹配稳定码，而不是解析底层工具文本。
+所有出口共享 `model` 中的 `Error` 和字段命名。调用方应匹配稳定码，而不是解析底层工具文本。
 
 ## `Error`
 
@@ -38,20 +38,9 @@
 
 `ErrorCode` 标注 `#[non_exhaustive]`。Rust 调用方匹配时需要通配分支；Swift 把未知错误码映射为 `internal`，见 [Swift](../guide/swift.md)。
 
-## JSON 信封
+## JSON 序列化
 
-公开模型都可以序列化，字段统一使用 `snake_case`。CLI 的完整 JSON 响应使用：
-
-```json
-{
-  "schema_version": "0.1.0",
-  "data": {}
-}
-```
-
-`Envelope<T>` 的版本属于数据契约，不是 Android 工具版本。Rust API、CLI JSON 和 UniFFI 边界共用同一套 `model` 类型。
-
-计划文件同样包在信封里。`plan show` 与 `plan execute` 只接受与当前构建相同 `schema_version` 的文件。
+公开模型都可以序列化，字段统一使用 `snake_case`。Rust API 和 UniFFI 边界（例如 `ErrorRecord.details_json`、计划 JSON 以及未知变体的负载）共用同一套 `model` 类型与序列化格式。
 
 ## 可扩展枚举
 

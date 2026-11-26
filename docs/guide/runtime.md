@@ -4,12 +4,14 @@
 
 当前实现的运行时闭环只覆盖 macOS arm64。其他平台可以完成环境探测，但相关能力包含 `platform_not_supported`。
 
-```sh
-avdkit runtime running
-avdkit runtime boot-status <id>
-avdkit runtime start <id> [--cold] [--wipe-data] [--headless] [--multi-instance]
-avdkit runtime stop <id>
-avdkit runtime stop-all
+```rust
+use avdkit::StartOptions;
+
+let instances = kit.running().await?;
+let status = kit.boot_status(&id).await?;
+let start = kit.start(id.clone(), StartOptions::default());
+let stop = kit.stop(id);
+let stop_all = kit.stop_all();
 ```
 
 ## 运行实例发现
@@ -52,7 +54,7 @@ emulator 崩溃后，发现文件可能残留，文件名中的 PID 之后可能
 
 `wipe_data` 与 `multi_instance` 互斥：`-read-only` 以只读共享底层数据镜像为前提，不能同时重置数据分区，组合传入会在预检阶段返回 `invalid_input`。
 
-平台层让 emulator 成为新会话首进程，因此创建它的 CLI、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
+平台层让 emulator 成为新会话首进程，因此启动它的调用进程、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
 
 stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD ID（多实例下为 `<id>-<port>`）分隔的日志文件，不创建无人读取的管道。启动操作依次等待：
 

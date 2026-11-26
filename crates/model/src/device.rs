@@ -238,7 +238,7 @@ pub enum DefaultBootMode {
 }
 
 impl DefaultBootMode {
-    /// Returns the stable snake-case identifier used by text outlets.
+    /// Returns the stable snake-case identifier.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Quick => "quick",

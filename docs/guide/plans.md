@@ -2,8 +2,6 @@
 
 创建、编辑、重命名或迁移、克隆 AVD 都是由工具调用和文件事务组成的组合操作。公开 `Plan` 负责展示与审批；`core` 在执行前验证计划结构没有被篡改，再从计划保留的领域意图执行私有步骤。工具参数、临时路径和备份位置不进入公共契约。
 
-删除与测试设备清扫也要求显式审批，命令见[命令行](cli.md)。
-
 ## 计划类型与编译
 
 ```rust
@@ -32,8 +30,6 @@ let mut operation = kit.execute_plan(plan);
 
 `execute_plan` 与 `execute_plan_with_custom_steps` 会重新编译意图，并核对决定执行行为的结构：计划 ID、类型、内置步骤数量与顺序、步骤 ID、步骤类型以及补偿位置。结构被改写时返回 `invalid_input`；步骤描述只用于展示，不参与比较，库调整措辞后已保存的计划仍可执行。计划合法性先于能力检查。
 
-CLI 把计划写成 `Envelope<Plan>`。`plan show` 与 `plan execute` 只接受与当前构建相同 `schema_version` 的文件，否则返回 `invalid_input`。
-
 ## 预检与并发锁
 
 执行固定使用 `Kit` 持有的环境快照进行一次性预检：
@@ -61,7 +57,7 @@ CLI 把计划写成 `Envelope<Plan>`。`plan show` 与 `plan execute` 只接受�
 
 如果进程因崩溃或强制终止未能完成收尾，下次构造 `Kit` 或调用 `refresh()` 时，环境探测会扫描 `plans/` 目录：凡是持有者 PID 已退出的日志都会进入 `snapshot.incomplete_plans`，并附带 `incomplete_plan` 环境诊断。日志内容保持品牌中立，改名后仍可读取。
 
-调用方可通过 `kit.recover_incomplete_plans()`（CLI 为 `plan recover --approve`）执行恢复操作：
+调用方可通过 `kit.recover_incomplete_plans()` 执行恢复操作：
 
 - 恢复操作与常规写计划一样获取恢复锁、进程写锁与目标 AVD 目录锁，并通过 `adb` 确认涉及的设备未在运行。
 - 对中断的 `create_device` 和 `duplicate_device` 清理半成品目录、索引与备份；对中断的 `edit_device` 和 `move_device` 从操作备份还原原始配置、目录位置与索引文件，随后移除已恢复的日志条目并返回 `PlansRecovered`。
