@@ -7,8 +7,9 @@
 ```sh
 avdkit runtime running
 avdkit runtime boot-status <id>
-avdkit runtime start <id>
+avdkit runtime start <id> [--cold] [--wipe-data] [--headless] [--multi-instance]
 avdkit runtime stop <id>
+avdkit runtime stop-all
 ```
 
 ## 运行实例发现
@@ -29,34 +30,43 @@ emulator 崩溃后，发现文件可能残留，文件名中的 PID 之后可能
 
 ## 开机状态
 
-`boot_status()` 没有找到实例时返回 `offline`；adb 尚未进入 `device` 状态或系统服务尚未就绪时返回 `booting`。
+`boot_status()` 没有找到实例时返回 `offline`；adb 尚未进入 `device` 状态或系统服务尚未就绪时返回 `booting`；超过连接或开机时间上限仍未就绪时返回 `stuck`。
 
 `ready` 同时要求：
 
 - `getprop sys.boot_completed` 输出 `1`
 - `pm path android` 成功并返回 Android framework 包路径
 
+`stuck` 通过存活发现文件的年龄无状态判定：模拟器进程存活但超过 60 秒仍未在 adb 进入 `device` 状态，或进入 `device` 状态后超过 300 秒仍未满足上述两项就绪条件时，报告 `stuck`。同一 AVD 存在多个实例时，任一实例处于 `stuck` 优先报告 `stuck`，否则任一实例尚未就绪时报告 `booting`。
+
 开机期间的 offline、暂时 not found、命令失败或服务尚未发布都视为未就绪，而不是立即把启动操作判为工具错误。
 
-## 脱离启动
+## 脱离启动与启动选项
 
-默认启动直接执行 `emulator -avd <id>`。平台层让 emulator 成为新会话首进程，因此创建它的 CLI、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
+默认启动直接执行 `emulator -avd <id>`（能力 `runtime_start`）；传入非默认 `StartOptions` 时检查 `runtime_start_custom` 并追加对应参数：
 
-stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD ID 分隔的日志文件，不创建无人读取的管道。启动操作依次等待：
+- `cold: true`：传入 `-no-snapshot-load`
+- `wipe_data: true`：传入 `-wipe-data`
+- `headless: true`：传入 `-no-window`
+- `multi_instance: true`：在 `5554..=5584` 偶数端口范围内跳过已发现实例与同进程并发预留端口，并通过本地回环绑定验证 `(port, port + 1)` 端口对空闲后传入 `-port <port> -read-only`
+
+`wipe_data` 与 `multi_instance` 互斥：`-read-only` 以只读共享底层数据镜像为前提，不能同时重置数据分区，组合传入会在预检阶段返回 `invalid_input`。
+
+平台层让 emulator 成为新会话首进程，因此创建它的 CLI、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
+
+stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD ID（多实例下为 `<id>-<port>`）分隔的日志文件，不创建无人读取的管道。启动操作依次等待：
 
 1. 存活的发现文件，预设超时 15 秒
 2. adb 中对应的 serial，预设超时 60 秒
 3. 两项开机条件，预设总超时 300 秒
 
-目标已经运行时不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。
+使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
 
 本次启动的 emulator 在等待期间提前退出时，返回 `launch_failed`，日志和退出状态进入 `Diagnostic`。超时或取消会强制清理本次启动的进程组；已在运行的实例不属于本次操作，不会被清理。
 
-自定义启动参数返回 `capability_unavailable`，原因是 `not_implemented`。
-
 ## 停止与强制终止
 
-有 adb 时，停止流程对目标实例执行 `adb -s <serial> emu kill`，随后同时等待 serial 从 adb 消失以及发现文件中的 emulator 进程退出。两项都满足才报告成功。PID 已被无关进程复用时视为 emulator 已退出，也不会收到信号。
+有 adb 时，`stop(id)` 对该 AVD 下所有已发现运行实例执行 `adb -s <serial> emu kill`，随后同时等待 serial 从 adb 消失以及发现文件中的 emulator 进程退出。两项都满足才报告成功。PID 已被无关进程复用时视为 emulator 已退出，也不会收到信号；若实例没有已知宿主 PID（仅通过 adb 回退识别），优雅等待超时后直接返回 `timeout`，不会进行无效的信号升级等待。
 
 优雅停止十秒后仍未完成时：
 
@@ -66,7 +76,7 @@ stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD 
 
 adb 不可用但 Android CLI 可用时，固定路由回退到 `android emulator stop <id>`，仍用存活发现文件中的 PID 确认退出并在需要时升级信号。已经停止的目标按幂等成功处理。
 
-`runtime_stop_all` 当前返回 `not_implemented`。
+`stop_all()`（能力 `runtime_stop_all`）使用同一停止与信号升级策略停止当前发现的全部运行实例，完成后返回 `OperationResult::DevicesStopped { ids }`；无运行实例时幂等返回空列表。
 
 ## 取消与平台边界
 

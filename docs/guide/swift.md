@@ -6,8 +6,8 @@ Rust 门面、CLI JSON 和 Swift 绑定共享 `model` 中的稳定语义。Swift
 
 `avdkit-ffi` 生成静态库、动态库和 Rust `rlib`。UniFFI 导出：
 
-- `Kit` 及同步构造、异步查询、计划编译与执行（`planCreate`、`planEdit`、`planMove`、`planDuplicate`、`executePlan`、`executePlanWithCustomSteps`、`recoverIncompletePlans`）和领域方法
-- 环境（含 `IncompletePlan`）、能力、设备、硬件配置（`defaultHardwareConfig()`、`ScreenOrientation`、`GpuMode`、`DefaultBootMode`）、包、计划、事件和结果记录与枚举
+- `Kit` 及同步构造、异步查询、计划编译与执行（`planCreate`、`planEdit`、`planMove`、`planDuplicate`、`executePlan`、`executePlanWithCustomSteps`、`recoverIncompletePlans`）、运行时控制（`start`、`stop`、`stopAll`）和领域方法
+- 环境（含 `IncompletePlan`）、能力、设备、硬件配置（`defaultHardwareConfig()`、`ScreenOrientation`、`GpuMode`、`DefaultBootMode`）、启动选项（`StartOptions` 默认字段值与 `defaultStartOptions()`）、包、计划、事件和结果记录与枚举
 - 自定义计划步骤扩展函数 `appendCustomStep(plan:id:description:)` 与回调协议 `CustomStepHandler`（返回的 `BindingError` 保留原始稳定错误码）
 - 稳定错误码对应的 `BindingError` 变体
 - `Operation.nextEvent()`、`cancel()` 和 `result()`

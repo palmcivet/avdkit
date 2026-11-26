@@ -1,8 +1,15 @@
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 use model::{
     AvdId, BootStatus, Diagnostic, EnvironmentSnapshot, Error, ErrorCode, Event, Field,
-    OperationResult, RunningInstance, Serial,
+    OperationResult, RunningInstance, Serial, StartOptions,
 };
 use process::CancellationToken;
 use tokio::{sync::mpsc, time::Instant};
@@ -19,6 +26,8 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const FIRST_CONSOLE_PORT: u16 = 5554;
+const LAST_CONSOLE_PORT: u16 = 5584;
 
 #[derive(Clone, Copy)]
 struct LifecycleTimeouts {
@@ -44,12 +53,52 @@ struct DiscoveryRecord {
     id: AvdId,
     serial: String,
     pid: u32,
+    elapsed: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
 struct DiscoveredInstance {
-    public: RunningInstance,
+    id: AvdId,
+    serial: Serial,
+    pid: Field<u32>,
     state: String,
+    elapsed: Option<Duration>,
+}
+
+impl DiscoveredInstance {
+    fn into_public(self) -> RunningInstance {
+        RunningInstance {
+            id: self.id,
+            serial: Field::present(self.serial),
+            pid: self.pid,
+        }
+    }
+}
+
+struct RuntimeProbe {
+    instances: Vec<DiscoveredInstance>,
+    records: Vec<DiscoveryRecord>,
+}
+
+enum StartPhase {
+    Discovery,
+    Adb(Serial),
+    Boot(Serial),
+}
+
+static RESERVED_PORTS: OnceLock<Mutex<BTreeSet<u16>>> = OnceLock::new();
+
+struct ReservedPort(u16);
+
+impl Drop for ReservedPort {
+    fn drop(&mut self) {
+        if let Ok(mut reserved) = RESERVED_PORTS
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+        {
+            reserved.remove(&self.0);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +142,7 @@ pub(crate) async fn running(snapshot: &EnvironmentSnapshot) -> Result<Vec<Runnin
         .map(|instances| {
             instances
                 .into_iter()
-                .map(|instance| instance.public)
+                .map(DiscoveredInstance::into_public)
                 .collect()
         })
 }
@@ -103,17 +152,26 @@ pub(crate) async fn boot_status(
     id: &AvdId,
 ) -> Result<BootStatus, Error> {
     let cancellation = CancellationToken::new();
-    boot_status_with_backend(&RealBackend::new(), snapshot, id, &cancellation).await
+    boot_status_with_backend(
+        &RealBackend::new(),
+        snapshot,
+        id,
+        &cancellation,
+        PRESET_TIMEOUTS,
+    )
+    .await
 }
 
 pub(crate) async fn start(
     id: AvdId,
+    options: StartOptions,
     snapshot: EnvironmentSnapshot,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
     start_with_backend(
         id,
+        options,
         snapshot,
         events,
         cancellation,
@@ -131,16 +189,37 @@ pub(crate) async fn stop(
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
-    stop_with_backend(
-        id,
-        snapshot,
+    stop_matching(
+        Some(&id),
+        &snapshot,
         StopStrategy { use_adb, metrics },
-        events,
-        cancellation,
-        Arc::new(RealBackend::new()),
+        &events,
+        &cancellation,
+        &RealBackend::new(),
         PRESET_TIMEOUTS,
     )
-    .await
+    .await?;
+    Ok(OperationResult::DeviceStopped { id })
+}
+
+pub(crate) async fn stop_all(
+    snapshot: EnvironmentSnapshot,
+    use_adb: bool,
+    metrics: model::AndroidCliMetrics,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    let ids = stop_matching(
+        None,
+        &snapshot,
+        StopStrategy { use_adb, metrics },
+        &events,
+        &cancellation,
+        &RealBackend::new(),
+        PRESET_TIMEOUTS,
+    )
+    .await?;
+    Ok(OperationResult::DevicesStopped { ids })
 }
 
 pub(crate) async fn is_running(
@@ -149,10 +228,16 @@ pub(crate) async fn is_running(
     id: &AvdId,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
-    Ok(discover(backend, snapshot, cancellation)
-        .await?
-        .iter()
-        .any(|instance| &instance.public.id == id))
+    let records = discovery_records(snapshot, backend).await?;
+    if records.iter().any(|record| &record.id == id) {
+        return Ok(true);
+    }
+    Ok(
+        discover_with_records(backend, snapshot, &records, cancellation)
+            .await?
+            .iter()
+            .any(|instance| &instance.id == id),
+    )
 }
 
 async fn discover(
@@ -160,18 +245,46 @@ async fn discover(
     snapshot: &EnvironmentSnapshot,
     cancellation: &CancellationToken,
 ) -> Result<Vec<DiscoveredInstance>, Error> {
+    Ok(probe_runtime(backend, snapshot, cancellation)
+        .await?
+        .instances)
+}
+
+async fn probe_runtime(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    cancellation: &CancellationToken,
+) -> Result<RuntimeProbe, Error> {
+    let records = discovery_records(snapshot, backend).await?;
+    let instances = discover_with_records(backend, snapshot, &records, cancellation).await?;
+    Ok(RuntimeProbe { instances, records })
+}
+
+async fn adb_devices(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    cancellation: &CancellationToken,
+) -> Result<Vec<drivers::adb::Device>, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
     let environment = drivers::ToolEnvironment::from(&snapshot.paths);
     let output = backend
         .execute(
-            drivers::Invocation::adb(adb.clone(), ["devices".into(), "-l".into()])
+            drivers::Invocation::adb(adb, ["devices".into(), "-l".into()])
                 .with_environment(&environment),
             cancellation,
             ADB_QUERY_TIMEOUT,
         )
         .await?;
-    let devices = drivers::adb::parse_devices(&output)?;
-    let records = discovery_records(snapshot, backend).await?;
+    drivers::adb::parse_devices(&output)
+}
+
+async fn discover_with_records(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    records: &[DiscoveryRecord],
+    cancellation: &CancellationToken,
+) -> Result<Vec<DiscoveredInstance>, Error> {
+    let devices = adb_devices(backend, snapshot, cancellation).await?;
     let mut instances = Vec::new();
     for device in devices
         .into_iter()
@@ -182,48 +295,47 @@ async fn discover(
             .find(|record| record.serial == device.serial)
             .cloned();
         let identity = if let Some(record) = record {
-            Some((record.id, Field::present(record.pid)))
+            Some((record.id, Field::present(record.pid), record.elapsed))
         } else if device.state == "device" {
-            resolve_name(backend, &adb, &environment, &device.serial, cancellation)
+            resolve_name(backend, snapshot, &device.serial, cancellation)
                 .await?
-                .map(|id| (id, Field::Unavailable))
+                .map(|id| (id, Field::Unavailable, None))
         } else {
             None
         };
-        let Some((id, pid)) = identity else {
+        let Some((id, pid, elapsed)) = identity else {
             continue;
         };
         let serial = Serial::new(device.serial).map_err(Error::from)?;
         instances.push(DiscoveredInstance {
-            public: RunningInstance {
-                id,
-                serial: Field::present(serial),
-                pid,
-            },
+            id,
+            serial,
+            pid,
             state: device.state,
+            elapsed,
         });
     }
     instances.sort_by(|left, right| {
-        left.public
-            .id
+        left.id
             .as_str()
-            .cmp(right.public.id.as_str())
-            .then_with(|| field_serial(&left.public.serial).cmp(field_serial(&right.public.serial)))
+            .cmp(right.id.as_str())
+            .then_with(|| left.serial.as_str().cmp(right.serial.as_str()))
     });
     Ok(instances)
 }
 
 async fn resolve_name(
     backend: &dyn Backend,
-    adb: &Path,
-    environment: &drivers::ToolEnvironment,
+    snapshot: &EnvironmentSnapshot,
     serial: &str,
     cancellation: &CancellationToken,
 ) -> Result<Option<AvdId>, Error> {
+    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
     let property = backend
         .execute(
             drivers::Invocation::adb(
-                adb.to_path_buf(),
+                adb.clone(),
                 [
                     "-s".into(),
                     serial.into(),
@@ -232,7 +344,7 @@ async fn resolve_name(
                     "ro.boot.qemu.avd_name".into(),
                 ],
             )
-            .with_environment(environment),
+            .with_environment(&environment),
             cancellation,
             ADB_QUERY_TIMEOUT,
         )
@@ -249,7 +361,7 @@ async fn resolve_name(
     let console = backend
         .execute(
             drivers::Invocation::adb(
-                adb.to_path_buf(),
+                adb,
                 [
                     "-s".into(),
                     serial.into(),
@@ -258,7 +370,7 @@ async fn resolve_name(
                     "name".into(),
                 ],
             )
-            .with_environment(environment),
+            .with_environment(&environment),
             cancellation,
             Duration::from_secs(2),
         )
@@ -275,33 +387,75 @@ async fn boot_status_with_backend(
     snapshot: &EnvironmentSnapshot,
     id: &AvdId,
     cancellation: &CancellationToken,
+    timeouts: LifecycleTimeouts,
 ) -> Result<BootStatus, Error> {
-    let instances = discover(backend, snapshot, cancellation).await?;
-    let Some(instance) = instances
-        .into_iter()
-        .find(|instance| &instance.public.id == id)
-    else {
+    let probe = probe_runtime(backend, snapshot, cancellation).await?;
+    let instances = probe
+        .instances
+        .iter()
+        .filter(|instance| &instance.id == id)
+        .collect::<Vec<_>>();
+    let unattached_records = probe
+        .records
+        .iter()
+        .filter(|record| {
+            &record.id == id
+                && !instances
+                    .iter()
+                    .any(|instance| instance.serial.as_str() == record.serial)
+        })
+        .collect::<Vec<_>>();
+    if instances.is_empty() && unattached_records.is_empty() {
         return Ok(BootStatus::Offline);
-    };
-    if instance.state != "device" {
-        return Ok(BootStatus::Booting);
     }
-    if readiness(backend, snapshot, &instance.public, cancellation).await? {
-        Ok(BootStatus::Ready)
+
+    let mut any_stuck = unattached_records.iter().any(|record| {
+        record
+            .elapsed
+            .is_some_and(|age| age >= timeouts.adb_connect)
+    });
+    let mut any_booting = unattached_records.iter().any(|record| {
+        record
+            .elapsed
+            .map_or(true, |age| age < timeouts.adb_connect)
+    });
+
+    for instance in instances {
+        if instance.state == "device" {
+            if readiness(backend, snapshot, instance.serial.as_str(), cancellation).await? {
+                continue;
+            }
+            if instance.elapsed.is_some_and(|age| age >= timeouts.boot) {
+                any_stuck = true;
+            } else {
+                any_booting = true;
+            }
+        } else if instance
+            .elapsed
+            .is_some_and(|age| age >= timeouts.adb_connect)
+        {
+            any_stuck = true;
+        } else {
+            any_booting = true;
+        }
+    }
+
+    Ok(if any_stuck {
+        BootStatus::Stuck
+    } else if any_booting {
+        BootStatus::Booting
     } else {
-        Ok(BootStatus::Booting)
-    }
+        BootStatus::Ready
+    })
 }
 
 async fn readiness(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
-    instance: &RunningInstance,
+    serial: &str,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-    let serial = field_serial_value(&instance.serial)
-        .ok_or_else(|| Error::new(ErrorCode::Internal, "running emulator has no adb serial"))?;
     let environment = drivers::ToolEnvironment::from(&snapshot.paths);
     let boot = backend
         .execute(
@@ -355,22 +509,31 @@ async fn readiness(
 
 async fn start_with_backend(
     id: AvdId,
+    options: StartOptions,
     snapshot: EnvironmentSnapshot,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
     timeouts: LifecycleTimeouts,
 ) -> Result<OperationResult, Error> {
-    if is_running(backend.as_ref(), &snapshot, &id, &cancellation).await? {
-        return wait_for_running_instance(
-            backend.as_ref(),
-            &snapshot,
-            &id,
-            &events,
-            &cancellation,
-            timeouts,
-        )
-        .await;
+    if !options.multi_instance
+        && is_running(backend.as_ref(), &snapshot, &id, &cancellation).await?
+    {
+        if options.is_default() {
+            return wait_for_running_instance(
+                backend.as_ref(),
+                &snapshot,
+                &id,
+                &events,
+                &cancellation,
+                timeouts,
+            )
+            .await;
+        }
+        return Err(Error::new(
+            ErrorCode::DeviceRunning,
+            format!("Android virtual device {id} is already running"),
+        ));
     }
     let avd_root = snapshot.paths.avd_root.clone();
     let user_root = snapshot.paths.user_root.clone();
@@ -382,9 +545,18 @@ async fn start_with_backend(
     })
     .await?;
 
+    let mut reserved_port = if options.multi_instance {
+        Some(allocate_console_port(backend.as_ref(), &snapshot, &cancellation).await?)
+    } else {
+        None
+    };
+    let allocated_port = reserved_port.as_ref().map(|reserved| reserved.0);
+
     let emulator = tool_path(&snapshot, &snapshot.tool_names.emulator)?;
     let environment = drivers::ToolEnvironment::from(&snapshot.paths);
-    let log_directory = snapshot.paths.data_root.join("logs").join(id.as_str());
+    let log_folder =
+        allocated_port.map_or_else(|| id.as_str().to_owned(), |port| format!("{id}-{port}"));
+    let log_directory = snapshot.paths.data_root.join("logs").join(log_folder);
     let stdout_path = log_directory.join("stdout.log");
     let stderr_path = log_directory.join("stderr.log");
     blocking({
@@ -394,9 +566,9 @@ async fn start_with_backend(
     .await?;
 
     send_started(&events, "launch", "launch emulator in a detached session");
+    let args = emulator_args(&id, &options, allocated_port);
     let invocation =
-        drivers::Invocation::emulator(emulator, ["-avd".into(), id.as_str().to_owned()])
-            .with_environment(&environment);
+        drivers::Invocation::emulator(emulator, args.clone()).with_environment(&environment);
     let mut child = backend.spawn_detached(
         invocation.command(),
         &stdout_path,
@@ -412,8 +584,7 @@ async fn start_with_backend(
     );
 
     let started = Instant::now();
-    let mut discovery_finished = false;
-    let mut adb_finished = false;
+    let mut phase = StartPhase::Discovery;
     send_started(
         &events,
         "wait_discovery",
@@ -424,18 +595,20 @@ async fn start_with_backend(
             return Err(Error::new(ErrorCode::Cancelled, "emulator start cancelled"));
         }
         if let Some(status) = child.try_exit()? {
-            return Err(launch_error(&id, status, &stdout_path, &stderr_path));
+            return Err(launch_error(&id, &args, status, &stdout_path, &stderr_path));
         }
 
-        if !discovery_finished {
+        if let StartPhase::Discovery = phase {
             let records = discovery_records(&snapshot, backend.as_ref()).await?;
-            if records
-                .iter()
-                .any(|record| record.id == id && record.pid == launched_pid)
+            if let Some(record) = records
+                .into_iter()
+                .find(|record| record.id == id && record.pid == launched_pid)
             {
-                discovery_finished = true;
+                let serial = Serial::new(record.serial).map_err(Error::from)?;
+                let _ = reserved_port.take();
                 send_finished(&events, "wait_discovery", "discovery file is live");
                 send_started(&events, "wait_adb", "wait for adb connection");
+                phase = StartPhase::Adb(serial);
             } else if started.elapsed() >= timeouts.discovery {
                 return Err(Error::new(
                     ErrorCode::Timeout,
@@ -444,40 +617,124 @@ async fn start_with_backend(
             }
         }
 
-        if discovery_finished {
-            let instances = discover(backend.as_ref(), &snapshot, &cancellation).await?;
-            if let Some(instance) = instances
+        if let StartPhase::Adb(ref serial) | StartPhase::Boot(ref serial) = phase {
+            let serial = serial.clone();
+            let devices = adb_devices(backend.as_ref(), &snapshot, &cancellation).await?;
+            if let Some(device) = devices
                 .into_iter()
-                .find(|instance| instance.public.id == id)
+                .find(|device| device.serial == serial.as_str())
             {
-                if !adb_finished {
-                    adb_finished = true;
+                if matches!(phase, StartPhase::Adb(_)) {
                     send_finished(&events, "wait_adb", "emulator appeared in adb");
                     send_started(&events, "wait_boot", "wait for Android boot readiness");
+                    phase = StartPhase::Boot(serial.clone());
                 }
-                if readiness(backend.as_ref(), &snapshot, &instance.public, &cancellation).await? {
+                if device.state == "device"
+                    && readiness(backend.as_ref(), &snapshot, serial.as_str(), &cancellation)
+                        .await?
+                {
                     send_finished(&events, "wait_boot", "Android is ready");
                     process_guard.disarm();
                     return Ok(OperationResult::DeviceStarted {
-                        instance: instance.public,
+                        instance: RunningInstance {
+                            id,
+                            serial: Field::present(serial),
+                            pid: Field::present(launched_pid),
+                        },
                     });
                 }
-            } else if !adb_finished && started.elapsed() >= timeouts.adb_connect {
+            } else if matches!(phase, StartPhase::Adb(_))
+                && started.elapsed() >= timeouts.adb_connect
+            {
                 return Err(Error::new(
                     ErrorCode::Timeout,
                     "timed out waiting for emulator adb connection",
                 ));
             }
+            if matches!(phase, StartPhase::Boot(_)) && started.elapsed() >= timeouts.boot {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "timed out waiting for Android to boot",
+                ));
+            }
         }
 
-        if adb_finished && started.elapsed() >= timeouts.boot {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                "timed out waiting for Android to boot",
-            ));
-        }
         tokio::time::sleep(timeouts.poll).await;
     }
+}
+
+fn emulator_args(id: &AvdId, options: &StartOptions, port: Option<u16>) -> Vec<String> {
+    let mut args = vec!["-avd".into(), id.as_str().to_owned()];
+    if let Some(port) = port {
+        args.push("-port".into());
+        args.push(port.to_string());
+    }
+    if options.cold {
+        args.push("-no-snapshot-load".into());
+    }
+    if options.wipe_data {
+        args.push("-wipe-data".into());
+    }
+    if options.headless {
+        args.push("-no-window".into());
+    }
+    if options.multi_instance {
+        args.push("-read-only".into());
+    }
+    args
+}
+
+async fn allocate_console_port(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    cancellation: &CancellationToken,
+) -> Result<ReservedPort, Error> {
+    let devices = adb_devices(backend, snapshot, cancellation).await?;
+    let records = discovery_records(snapshot, backend).await?;
+    let used_ports = devices
+        .iter()
+        .map(|device| device.serial.as_str())
+        .chain(records.iter().map(|record| record.serial.as_str()))
+        .filter_map(parse_serial_port)
+        .collect::<BTreeSet<_>>();
+    blocking(move || select_free_console_port(&used_ports)).await
+}
+
+fn select_free_console_port(used_ports: &BTreeSet<u16>) -> Result<ReservedPort, Error> {
+    let mut reserved = RESERVED_PORTS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .map_err(|_| Error::new(ErrorCode::Internal, "port reservation lock is poisoned"))?;
+    let port = (FIRST_CONSOLE_PORT..=LAST_CONSOLE_PORT)
+        .step_by(2)
+        .find(|port| {
+            !used_ports.contains(port) && !reserved.contains(port) && is_port_pair_free(*port)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::PreconditionFailed,
+                format!(
+                    "no free emulator console port pair available in {FIRST_CONSOLE_PORT}..={LAST_CONSOLE_PORT}"
+                ),
+            )
+        })?;
+    reserved.insert(port);
+    Ok(ReservedPort(port))
+}
+
+fn is_port_pair_free(console_port: u16) -> bool {
+    let Ok(_console) = TcpListener::bind((Ipv4Addr::LOCALHOST, console_port)) else {
+        return false;
+    };
+    TcpListener::bind((Ipv4Addr::LOCALHOST, console_port + 1)).is_ok()
+}
+
+fn parse_serial_port(serial: &str) -> Option<u16> {
+    serial
+        .strip_prefix("emulator-")
+        .unwrap_or(serial)
+        .parse::<u16>()
+        .ok()
 }
 
 async fn wait_for_running_instance(
@@ -498,23 +755,25 @@ async fn wait_for_running_instance(
         if cancellation.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled, "emulator start cancelled"));
         }
-        let Some(instance) = discover(backend, snapshot, cancellation)
-            .await?
+        let probe = probe_runtime(backend, snapshot, cancellation).await?;
+        if let Some(instance) = probe
+            .instances
             .into_iter()
-            .find(|instance| &instance.public.id == id)
-        else {
+            .find(|instance| &instance.id == id)
+        {
+            if instance.state == "device"
+                && readiness(backend, snapshot, instance.serial.as_str(), cancellation).await?
+            {
+                send_finished(events, "wait_boot", "Android is ready");
+                return Ok(OperationResult::DeviceStarted {
+                    instance: instance.into_public(),
+                });
+            }
+        } else if !probe.records.iter().any(|record| &record.id == id) {
             return Err(Error::new(
                 ErrorCode::LaunchFailed,
                 format!("emulator for {id} stopped before Android was ready"),
             ));
-        };
-        if instance.state == "device"
-            && readiness(backend, snapshot, &instance.public, cancellation).await?
-        {
-            send_finished(events, "wait_boot", "Android is ready");
-            return Ok(OperationResult::DeviceStarted {
-                instance: instance.public,
-            });
         }
         if Instant::now() >= deadline {
             return Err(Error::new(
@@ -526,102 +785,165 @@ async fn wait_for_running_instance(
     }
 }
 
-async fn stop_with_backend(
-    id: AvdId,
-    snapshot: EnvironmentSnapshot,
+async fn stop_matching(
+    target: Option<&AvdId>,
+    snapshot: &EnvironmentSnapshot,
     strategy: StopStrategy,
-    events: mpsc::UnboundedSender<Event>,
-    cancellation: CancellationToken,
-    backend: Arc<dyn Backend>,
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+    backend: &dyn Backend,
     timeouts: LifecycleTimeouts,
-) -> Result<OperationResult, Error> {
-    let records = discovery_records(&snapshot, backend.as_ref()).await?;
-    let matching_records = records
-        .into_iter()
-        .filter(|record| record.id == id)
-        .collect::<Vec<_>>();
+) -> Result<Vec<AvdId>, Error> {
     if strategy.use_adb {
-        let instances = discover(backend.as_ref(), &snapshot, &cancellation)
-            .await?
+        let probe = probe_runtime(backend, snapshot, cancellation).await?;
+        let instances = probe
+            .instances
             .into_iter()
-            .filter(|instance| instance.public.id == id)
+            .filter(|instance| target.map_or(true, |id| &instance.id == id))
             .collect::<Vec<_>>();
-        if instances.is_empty() && matching_records.is_empty() {
-            return Ok(OperationResult::DeviceStopped { id });
+        let records = probe
+            .records
+            .into_iter()
+            .filter(|record| target.map_or(true, |id| &record.id == id))
+            .collect::<Vec<_>>();
+        if instances.is_empty() && records.is_empty() {
+            return Ok(Vec::new());
         }
-        send_started(&events, "stop", "request emulator shutdown through adb");
-        let adb = tool_path(&snapshot, &snapshot.tool_names.adb)?;
-        let environment = drivers::ToolEnvironment::from(&snapshot.paths);
-        for instance in &instances {
-            let Some(serial) = field_serial_value(&instance.public.serial) else {
-                continue;
-            };
-            let output = backend
-                .execute(
-                    drivers::Invocation::adb(
-                        adb.clone(),
-                        ["-s".into(), serial.into(), "emu".into(), "kill".into()],
-                    )
-                    .with_environment(&environment),
-                    &cancellation,
-                    ADB_QUERY_TIMEOUT,
-                )
-                .await;
-            match output {
-                Ok(output) if drivers::adb::emu_kill_succeeded(&output) => {}
-                Ok(_) => {
-                    let _ = events.send(Event::Warning {
-                        message: format!("adb did not confirm shutdown for {serial}"),
-                    });
-                }
-                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
-                Err(error) => {
-                    let _ = events.send(Event::Warning {
-                        message: format!("adb shutdown request failed for {serial}: {error}"),
-                    });
-                }
-            }
-        }
-        send_finished(&events, "stop", "shutdown request sent");
+        let ids = unique_ids(
+            instances
+                .iter()
+                .map(|instance| &instance.id)
+                .chain(records.iter().map(|record| &record.id)),
+        );
         let serials = instances
             .iter()
-            .filter_map(|instance| field_serial_value(&instance.public.serial).map(str::to_owned))
+            .map(|instance| instance.serial.as_str().to_owned())
             .collect::<Vec<_>>();
-        let pids = matching_records
-            .iter()
-            .map(|record| record.pid)
-            .collect::<Vec<_>>();
+        let pids = records.iter().map(|record| record.pid).collect::<Vec<_>>();
+        send_started(events, "stop", "request emulator shutdown through adb");
+        request_adb_kill(backend, snapshot, &serials, events, cancellation).await?;
+        send_finished(events, "stop", "shutdown request sent");
         wait_then_force(
-            backend.as_ref(),
-            &snapshot,
+            backend,
+            snapshot,
             &serials,
             &pids,
-            &events,
-            &cancellation,
+            events,
+            cancellation,
             timeouts,
         )
         .await?;
+        Ok(ids)
     } else {
-        if matching_records.is_empty() {
-            return Ok(OperationResult::DeviceStopped { id });
+        let records = discovery_records(snapshot, backend)
+            .await?
+            .into_iter()
+            .filter(|record| target.map_or(true, |id| &record.id == id))
+            .collect::<Vec<_>>();
+        if records.is_empty() {
+            return Ok(Vec::new());
         }
+        let ids = unique_ids(records.iter().map(|record| &record.id));
+        let pids = records.iter().map(|record| record.pid).collect::<Vec<_>>();
         send_started(
-            &events,
+            events,
             "stop",
             "request emulator shutdown through Android CLI",
         );
-        let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
-        let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+        request_android_cli_stop(
+            backend,
+            snapshot,
+            strategy.metrics,
+            &ids,
+            events,
+            cancellation,
+        )
+        .await?;
+        send_finished(events, "stop", "shutdown request completed");
+        wait_then_force(
+            backend,
+            snapshot,
+            &[],
+            &pids,
+            events,
+            cancellation,
+            timeouts,
+        )
+        .await?;
+        Ok(ids)
+    }
+}
+
+fn unique_ids<'a>(iter: impl Iterator<Item = &'a AvdId>) -> Vec<AvdId> {
+    let mut ids = iter.cloned().collect::<Vec<_>>();
+    ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    ids.dedup();
+    ids
+}
+
+async fn request_adb_kill(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    serials: &[String],
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+) -> Result<(), Error> {
+    if serials.is_empty() {
+        return Ok(());
+    }
+    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    for serial in serials {
+        let output = backend
+            .execute(
+                drivers::Invocation::adb(
+                    adb.clone(),
+                    ["-s".into(), serial.clone(), "emu".into(), "kill".into()],
+                )
+                .with_environment(&environment),
+                cancellation,
+                ADB_QUERY_TIMEOUT,
+            )
+            .await;
+        match output {
+            Ok(output) if drivers::adb::emu_kill_succeeded(&output) => {}
+            Ok(_) => {
+                let _ = events.send(Event::Warning {
+                    message: format!("adb did not confirm shutdown for {serial}"),
+                });
+            }
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => {
+                let _ = events.send(Event::Warning {
+                    message: format!("adb shutdown request failed for {serial}: {error}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn request_android_cli_stop(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    metrics: model::AndroidCliMetrics,
+    ids: &[AvdId],
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+) -> Result<(), Error> {
+    let android = tool_path(snapshot, &snapshot.tool_names.android)?;
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    for id in ids {
         let output = backend
             .execute(
                 drivers::Invocation::android(
-                    android,
+                    android.clone(),
                     &snapshot.paths.sdk_root,
-                    strategy.metrics,
+                    metrics,
                     ["emulator".into(), "stop".into(), id.as_str().into()],
                 )
                 .with_environment(&environment),
-                &cancellation,
+                cancellation,
                 STOP_TIMEOUT,
             )
             .await;
@@ -643,23 +965,8 @@ async fn stop_with_backend(
                 });
             }
         }
-        send_finished(&events, "stop", "shutdown request completed");
-        let pids = matching_records
-            .iter()
-            .map(|record| record.pid)
-            .collect::<Vec<_>>();
-        wait_then_force(
-            backend.as_ref(),
-            &snapshot,
-            &[],
-            &pids,
-            &events,
-            &cancellation,
-            timeouts,
-        )
-        .await?;
     }
-    Ok(OperationResult::DeviceStopped { id })
+    Ok(())
 }
 
 async fn wait_then_force(
@@ -689,6 +996,12 @@ async fn wait_then_force(
     {
         send_finished(events, "wait_stop", "emulator stopped");
         return Ok(());
+    }
+    if pids.is_empty() {
+        return Err(Error::new(
+            ErrorCode::Timeout,
+            "emulator remained alive after graceful stop and has no known host process ID",
+        ));
     }
     let _ = events.send(Event::Warning {
         message: "graceful stop timed out; forcing the emulator may damage snapshots".into(),
@@ -786,17 +1099,7 @@ async fn wait_stopped(
         let serials_stopped = if serials.is_empty() {
             true
         } else {
-            let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-            let environment = drivers::ToolEnvironment::from(&snapshot.paths);
-            let output = backend
-                .execute(
-                    drivers::Invocation::adb(adb, ["devices".into(), "-l".into()])
-                        .with_environment(&environment),
-                    cancellation,
-                    ADB_QUERY_TIMEOUT,
-                )
-                .await?;
-            let devices = drivers::adb::parse_devices(&output)?;
+            let devices = adb_devices(backend, snapshot, cancellation).await?;
             serials
                 .iter()
                 .all(|serial| devices.iter().all(|device| &device.serial != serial))
@@ -858,7 +1161,16 @@ fn read_discovery_records(root: &Path) -> Result<Vec<DiscoveryRecord>, Error> {
         let Some(serial) = document.get("port.serial").map(normalize_serial) else {
             continue;
         };
-        records.push(DiscoveryRecord { id, serial, pid });
+        let elapsed = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        records.push(DiscoveryRecord {
+            id,
+            serial,
+            pid,
+            elapsed,
+        });
     }
     records.sort_by_key(|record| record.pid);
     Ok(records)
@@ -872,21 +1184,19 @@ fn normalize_serial(value: &str) -> String {
     }
 }
 
-fn field_serial(field: &Field<Serial>) -> &str {
-    field_serial_value(field).unwrap_or_default()
-}
-
-fn field_serial_value(field: &Field<Serial>) -> Option<&str> {
-    field.as_value().map(Serial::as_str)
-}
-
-fn launch_error(id: &AvdId, status: Option<i32>, stdout_path: &Path, stderr_path: &Path) -> Error {
+fn launch_error(
+    id: &AvdId,
+    args: &[String],
+    status: Option<i32>,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Error {
     let mut error = Error::new(
         ErrorCode::LaunchFailed,
         format!("emulator for {id} exited before Android was ready"),
     );
     error.diagnostic = Some(Box::new(Diagnostic {
-        command: Some(format!("emulator -avd {id}")),
+        command: Some(format!("emulator {}", args.join(" "))),
         stdout: fs::read_to_string(stdout_path).ok(),
         stderr: fs::read_to_string(stderr_path).ok(),
         exit_status: status,
@@ -928,10 +1238,12 @@ mod tests {
     struct FakeState {
         alive: bool,
         serial_visible: bool,
+        extra_serials: Vec<String>,
         ready: bool,
         exit_immediately: bool,
         require_kill: bool,
         spawn_count: usize,
+        spawned_args: Vec<Vec<String>>,
         signals: Vec<platform::ProcessSignal>,
     }
 
@@ -972,12 +1284,14 @@ mod tests {
                 let args = invocation.args;
                 let mut state = self.state.lock().unwrap();
                 if args == ["devices", "-l"] {
-                    let device = if state.serial_visible {
-                        "emulator-5554 device transport_id:1\n"
-                    } else {
-                        ""
-                    };
-                    return Ok(output(format!("List of devices attached\n{device}")));
+                    let mut lines = String::from("List of devices attached\n");
+                    if state.serial_visible {
+                        lines.push_str("emulator-5554 device transport_id:1\n");
+                    }
+                    for serial in &state.extra_serials {
+                        lines.push_str(&format!("{serial} device transport_id:2\n"));
+                    }
+                    return Ok(output(lines));
                 }
                 if args.ends_with(&[
                     "shell".into(),
@@ -1004,12 +1318,14 @@ mod tests {
                     if !state.require_kill {
                         state.alive = false;
                         state.serial_visible = false;
+                        state.extra_serials.clear();
                     }
                     return Ok(output("OK: killing emulator, bye bye\n"));
                 }
                 if args.iter().any(|argument| argument == "stop") {
                     state.alive = false;
                     state.serial_visible = false;
+                    state.extra_serials.clear();
                     return Ok(output("stopped\n"));
                 }
                 Ok(output(""))
@@ -1018,7 +1334,7 @@ mod tests {
 
         fn spawn_detached(
             &self,
-            _spec: CommandSpec,
+            spec: CommandSpec,
             stdout_path: &Path,
             stderr_path: &Path,
             _cancellation: &CancellationToken,
@@ -1026,24 +1342,40 @@ mod tests {
             fs::write(stdout_path, "emulator stdout\n").unwrap();
             fs::write(stderr_path, "emulator stderr\n").unwrap();
             fs::create_dir_all(&self.root).unwrap();
+            let port = spec
+                .args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "-port").then(|| pair[1].as_str()))
+                .unwrap_or("5554")
+                .to_owned();
+            let mut state = self.state.lock().unwrap();
+            let pid = self.pid + state.spawn_count as u32;
             fs::write(
-                self.root.join(format!("pid_{}.ini", self.pid)),
-                format!("avd.id={}\nport.serial=5554\n", self.id),
+                self.root.join(format!("pid_{pid}.ini")),
+                format!("avd.id={}\nport.serial={port}\n", self.id),
             )
             .unwrap();
-            let mut state = self.state.lock().unwrap();
             state.spawn_count += 1;
+            state.spawned_args.push(spec.args);
             state.alive = !state.exit_immediately;
-            state.serial_visible = !state.exit_immediately;
+            if !state.exit_immediately {
+                if port == "5554" {
+                    state.serial_visible = true;
+                } else {
+                    state.extra_serials.push(format!("emulator-{port}"));
+                }
+            }
             Ok(Box::new(FakeChild {
-                pid: self.pid,
+                pid,
                 state: Arc::clone(&self.state),
             }))
         }
 
         fn process_executable(&self, pid: u32) -> Result<Option<PathBuf>, Error> {
             let state = self.state.lock().unwrap();
-            Ok(if pid == self.pid && state.alive {
+            let in_spawn_range =
+                pid >= self.pid && pid <= self.pid + state.spawn_count.saturating_sub(1) as u32;
+            Ok(if (pid == self.pid || in_spawn_range) && state.alive {
                 Some(PathBuf::from(
                     "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64",
                 ))
@@ -1055,12 +1387,18 @@ mod tests {
         }
 
         fn signal(&self, pid: u32, signal: platform::ProcessSignal) -> Result<(), Error> {
-            assert_eq!(pid, self.pid);
             let mut state = self.state.lock().unwrap();
+            let in_spawn_range =
+                pid >= self.pid && pid <= self.pid + state.spawn_count.saturating_sub(1) as u32;
+            assert!(
+                pid == self.pid || in_spawn_range,
+                "unexpected signal to pid {pid}"
+            );
             state.signals.push(signal);
             if signal == platform::ProcessSignal::Kill || !state.require_kill {
                 state.alive = false;
                 state.serial_visible = false;
+                state.extra_serials.clear();
             }
             Ok(())
         }
@@ -1188,8 +1526,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].public.id, id);
-        assert_eq!(instances[0].public.pid.as_value(), Some(&4242));
+        assert_eq!(instances[0].id, id);
+        assert_eq!(instances[0].pid.as_value(), Some(&4242));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1211,8 +1549,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].public.id, id);
-        assert!(instances[0].public.pid.as_value().is_none());
+        assert_eq!(instances[0].id, id);
+        assert!(instances[0].pid.as_value().is_none());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1233,6 +1571,7 @@ mod tests {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let result = start_with_backend(
             id.clone(),
+            StartOptions::default(),
             snapshot,
             events,
             CancellationToken::new(),
@@ -1268,6 +1607,7 @@ mod tests {
         let (events, _receiver) = mpsc::unbounded_channel();
         let error = start_with_backend(
             id,
+            StartOptions::default(),
             snapshot,
             events,
             CancellationToken::new(),
@@ -1308,6 +1648,7 @@ mod tests {
         let task = tokio::spawn(async move {
             start_with_backend(
                 id,
+                StartOptions::default(),
                 snapshot,
                 events,
                 cancellation_for_task,
@@ -1355,22 +1696,22 @@ mod tests {
             },
         );
         let (events, mut receiver) = mpsc::unbounded_channel();
-        let result = stop_with_backend(
-            id.clone(),
-            snapshot,
+        let stopped = stop_matching(
+            Some(&id),
+            &snapshot,
             StopStrategy {
                 use_adb: true,
                 metrics: AndroidCliMetrics::Inherit,
             },
-            events,
-            CancellationToken::new(),
-            backend.clone(),
+            &events,
+            &CancellationToken::new(),
+            backend.as_ref(),
             fast_timeouts(),
         )
         .await
         .unwrap();
 
-        assert_eq!(result, OperationResult::DeviceStopped { id });
+        assert_eq!(stopped, vec![id]);
         assert_eq!(
             backend.state.lock().unwrap().signals,
             [
@@ -1403,22 +1744,22 @@ mod tests {
             },
         );
         let (events, _receiver) = mpsc::unbounded_channel();
-        let result = stop_with_backend(
-            id.clone(),
-            snapshot,
+        let stopped = stop_matching(
+            Some(&id),
+            &snapshot,
             StopStrategy {
                 use_adb: false,
                 metrics: AndroidCliMetrics::Inherit,
             },
-            events,
-            CancellationToken::new(),
-            backend.clone(),
+            &events,
+            &CancellationToken::new(),
+            backend.as_ref(),
             fast_timeouts(),
         )
         .await
         .unwrap();
 
-        assert_eq!(result, OperationResult::DeviceStopped { id });
+        assert_eq!(stopped, vec![id]);
         assert!(backend.state.lock().unwrap().signals.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1445,22 +1786,22 @@ mod tests {
         assert!(instances.is_empty());
 
         let (events, _receiver) = mpsc::unbounded_channel();
-        let result = stop_with_backend(
-            id.clone(),
-            snapshot,
+        let stopped = stop_matching(
+            Some(&id),
+            &snapshot,
             StopStrategy {
                 use_adb: true,
                 metrics: AndroidCliMetrics::Inherit,
             },
-            events,
-            CancellationToken::new(),
-            backend.clone(),
+            &events,
+            &CancellationToken::new(),
+            backend.as_ref(),
             fast_timeouts(),
         )
         .await
         .unwrap();
 
-        assert_eq!(result, OperationResult::DeviceStopped { id });
+        assert!(stopped.is_empty());
         assert!(backend.state.lock().unwrap().signals.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1488,6 +1829,7 @@ mod tests {
         let (events, _receiver) = mpsc::unbounded_channel();
         let error = start_with_backend(
             id.clone(),
+            StartOptions::default(),
             snapshot.clone(),
             events,
             CancellationToken::new(),
@@ -1503,6 +1845,7 @@ mod tests {
         let (events, _receiver) = mpsc::unbounded_channel();
         let result = start_with_backend(
             id,
+            StartOptions::default(),
             snapshot,
             events,
             CancellationToken::new(),
@@ -1513,6 +1856,272 @@ mod tests {
         .unwrap();
         assert!(matches!(result, OperationResult::DeviceStarted { .. }));
         assert_eq!(booting.state.lock().unwrap().spawn_count, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_start_options_reject_already_running_instance_without_multi_instance() {
+        let root = temp_root("custom-running-rejected");
+        let id = test_id("custom_running");
+        let snapshot = snapshot(&root);
+        fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
+        fs::write(
+            snapshot.paths.runtime_root.join("pid_4242.ini"),
+            format!("avd.id={id}\nport.serial=5554\n"),
+        )
+        .unwrap();
+        let running = backend(
+            &root,
+            &id,
+            FakeState {
+                alive: true,
+                serial_visible: true,
+                ready: true,
+                ..FakeState::default()
+            },
+        );
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let error = start_with_backend(
+            id,
+            StartOptions {
+                cold: true,
+                ..StartOptions::default()
+            },
+            snapshot,
+            events,
+            CancellationToken::new(),
+            running.clone(),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DeviceRunning);
+        assert_eq!(running.state.lock().unwrap().spawn_count, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_with_multi_instance_and_custom_flags_allocates_next_free_port() {
+        let root = temp_root("multi-instance");
+        let id = test_id("multi_instance");
+        let snapshot = snapshot(&root);
+        configured_avd(&snapshot, &id);
+        fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
+        fs::write(
+            snapshot.paths.runtime_root.join("pid_4242.ini"),
+            format!("avd.id={id}\nport.serial=5554\n"),
+        )
+        .unwrap();
+        let backend = backend(
+            &root,
+            &id,
+            FakeState {
+                alive: true,
+                serial_visible: true,
+                ready: true,
+                spawn_count: 1,
+                ..FakeState::default()
+            },
+        );
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let result = start_with_backend(
+            id.clone(),
+            StartOptions {
+                cold: true,
+                wipe_data: false,
+                headless: true,
+                multi_instance: true,
+            },
+            snapshot.clone(),
+            events,
+            CancellationToken::new(),
+            backend.clone(),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap();
+
+        let OperationResult::DeviceStarted { instance } = result else {
+            panic!("expected DeviceStarted");
+        };
+        assert_eq!(instance.id, id);
+        let started_serial = instance.serial.as_value().unwrap().as_str();
+        assert_ne!(started_serial, "emulator-5554");
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.spawn_count, 2);
+        let args = &state.spawned_args[0];
+        assert!(args.contains(&"-no-snapshot-load".to_owned()));
+        assert!(!args.contains(&"-wipe-data".to_owned()));
+        assert!(args.contains(&"-no-window".to_owned()));
+        assert!(args.contains(&"-read-only".to_owned()));
+        assert!(args.contains(&"-port".to_owned()));
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn boot_status_detects_stuck_instance_past_boot_timeout() {
+        let root = temp_root("boot-stuck");
+        let id = test_id("boot_stuck");
+        let snapshot = snapshot(&root);
+        fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
+        let discovery_path = snapshot.paths.runtime_root.join("pid_4242.ini");
+        fs::write(&discovery_path, format!("avd.id={id}\nport.serial=5554\n")).unwrap();
+        let backend = backend(
+            &root,
+            &id,
+            FakeState {
+                alive: true,
+                serial_visible: true,
+                ready: false,
+                ..FakeState::default()
+            },
+        );
+
+        let booting_status = boot_status_with_backend(
+            backend.as_ref(),
+            &snapshot,
+            &id,
+            &CancellationToken::new(),
+            PRESET_TIMEOUTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(booting_status, BootStatus::Booting);
+
+        let ten_minutes_ago = std::time::SystemTime::now() - Duration::from_secs(600);
+        fs::File::options()
+            .write(true)
+            .open(&discovery_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(ten_minutes_ago))
+            .unwrap();
+
+        let stuck_status = boot_status_with_backend(
+            backend.as_ref(),
+            &snapshot,
+            &id,
+            &CancellationToken::new(),
+            PRESET_TIMEOUTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stuck_status, BootStatus::Stuck);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_adb_discovery_file_counts_as_running_and_port_reservations_do_not_collide() {
+        let root = temp_root("pre-adb");
+        let id = test_id("pre_adb");
+        let snapshot = snapshot(&root);
+        fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
+        fs::write(
+            snapshot.paths.runtime_root.join("pid_4242.ini"),
+            format!("avd.id={id}\nport.serial=5554\n"),
+        )
+        .unwrap();
+        let backend = backend(
+            &root,
+            &id,
+            FakeState {
+                alive: true,
+                serial_visible: false,
+                ..FakeState::default()
+            },
+        );
+
+        assert!(
+            is_running(backend.as_ref(), &snapshot, &id, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let error = start_with_backend(
+            id,
+            StartOptions {
+                cold: true,
+                ..StartOptions::default()
+            },
+            snapshot.clone(),
+            events,
+            CancellationToken::new(),
+            backend.clone(),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DeviceRunning);
+
+        let port_one =
+            allocate_console_port(backend.as_ref(), &snapshot, &CancellationToken::new())
+                .await
+                .unwrap();
+        let port_two =
+            allocate_console_port(backend.as_ref(), &snapshot, &CancellationToken::new())
+                .await
+                .unwrap();
+        assert_ne!(port_one.0, 5554);
+        assert_ne!(port_two.0, 5554);
+        assert_ne!(port_one.0, port_two.0);
+        drop(port_one);
+        drop(port_two);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_all_stops_all_running_instances_and_is_idempotent_when_empty() {
+        let root = temp_root("stop-all");
+        let id = test_id("stop_all");
+        let snapshot = snapshot(&root);
+        fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
+        fs::write(
+            snapshot.paths.runtime_root.join("pid_4242.ini"),
+            format!("avd.id={id}\nport.serial=5554\n"),
+        )
+        .unwrap();
+        let backend = backend(
+            &root,
+            &id,
+            FakeState {
+                alive: true,
+                serial_visible: true,
+                ..FakeState::default()
+            },
+        );
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let stopped = stop_matching(
+            None,
+            &snapshot,
+            StopStrategy {
+                use_adb: true,
+                metrics: AndroidCliMetrics::Inherit,
+            },
+            &events,
+            &CancellationToken::new(),
+            backend.as_ref(),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped, vec![id]);
+
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let empty = stop_matching(
+            None,
+            &snapshot,
+            StopStrategy {
+                use_adb: true,
+                metrics: AndroidCliMetrics::Inherit,
+            },
+            &events,
+            &CancellationToken::new(),
+            backend.as_ref(),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap();
+        assert!(empty.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 }

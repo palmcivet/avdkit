@@ -214,6 +214,11 @@ pub enum OperationResult {
         /// Stopped AVD identifier.
         id: AvdId,
     },
+    /// All running emulators were stopped.
+    DevicesStopped {
+        /// Stopped AVD identifiers.
+        ids: Vec<AvdId>,
+    },
     /// Every step of a compiled plan completed.
     PlanCompleted {
         /// Completed plan identifier.

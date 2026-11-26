@@ -9,7 +9,7 @@ use kit::{
     test_avd_prefix, AvdId, CreateDeviceDraft, DefaultBootMode, DuplicateDeviceDraft,
     EditDeviceDraft, Envelope, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig, Kit,
     KitConfig, MoveDeviceDraft, Operation, Package, PackageFilter, PackageId, PackageKind, Plan,
-    ProfileId, ScreenOrientation, SCHEMA_VERSION,
+    ProfileId, ScreenOrientation, StartOptions, SCHEMA_VERSION,
 };
 
 #[derive(Debug, Parser)]
@@ -229,9 +229,24 @@ enum PlanCommand {
 #[derive(Debug, Subcommand)]
 enum RuntimeCommand {
     Running,
-    BootStatus { id: String },
-    Start { id: String },
-    Stop { id: String },
+    BootStatus {
+        id: String,
+    },
+    Start {
+        id: String,
+        #[arg(long)]
+        cold: bool,
+        #[arg(long)]
+        wipe_data: bool,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        multi_instance: bool,
+    },
+    Stop {
+        id: String,
+    },
+    StopAll,
 }
 
 struct CliFailure {
@@ -585,13 +600,28 @@ async fn run(cli: Cli) -> Result<(), CliFailure> {
                     println!("{status:?}");
                 }
             }
-            RuntimeCommand::Start { id } => {
+            RuntimeCommand::Start {
+                id,
+                cold,
+                wipe_data,
+                headless,
+                multi_instance,
+            } => {
                 let id = AvdId::new(id).map_err(Error::from)?;
-                run_operation(kit.start(id, Default::default()), cli.json).await?;
+                let options = StartOptions {
+                    cold,
+                    wipe_data,
+                    headless,
+                    multi_instance,
+                };
+                run_operation(kit.start(id, options), cli.json).await?;
             }
             RuntimeCommand::Stop { id } => {
                 let id = AvdId::new(id).map_err(Error::from)?;
                 run_operation(kit.stop(id), cli.json).await?;
+            }
+            RuntimeCommand::StopAll => {
+                run_operation(kit.stop_all(), cli.json).await?;
             }
         },
     }

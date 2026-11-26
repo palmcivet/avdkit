@@ -414,12 +414,21 @@ pub struct DuplicateDeviceDraft {
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StartOptions {
+    #[uniffi(default = false)]
     pub cold: bool,
+    #[uniffi(default = false)]
     pub wipe_data: bool,
+    #[uniffi(default = false)]
     pub headless: bool,
+    #[uniffi(default = false)]
     pub multi_instance: bool,
+}
+
+#[uniffi::export]
+pub fn default_start_options() -> StartOptions {
+    StartOptions::from(core::StartOptions::default())
 }
 
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
@@ -519,6 +528,7 @@ pub enum OperationResult {
     DeviceDeleted { id: String },
     DeviceStarted { instance: RunningInstance },
     DeviceStopped { id: String },
+    DevicesStopped { ids: Vec<String> },
     PlanCompleted { plan_id: String },
     PlansRecovered { operation_ids: Vec<String> },
     Unknown { json: String },
@@ -741,6 +751,10 @@ impl Kit {
     pub async fn stop(&self, id: String) -> Result<Arc<Operation>, BindingError> {
         let id = core::AvdId::new(id).map_err(core::Error::from)?;
         Ok(Operation::new(self.inner.stop(id)))
+    }
+
+    pub async fn stop_all(&self) -> Result<Arc<Operation>, BindingError> {
+        Ok(Operation::new(self.inner.stop_all()))
     }
 }
 
@@ -1377,6 +1391,17 @@ impl TryFrom<DuplicateDeviceDraft> for core::DuplicateDeviceDraft {
     }
 }
 
+impl From<core::StartOptions> for StartOptions {
+    fn from(value: core::StartOptions) -> Self {
+        Self {
+            cold: value.cold,
+            wipe_data: value.wipe_data,
+            headless: value.headless,
+            multi_instance: value.multi_instance,
+        }
+    }
+}
+
 impl From<StartOptions> for core::StartOptions {
     fn from(value: StartOptions) -> Self {
         Self {
@@ -1496,6 +1521,9 @@ impl From<core::OperationResult> for OperationResult {
             core::OperationResult::DeviceStopped { id } => {
                 Self::DeviceStopped { id: id.to_string() }
             }
+            core::OperationResult::DevicesStopped { ids } => Self::DevicesStopped {
+                ids: ids.into_iter().map(|id| id.to_string()).collect(),
+            },
             core::OperationResult::PlanCompleted { plan_id } => Self::PlanCompleted { plan_id },
             core::OperationResult::PlansRecovered { operation_ids } => {
                 Self::PlansRecovered { operation_ids }
@@ -1649,6 +1677,53 @@ mod tests {
     fn every_current_capability_has_a_foreign_case() {
         for id in core::CapabilityId::ALL {
             assert!(!matches!(CapabilityId::from(*id), CapabilityId::Unknown));
+        }
+    }
+
+    #[test]
+    fn default_start_options_and_operation_results_round_trip() {
+        let options = default_start_options();
+        assert_eq!(options, StartOptions::from(core::StartOptions::default()));
+        assert!(core::StartOptions::from(options).is_default());
+
+        let sample_id = core::AvdId::new("avdkit_test_ffi").unwrap();
+        let sample_pkg = core::PackageId::parse("emulator").unwrap();
+        let results = [
+            core::OperationResult::PackageInstalled {
+                package: sample_pkg.clone(),
+            },
+            core::OperationResult::PackageRemoved {
+                package: sample_pkg,
+            },
+            core::OperationResult::PackagesUpdated { package: None },
+            core::OperationResult::DeviceDeleted {
+                id: sample_id.clone(),
+            },
+            core::OperationResult::DeviceStarted {
+                instance: core::RunningInstance {
+                    id: sample_id.clone(),
+                    serial: core::Field::Unavailable,
+                    pid: core::Field::Unavailable,
+                },
+            },
+            core::OperationResult::DeviceStopped {
+                id: sample_id.clone(),
+            },
+            core::OperationResult::DevicesStopped {
+                ids: vec![sample_id],
+            },
+            core::OperationResult::PlanCompleted {
+                plan_id: "create:avdkit_test_ffi".into(),
+            },
+            core::OperationResult::PlansRecovered {
+                operation_ids: Vec::new(),
+            },
+        ];
+        for result in results {
+            assert!(!matches!(
+                OperationResult::from(result),
+                OperationResult::Unknown { .. }
+            ));
         }
     }
 

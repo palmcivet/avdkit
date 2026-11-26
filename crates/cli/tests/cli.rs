@@ -309,3 +309,45 @@ fn json_long_operation_ends_with_an_ndjson_error_result() {
     ));
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn runtime_start_options_and_stop_all_subcommands_are_accepted() {
+    let start_help = command()
+        .args(["runtime", "start", "--help"])
+        .output()
+        .unwrap();
+    assert!(start_help.status.success(), "{start_help:?}");
+    let stdout = String::from_utf8_lossy(&start_help.stdout);
+    for flag in ["--cold", "--wipe-data", "--headless", "--multi-instance"] {
+        assert!(stdout.contains(flag), "missing {flag} in {stdout}");
+    }
+
+    let id = test_id("cli_runtime_conflict");
+    let conflict = command()
+        .args([
+            "--json",
+            "runtime",
+            "start",
+            &id,
+            "--wipe-data",
+            "--multi-instance",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+    assert!(conflict.stderr.is_empty(), "{conflict:?}");
+    let lines = String::from_utf8(conflict.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let final_line = lines.last().unwrap();
+    assert_eq!(final_line["schema_version"], "0.1.0");
+    assert_eq!(final_line["data"]["code"], "invalid_input");
+
+    let stop_all_help = command()
+        .args(["runtime", "stop-all", "--help"])
+        .output()
+        .unwrap();
+    assert!(stop_all_help.status.success(), "{stop_all_help:?}");
+}

@@ -34,8 +34,9 @@ avdkit packages update [<package>] --approve
 生命周期：
 
 ```text
-avdkit runtime start <id>
+avdkit runtime start <id> [--cold] [--wipe-data] [--headless] [--multi-instance]
 avdkit runtime stop <id>
+avdkit runtime stop-all
 ```
 
 删除要求显式审批。测试设备清扫只匹配由品牌常量派生的测试前缀：

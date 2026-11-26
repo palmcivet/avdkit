@@ -100,15 +100,11 @@ impl Router {
             Id::RuntimeRunning | Id::RuntimeBootStatus => {
                 (vec![candidate(Impl::RuntimeDiscovery, &[Req::Adb])], true)
             }
-            Id::RuntimeStart => (
+            Id::RuntimeStart | Id::RuntimeStartCustom => (
                 vec![candidate(Impl::EmulatorBinary, &[Req::Emulator, Req::Adb])],
                 true,
             ),
-            Id::RuntimeStartCustom => (
-                vec![candidate(Impl::EmulatorBinary, &[Req::Emulator, Req::Adb])],
-                false,
-            ),
-            Id::RuntimeStop => (
+            Id::RuntimeStop | Id::RuntimeStopAll => (
                 vec![
                     candidate(Impl::AdbEmuKill, &[Req::Adb]),
                     candidate(Impl::AndroidCli, &[Req::AndroidCli]),
@@ -134,19 +130,6 @@ impl Router {
                 })
                 .collect(),
         }
-    }
-
-    pub(crate) fn selected(
-        self,
-        id: CapabilityId,
-        snapshot: &EnvironmentSnapshot,
-    ) -> Result<Implementation, Error> {
-        self.route(id)
-            .candidates
-            .iter()
-            .find(|candidate| is_available(candidate, snapshot))
-            .map(|candidate| candidate.implementation)
-            .ok_or_else(|| Error::not_implemented(id.as_str()))
     }
 
     pub(crate) fn require_plan_recovery(self, snapshot: &EnvironmentSnapshot) -> Result<(), Error> {
@@ -342,6 +325,14 @@ mod tests {
         assert_eq!(
             implementations(CapabilityId::RuntimeStop),
             [Implementation::AdbEmuKill, Implementation::AndroidCli]
+        );
+        assert_eq!(
+            implementations(CapabilityId::RuntimeStopAll),
+            [Implementation::AdbEmuKill, Implementation::AndroidCli]
+        );
+        assert_eq!(
+            implementations(CapabilityId::RuntimeStartCustom),
+            [Implementation::EmulatorBinary]
         );
         assert_eq!(
             implementations(CapabilityId::DevicesPlanCreate),

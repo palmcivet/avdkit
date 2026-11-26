@@ -16,7 +16,7 @@
 
 补救（`Remedy`）可以指向另一次库操作，或给出调用方需在库外完成的步骤。`RemedyKind` 为 `library_operation` 或 `manual`。
 
-区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`runtime_start_custom` 在任何环境都是 `not_implemented`。
+区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`snapshots_list` 在任何环境都是 `not_implemented`。
 
 ## 当前能力
 
@@ -41,13 +41,14 @@
 | `devices_plan_duplicate` | 执行设备克隆计划，要求 `adb`，实现名 `avd_files` |
 | `devices_delete` | 删除设备，要求 Android CLI 与标准 AVD 布局 |
 | `runtime_running` | adb 与发现文件 |
-| `runtime_boot_status` | 开机探测 |
+| `runtime_boot_status` | 开机探测（区分 `offline`、`booting`、`ready`、`stuck`） |
 | `runtime_start` | 预设参数启动 emulator，实现名 `emulator_binary` |
-| `runtime_stop` | 优先 `adb emu kill` |
+| `runtime_start_custom` | 自定义选项（`cold`、`wipe_data`、`headless`、`multi_instance`）启动 emulator，实现名 `emulator_binary` |
+| `runtime_stop` | 停止单个 AVD 的运行实例，优先 `adb_emu_kill`，备选 `android_cli` |
+| `runtime_stop_all` | 停止全部运行实例，优先 `adb_emu_kill`，备选 `android_cli` |
 
 下列入口已出现在公开枚举中，调用返回 `capability_unavailable`，原因是 `not_implemented`：
 
-- `runtime_start_custom`、`runtime_stop_all`
 - `snapshots_list`、`snapshots_save`、`snapshots_load`、`snapshots_delete`
 
 创建与删除还要求 AVD 目录位于 `ANDROID_USER_HOME/avd`。单独设置的 `ANDROID_AVD_HOME` 会被 Android CLI 忽略，因此其他布局报告 `not_implemented`，而不是写到错误目录。见[环境与路由](../explanation/environment.md)。

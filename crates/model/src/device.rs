@@ -273,6 +273,18 @@ impl StartOptions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Validates that startup options do not violate storage invariants.
+    pub fn validate(&self) -> Result<(), crate::error::Error> {
+        use crate::error::{Error, ErrorCode};
+        if self.wipe_data && self.multi_instance {
+            return Err(Error::new(
+                ErrorCode::InvalidInput,
+                "wipe_data cannot be combined with multi_instance",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -307,5 +319,27 @@ mod tests {
         assert!(api_tag_filter.matches(&x86_img, Some("arm64-v8a")));
         assert!(!api_tag_filter.matches(&arm_img, Some("arm64-v8a")));
         assert!(!api_tag_filter.matches(&emulator, Some("arm64-v8a")));
+    }
+
+    #[test]
+    fn start_options_reject_wipe_data_with_multi_instance() {
+        assert!(StartOptions::default().validate().is_ok());
+        assert!(StartOptions {
+            cold: true,
+            headless: true,
+            multi_instance: true,
+            wipe_data: false,
+        }
+        .validate()
+        .is_ok());
+
+        let error = StartOptions {
+            wipe_data: true,
+            multi_instance: true,
+            ..StartOptions::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidInput);
     }
 }

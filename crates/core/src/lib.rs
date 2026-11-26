@@ -78,42 +78,33 @@ impl Kit {
 
     /// Returns the cached capability entries.
     pub async fn capabilities(&self) -> Result<Vec<Capability>, Error> {
-        Ok(self.read_report()?.capabilities.capabilities)
+        let report = self
+            .report
+            .read()
+            .map_err(|_| Error::new(ErrorCode::Internal, "environment lock is poisoned"))?;
+        Ok(report.capabilities.capabilities.clone())
     }
 
     /// Re-runs environment discovery on the async runtime's blocking pool.
     pub async fn refresh(&self) -> Result<EnvironmentReport, Error> {
         let snapshot = ::environment::discovery::probe(self.config.sdk_root.clone()).await?;
         let report = report_from_snapshot(snapshot);
-        *self.write_report()? = report;
-        self.read_report()
+        *self.write_report()? = report.clone();
+        Ok(report)
     }
 
     /// Lists installed SDK packages.
     pub async fn list_installed(&self) -> Result<Vec<Package>, Error> {
-        self.require_capability(CapabilityId::PackagesListInstalled)?;
-        let report = self.read_report()?;
-        debug_assert_eq!(
-            Router.selected(CapabilityId::PackagesListInstalled, &report.snapshot)?,
-            Implementation::InstalledSdkFiles
-        );
-        Ok(report.snapshot.installed_packages)
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::PackagesListInstalled)?;
+        debug_assert_eq!(implementation, Implementation::InstalledSdkFiles.as_str());
+        Ok(snapshot.installed_packages)
     }
 
     /// Lists SDK packages available for installation in the remote repository.
     pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, Error> {
-        self.require_capability(CapabilityId::PackagesListAvailable)?;
-        let report = self.read_report()?;
-        debug_assert_eq!(
-            Router.selected(CapabilityId::PackagesListAvailable, &report.snapshot)?,
-            Implementation::AndroidCli
-        );
-        packages::list_available(
-            &report.snapshot,
-            self.config.policy.android_cli_metrics,
-            &filter,
-        )
-        .await
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::PackagesListAvailable)?;
+        debug_assert_eq!(implementation, Implementation::AndroidCli.as_str());
+        packages::list_available(&snapshot, self.config.policy.android_cli_metrics, &filter).await
     }
 
     /// Starts an SDK package installation operation.
@@ -121,11 +112,8 @@ impl Kit {
         if let Err(error) = package.validate() {
             return Operation::failed(Error::from(error));
         }
-        if let Err(error) = self.require_capability(CapabilityId::PackagesInstall) {
-            return Operation::failed(error);
-        }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let (snapshot, _) = match self.snapshot_for(CapabilityId::PackagesInstall) {
+            Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
@@ -145,11 +133,8 @@ impl Kit {
         if let Err(error) = package.validate() {
             return Operation::failed(Error::from(error));
         }
-        if let Err(error) = self.require_capability(CapabilityId::PackagesRemove) {
-            return Operation::failed(error);
-        }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let (snapshot, _) = match self.snapshot_for(CapabilityId::PackagesRemove) {
+            Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let metrics = self.config.policy.android_cli_metrics;
@@ -171,11 +156,8 @@ impl Kit {
                 return Operation::failed(Error::from(error));
             }
         }
-        if let Err(error) = self.require_capability(CapabilityId::PackagesUpdate) {
-            return Operation::failed(error);
-        }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let (snapshot, _) = match self.snapshot_for(CapabilityId::PackagesUpdate) {
+            Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
@@ -192,19 +174,12 @@ impl Kit {
 
     /// Scans AVD metadata files on the async runtime's blocking pool.
     pub async fn list_devices(&self) -> Result<Vec<Device>, Error> {
-        self.require_capability(CapabilityId::DevicesList)?;
-        let report = self.read_report()?;
-        debug_assert_eq!(
-            Router.selected(CapabilityId::DevicesList, &report.snapshot)?,
-            Implementation::AvdFiles
-        );
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesList)?;
+        debug_assert_eq!(implementation, Implementation::AvdFiles.as_str());
         tokio::task::spawn_blocking(move || {
-            avdfs::AvdStore::new(
-                report.snapshot.paths.avd_root,
-                report.snapshot.paths.user_root,
-            )
-            .list()
-            .map(|devices| devices.into_iter().map(device_from_metadata).collect())
+            avdfs::AvdStore::new(snapshot.paths.avd_root, snapshot.paths.user_root)
+                .list()
+                .map(|devices| devices.into_iter().map(device_from_metadata).collect())
         })
         .await
         .map_err(blocking_task_error)?
@@ -212,20 +187,13 @@ impl Kit {
 
     /// Reads one AVD's metadata files on the async runtime's blocking pool.
     pub async fn get_device(&self, id: &AvdId) -> Result<Device, Error> {
-        self.require_capability(CapabilityId::DevicesGet)?;
-        let report = self.read_report()?;
-        debug_assert_eq!(
-            Router.selected(CapabilityId::DevicesGet, &report.snapshot)?,
-            Implementation::AvdFiles
-        );
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesGet)?;
+        debug_assert_eq!(implementation, Implementation::AvdFiles.as_str());
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
-            avdfs::AvdStore::new(
-                report.snapshot.paths.avd_root,
-                report.snapshot.paths.user_root,
-            )
-            .get(&id)
-            .map(device_from_metadata)
+            avdfs::AvdStore::new(snapshot.paths.avd_root, snapshot.paths.user_root)
+                .get(&id)
+                .map(device_from_metadata)
         })
         .await
         .map_err(blocking_task_error)?
@@ -233,18 +201,13 @@ impl Kit {
 
     /// Queries the Android CLI for its preset device profiles.
     pub async fn profiles(&self) -> Result<Vec<Profile>, Error> {
-        self.require_capability(CapabilityId::DevicesProfiles)?;
-        let report = self.read_report()?;
-        debug_assert_eq!(
-            Router.selected(CapabilityId::DevicesProfiles, &report.snapshot)?,
-            Implementation::AndroidCli
-        );
-        let executable =
-            backend::tool_path(&report.snapshot, &report.snapshot.tool_names.android)?;
-        let environment = drivers::ToolEnvironment::from(&report.snapshot.paths);
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesProfiles)?;
+        debug_assert_eq!(implementation, Implementation::AndroidCli.as_str());
+        let executable = backend::tool_path(&snapshot, &snapshot.tool_names.android)?;
+        let environment = drivers::ToolEnvironment::from(&snapshot.paths);
         let invocation = drivers::Invocation::android(
             executable,
-            &report.snapshot.paths.sdk_root,
+            &snapshot.paths.sdk_root,
             self.config.policy.android_cli_metrics,
             ["emulator".into(), "create".into(), "--list-profiles".into()],
         )
@@ -299,8 +262,8 @@ impl Kit {
 
     /// Rolls back and cleans up any interrupted plan journals left behind by exited processes.
     pub fn recover_incomplete_plans(&self) -> Operation {
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let snapshot = match self.read_snapshot() {
+            Ok(snapshot) => snapshot,
             Err(error) => return Operation::failed(error),
         };
         if let Err(error) = Router.require_plan_recovery(&snapshot) {
@@ -340,11 +303,8 @@ impl Kit {
             PlanIntent::DuplicateDevice { .. } => CapabilityId::DevicesPlanDuplicate,
             _ => return Operation::not_implemented("this plan intent"),
         };
-        if let Err(error) = self.require_capability(required_capability) {
-            return Operation::failed(error);
-        }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let (snapshot, _) = match self.snapshot_for(required_capability) {
+            Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let metrics = self.config.policy.android_cli_metrics;
@@ -392,11 +352,8 @@ impl Kit {
 
     /// Starts an operation that deletes an AVD.
     pub fn delete_device(&self, id: AvdId) -> Operation {
-        if let Err(error) = self.require_capability(CapabilityId::DevicesDelete) {
-            return Operation::failed(error);
-        }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let (snapshot, _) = match self.snapshot_for(CapabilityId::DevicesDelete) {
+            Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let metrics = self.config.policy.android_cli_metrics;
@@ -413,54 +370,42 @@ impl Kit {
 
     /// Lists discovered running emulator instances.
     pub async fn running(&self) -> Result<Vec<RunningInstance>, Error> {
-        self.require_capability(CapabilityId::RuntimeRunning)?;
-        let report = self.read_report()?;
-        debug_assert_eq!(
-            Router.selected(CapabilityId::RuntimeRunning, &report.snapshot)?,
-            Implementation::RuntimeDiscovery
-        );
-        runtime::running(&report.snapshot).await
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::RuntimeRunning)?;
+        debug_assert_eq!(implementation, Implementation::RuntimeDiscovery.as_str());
+        runtime::running(&snapshot).await
     }
 
     /// Returns the current boot state of an AVD.
     pub async fn boot_status(&self, id: &AvdId) -> Result<BootStatus, Error> {
-        self.require_capability(CapabilityId::RuntimeBootStatus)?;
-        let report = self.read_report()?;
-        runtime::boot_status(&report.snapshot, id).await
+        let (snapshot, _) = self.snapshot_for(CapabilityId::RuntimeBootStatus)?;
+        runtime::boot_status(&snapshot, id).await
     }
 
     /// Starts an emulator operation.
     pub fn start(&self, id: AvdId, options: StartOptions) -> Operation {
-        if !options.is_default() {
-            return Operation::not_implemented("custom start options");
-        }
-        if let Err(error) = self.require_capability(CapabilityId::RuntimeStart) {
+        if let Err(error) = options.validate() {
             return Operation::failed(error);
         }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let capability = if options.is_default() {
+            CapabilityId::RuntimeStart
+        } else {
+            CapabilityId::RuntimeStartCustom
+        };
+        let (snapshot, _) = match self.snapshot_for(capability) {
+            Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         Operation::spawn(move |_operation_id, events, cancellation| {
-            Box::pin(runtime::start(id, snapshot, events, cancellation))
+            Box::pin(runtime::start(id, options, snapshot, events, cancellation))
         })
     }
 
     /// Starts an operation that stops an emulator.
     pub fn stop(&self, id: AvdId) -> Operation {
-        if let Err(error) = self.require_capability(CapabilityId::RuntimeStop) {
-            return Operation::failed(error);
-        }
-        let snapshot = match self.read_report() {
-            Ok(report) => report.snapshot,
+        let (snapshot, use_adb, metrics) = match self.prepare_stop(CapabilityId::RuntimeStop) {
+            Ok(prepared) => prepared,
             Err(error) => return Operation::failed(error),
         };
-        let implementation = match Router.selected(CapabilityId::RuntimeStop, &snapshot) {
-            Ok(implementation) => implementation,
-            Err(error) => return Operation::failed(error),
-        };
-        let use_adb = implementation == Implementation::AdbEmuKill;
-        let metrics = self.config.policy.android_cli_metrics;
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(runtime::stop(
                 id,
@@ -473,10 +418,43 @@ impl Kit {
         })
     }
 
+    /// Starts an operation that stops all running emulators.
+    pub fn stop_all(&self) -> Operation {
+        let (snapshot, use_adb, metrics) = match self.prepare_stop(CapabilityId::RuntimeStopAll) {
+            Ok(prepared) => prepared,
+            Err(error) => return Operation::failed(error),
+        };
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(runtime::stop_all(
+                snapshot,
+                use_adb,
+                metrics,
+                events,
+                cancellation,
+            ))
+        })
+    }
+
+    fn prepare_stop(
+        &self,
+        capability: CapabilityId,
+    ) -> Result<(EnvironmentSnapshot, bool, AndroidCliMetrics), Error> {
+        let (snapshot, implementation) = self.snapshot_for(capability)?;
+        let use_adb = implementation == Implementation::AdbEmuKill.as_str();
+        Ok((snapshot, use_adb, self.config.policy.android_cli_metrics))
+    }
+
     fn read_report(&self) -> Result<EnvironmentReport, Error> {
         self.report
             .read()
             .map(|report| report.clone())
+            .map_err(|_| Error::new(ErrorCode::Internal, "environment lock is poisoned"))
+    }
+
+    fn read_snapshot(&self) -> Result<EnvironmentSnapshot, Error> {
+        self.report
+            .read()
+            .map(|report| report.snapshot.clone())
             .map_err(|_| Error::new(ErrorCode::Internal, "environment lock is poisoned"))
     }
 
@@ -486,14 +464,19 @@ impl Kit {
             .map_err(|_| Error::new(ErrorCode::Internal, "environment lock is poisoned"))
     }
 
-    fn require_capability(&self, id: CapabilityId) -> Result<(), Error> {
-        let report = self.read_report()?;
+    fn snapshot_for(&self, id: CapabilityId) -> Result<(EnvironmentSnapshot, String), Error> {
+        let report = self
+            .report
+            .read()
+            .map_err(|_| Error::new(ErrorCode::Internal, "environment lock is poisoned"))?;
         match report
             .capabilities
             .capability(id)
             .map(|capability| &capability.state)
         {
-            Some(CapabilityState::Available { .. }) => Ok(()),
+            Some(CapabilityState::Available { implementation }) => {
+                Ok((report.snapshot.clone(), implementation.clone()))
+            }
             Some(CapabilityState::Unavailable { reasons }) => Err(Error::capability_unavailable(
                 format!("{} is unavailable", id.as_str()),
                 reasons.clone(),
@@ -667,13 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_operation_completes() {
-        let operation = kit().start(
-            draft().id,
-            StartOptions {
-                cold: true,
-                ..StartOptions::default()
-            },
-        );
+        let operation = Operation::not_implemented("unavailable probe");
         assert!(operation.next_event().await.is_none());
         let error = operation.result().await.unwrap_err();
         assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
