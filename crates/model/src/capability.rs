@@ -31,13 +31,21 @@ pub enum CapabilityId {
     ///
     /// Compiling a plan is a pure operation and does not require this capability.
     DevicesPlanCreate,
-    /// Compile a device-creation plan using custom hardware.
+    /// Create a device by executing a compiled plan with custom hardware.
+    ///
+    /// Compiling a plan is a pure operation and does not require this capability.
     DevicesPlanCreateCustomHardware,
-    /// Compile a device-edit plan.
+    /// Edit a device by executing a compiled edit plan.
+    ///
+    /// Compiling a plan is a pure operation and does not require this capability.
     DevicesPlanEdit,
-    /// Compile a device-move plan.
+    /// Rename or relocate a device by executing a compiled move plan.
+    ///
+    /// Compiling a plan is a pure operation and does not require this capability.
     DevicesPlanMove,
-    /// Compile a device-duplication plan.
+    /// Duplicate a device by executing a compiled duplication plan.
+    ///
+    /// Compiling a plan is a pure operation and does not require this capability.
     DevicesPlanDuplicate,
     /// Delete a configured virtual device.
     DevicesDelete,

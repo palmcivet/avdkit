@@ -3,12 +3,16 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 use model::{
-    AvdId, CompensationResult, CreateDeviceDraft, EnvironmentSnapshot, Error, ErrorCode, Event,
-    LogStream, OperationResult, PackageKind, PRODUCT_NAME,
+    AvdId, CompensationResult, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft,
+    EnvironmentSnapshot, Error, ErrorCode, Event, IncompletePlan, LogStream, MoveDeviceDraft,
+    OperationResult, PackageKind, PlanIntent, PlanKind, PlanStep, PRODUCT_NAME,
 };
 use process::CancellationToken;
 use tokio::sync::mpsc;
@@ -18,19 +22,32 @@ use crate::{
     operation::{check_cancelled, failed_step as failed, finish_step, start_step},
 };
 
+/// Callback invoked for each `PlanStepKind::CallerCustom` step during plan execution.
+pub type CustomStepRunner = Arc<dyn Fn(&PlanStep) -> Result<(), Error> + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct CustomStepContext {
+    pub(crate) steps: Vec<PlanStep>,
+    pub(crate) runner: Option<CustomStepRunner>,
+}
+
 static ACTIVE_WRITES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static NEXT_JOURNAL_TEMP: AtomicU64 = AtomicU64::new(1);
+const RECOVERY_LOCK_KEY: &str = "__plan_recovery__";
 
 pub(crate) async fn execute_create(
     operation_id: String,
     draft: CreateDeviceDraft,
+    custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
     metrics: model::AndroidCliMetrics,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
-    execute_create_with_backend(
+    execute_create_with_context(
         operation_id,
         draft,
+        custom,
         snapshot,
         metrics,
         events,
@@ -58,6 +75,255 @@ pub(crate) async fn execute_delete(
     .await
 }
 
+pub(crate) async fn execute_edit(
+    operation_id: String,
+    draft: EditDeviceDraft,
+    custom: CustomStepContext,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_edit_with_context(
+        operation_id,
+        draft,
+        custom,
+        snapshot,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+pub(crate) async fn execute_move(
+    operation_id: String,
+    draft: MoveDeviceDraft,
+    custom: CustomStepContext,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_move_with_context(
+        operation_id,
+        draft,
+        custom,
+        snapshot,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+pub(crate) async fn execute_duplicate(
+    operation_id: String,
+    draft: DuplicateDeviceDraft,
+    custom: CustomStepContext,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_duplicate_with_context(
+        operation_id,
+        draft,
+        custom,
+        snapshot,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+pub(crate) async fn execute_recover_plans(
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+) -> Result<OperationResult, Error> {
+    execute_recover_plans_with_backend(
+        snapshot,
+        events,
+        cancellation,
+        Arc::new(RealBackend::new()),
+    )
+    .await
+}
+
+async fn execute_recover_plans_with_backend(
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    check_cancelled(&cancellation)?;
+    let recovery_keys = vec![RECOVERY_LOCK_KEY.to_owned()];
+    let _recovery_process_lock = ProcessWriteLock::acquire(recovery_keys.clone())?;
+    let recovery_dir_locks = blocking({
+        let root = snapshot.paths.avd_root.clone();
+        move || DirectoryLocks::acquire(&root, &recovery_keys)
+    })
+    .await?;
+
+    let (plans, diagnostics) = blocking({
+        let data_root = snapshot.paths.data_root.clone();
+        move || {
+            let mut diagnostics = Vec::new();
+            let plans = ::environment::discovery::scan_incomplete_plans(&data_root, &mut diagnostics);
+            Ok((plans, diagnostics))
+        }
+    })
+    .await?;
+
+    for diagnostic in diagnostics {
+        let _ = events.send(Event::Warning {
+            message: diagnostic.message,
+        });
+    }
+
+    let mut recovered_ids = Vec::new();
+    for record in plans {
+        check_cancelled(&cancellation)?;
+        let (keys, running_ids) = recovery_targets(&record.intent);
+        let _item_process_lock = ProcessWriteLock::acquire(keys.clone())?;
+        start_step(
+            &events,
+            &record.operation_id,
+            format!("recover interrupted plan {}", record.plan_id),
+        );
+
+        let recovered_this = async {
+            for id in &running_ids {
+                ensure_not_running(backend.as_ref(), id, &snapshot, &cancellation).await?;
+            }
+            let item_dir_locks = blocking({
+                let root = snapshot.paths.avd_root.clone();
+                let keys = keys.clone();
+                move || DirectoryLocks::acquire(&root, &keys)
+            })
+            .await?;
+
+            let snapshot_for_io = snapshot.clone();
+            let record_for_io = record.clone();
+            let did_recover = blocking(move || {
+                let journal_path = snapshot_for_io
+                    .paths
+                    .data_root
+                    .join("plans")
+                    .join(format!("{}.json", record_for_io.operation_id));
+                if !journal_path.is_file() {
+                    return Ok(false);
+                }
+                let backup_root = snapshot_for_io
+                    .paths
+                    .data_root
+                    .join("backups")
+                    .join(&record_for_io.operation_id);
+                match &record_for_io.intent {
+                    PlanIntent::CreateDevice { draft } => {
+                        let source_id =
+                            AvdId::new(draft.profile.as_str()).unwrap_or_else(|_| draft.id.clone());
+                        avdfs::recover_interrupted_create(
+                            &snapshot_for_io.paths.avd_root,
+                            &backup_root,
+                            &source_id,
+                            &draft.id,
+                        )?;
+                    }
+                    PlanIntent::EditDevice { draft } => {
+                        avdfs::recover_interrupted_edit(
+                            &snapshot_for_io.paths.avd_root,
+                            &snapshot_for_io.paths.user_root,
+                            &backup_root,
+                            &draft.id,
+                        )?;
+                    }
+                    PlanIntent::MoveDevice { draft } => {
+                        avdfs::recover_interrupted_move(
+                            &snapshot_for_io.paths.avd_root,
+                            &snapshot_for_io.paths.user_root,
+                            &backup_root,
+                            &draft.id,
+                            draft.new_id.as_ref(),
+                            draft.target_directory.as_deref(),
+                        )?;
+                    }
+                    PlanIntent::DuplicateDevice { draft } => {
+                        avdfs::remove_created_artifacts(
+                            &snapshot_for_io.paths.avd_root,
+                            &draft.target_id,
+                        )?;
+                    }
+                    _ => {}
+                }
+                match fs::remove_file(&journal_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(io_error("remove recovered plan journal", &journal_path, error))
+                    }
+                }
+                Ok(true)
+            })
+            .await?;
+
+            drop(item_dir_locks);
+            Ok::<bool, Error>(did_recover)
+        }
+        .await
+        .map_err(|error| failed(error, &record.operation_id))?;
+
+        finish_step(
+            &events,
+            &record.operation_id,
+            format!("recovered interrupted plan {}", record.plan_id),
+        );
+        if recovered_this {
+            recovered_ids.push(record.operation_id);
+        }
+    }
+
+    drop(recovery_dir_locks);
+    Ok(OperationResult::PlansRecovered {
+        operation_ids: recovered_ids,
+    })
+}
+
+fn recovery_targets(intent: &PlanIntent) -> (Vec<String>, Vec<AvdId>) {
+    match intent {
+        PlanIntent::CreateDevice { draft } => {
+            let keys = lock_keys(draft);
+            let mut ids = vec![draft.id.clone()];
+            if let Ok(source_id) = AvdId::new(draft.profile.as_str()) {
+                if source_id != draft.id {
+                    ids.push(source_id);
+                }
+            }
+            (keys, ids)
+        }
+        PlanIntent::EditDevice { draft } => (vec![draft.id.to_string()], vec![draft.id.clone()]),
+        PlanIntent::MoveDevice { draft } => {
+            let mut keys = vec![draft.id.to_string()];
+            let mut ids = vec![draft.id.clone()];
+            if let Some(new_id) = &draft.new_id {
+                if new_id != &draft.id {
+                    keys.push(new_id.to_string());
+                    ids.push(new_id.clone());
+                }
+            }
+            keys.sort();
+            keys.dedup();
+            (keys, ids)
+        }
+        PlanIntent::DuplicateDevice { draft } => {
+            let mut keys = vec![draft.source_id.to_string(), draft.target_id.to_string()];
+            keys.sort();
+            keys.dedup();
+            (keys, vec![draft.target_id.clone()])
+        }
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
 async fn execute_delete_with_backend(
     id: model::AvdId,
     snapshot: EnvironmentSnapshot,
@@ -69,14 +335,11 @@ async fn execute_delete_with_backend(
     let _process_lock = ProcessWriteLock::acquire(vec![id.to_string()])?;
     check_cancelled(&cancellation)?;
     require_android_cli_avd_layout(&snapshot)?;
-    blocking({
+    let existing_directory = blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
         let id = id.clone();
-        move || {
-            avdfs::AvdStore::new(root, user_root).get(&id)?;
-            Ok(())
-        }
+        move || Ok::<_, Error>(avdfs::AvdStore::new(root, user_root).get(&id)?.directory)
     })
     .await?;
     ensure_not_running(backend.as_ref(), &id, &snapshot, &cancellation).await?;
@@ -119,7 +382,19 @@ async fn execute_delete_with_backend(
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
         let id = id.clone();
-        move || avdfs::AvdStore::new(root, user_root).contains_paths(&id)
+        let existing_directory = existing_directory.clone();
+        move || {
+            let standard_directory = root.join(format!("{id}.avd"));
+            if existing_directory != standard_directory && existing_directory.exists() {
+                fs::remove_dir_all(&existing_directory).map_err(|error| {
+                    io_error("remove relocated AVD directory", &existing_directory, error)
+                })?;
+            }
+            Ok::<bool, Error>(
+                avdfs::AvdStore::new(root, user_root).contains_paths(&id)?
+                    || existing_directory.exists(),
+            )
+        }
     })
     .await
     .map_err(|error| failed(error, "delete"))?;
@@ -137,9 +412,34 @@ async fn execute_delete_with_backend(
     Ok(OperationResult::DeviceDeleted { id })
 }
 
+#[cfg(test)]
 async fn execute_create_with_backend(
     operation_id: String,
     draft: CreateDeviceDraft,
+    snapshot: EnvironmentSnapshot,
+    metrics: model::AndroidCliMetrics,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_create_with_context(
+        operation_id,
+        draft,
+        CustomStepContext::default(),
+        snapshot,
+        metrics,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_create_with_context(
+    operation_id: String,
+    draft: CreateDeviceDraft,
+    custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
     metrics: model::AndroidCliMetrics,
     events: mpsc::UnboundedSender<Event>,
@@ -163,6 +463,18 @@ async fn execute_create_with_backend(
         let target = draft.id.clone();
         move || check_name_conflicts(&root, &user_root, &source, &target)
     })
+    .await?;
+
+    let plan_id = format!("create:{}", draft.id);
+    let journal = PlanJournal::begin(
+        &snapshot.paths.data_root,
+        &operation_id,
+        &plan_id,
+        PlanKind::CreateDevice,
+        PlanIntent::CreateDevice {
+            draft: draft.clone(),
+        },
+    )
     .await?;
 
     let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
@@ -197,6 +509,7 @@ async fn execute_create_with_backend(
         drivers::android::require_success(&output, "Android CLI failed to create an AVD")
             .map_err(|error| failed(error, "create"))?;
         created = true;
+        journal.record_step("create").await?;
         finish_step(&events, "create", "temporary profile created");
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "rename"))?;
@@ -218,6 +531,7 @@ async fn execute_create_with_backend(
         transaction_action(&transaction, |transaction| transaction.rename())
             .await
             .map_err(|error| failed(error, "rename"))?;
+        journal.record_step("rename").await?;
         finish_step(&events, "rename", "AVD identifier and paths rewritten");
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "image"))?;
@@ -228,6 +542,7 @@ async fn execute_create_with_backend(
         })
         .await
         .map_err(|error| failed(error, "image"))?;
+        journal.record_step("image").await?;
         finish_step(&events, "image", "system image and target rewritten");
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "display_name"))?;
@@ -241,22 +556,43 @@ async fn execute_create_with_backend(
         })
         .await
         .map_err(|error| failed(error, "display_name"))?;
-
-        verify_created_device(&snapshot, &draft)
+        journal
+            .record_step("display_name")
             .await
             .map_err(|error| failed(error, "display_name"))?;
 
-        transaction_action(&transaction, avdfs::CreateTransaction::commit)
+        let last_builtin_step = if draft.hardware.is_default() {
+            ("display_name", "display name rewritten and AVD verified")
+        } else {
+            finish_step(&events, "display_name", "display name rewritten");
+            check_cancelled(&cancellation).map_err(|error| failed(error, "hardware"))?;
+            start_step(&events, "hardware", "apply custom hardware configuration");
+            let hardware = draft.hardware.clone();
+            transaction_action(&transaction, move |transaction| {
+                transaction.set_hardware(&hardware)
+            })
             .await
-            .map_err(|error| failed(error, "display_name"))?;
-        finish_step(
+            .map_err(|error| failed(error, "hardware"))?;
+            journal
+                .record_step("hardware")
+                .await
+                .map_err(|error| failed(error, "hardware"))?;
+            ("hardware", "custom hardware configuration applied and AVD verified")
+        };
+
+        run_custom_steps_and_finalize(
+            &custom,
+            last_builtin_step,
+            &journal,
             &events,
-            "display_name",
-            "display name rewritten and AVD verified",
-        );
-        Ok(OperationResult::PlanCompleted {
-            plan_id: format!("create:{}", draft.id),
-        })
+            &cancellation,
+            || async {
+                verify_created_device(&snapshot, &draft).await?;
+                transaction_action(&transaction, avdfs::CreateTransaction::commit).await
+            },
+        )
+        .await?;
+        Ok(OperationResult::PlanCompleted { plan_id })
     }
     .await;
 
@@ -276,8 +612,784 @@ async fn execute_create_with_backend(
             Err(error)
         }
     };
+    journal.finish().await;
     drop(directory_locks);
     final_result
+}
+
+#[cfg(test)]
+async fn execute_edit_with_backend(
+    operation_id: String,
+    draft: EditDeviceDraft,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_edit_with_context(
+        operation_id,
+        draft,
+        CustomStepContext::default(),
+        snapshot,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+async fn execute_edit_with_context(
+    operation_id: String,
+    draft: EditDeviceDraft,
+    custom: CustomStepContext,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    draft.hardware.validate()?;
+    let keys = vec![draft.id.to_string()];
+    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    check_cancelled(&cancellation)?;
+    ensure_not_running(backend.as_ref(), &draft.id, &snapshot, &cancellation).await?;
+
+    let directory_locks = blocking({
+        let root = snapshot.paths.avd_root.clone();
+        move || DirectoryLocks::acquire(&root, &keys)
+    })
+    .await?;
+
+    let plan_id = format!("edit:{}", draft.id);
+    let journal = PlanJournal::begin(
+        &snapshot.paths.data_root,
+        &operation_id,
+        &plan_id,
+        PlanKind::EditDevice,
+        PlanIntent::EditDevice {
+            draft: draft.clone(),
+        },
+    )
+    .await?;
+
+    let first_step = if draft.display_name.is_some() {
+        "display_name"
+    } else if !draft.hardware.is_default() {
+        "hardware"
+    } else {
+        "default_boot"
+    };
+    let backup_root = snapshot.paths.data_root.join("backups").join(&operation_id);
+    let tx = match blocking({
+        let root = snapshot.paths.avd_root.clone();
+        let user_root = snapshot.paths.user_root.clone();
+        let id = draft.id.clone();
+        move || avdfs::EditTransaction::begin(root, user_root, backup_root, id)
+    })
+    .await
+    {
+        Ok(tx) => tx,
+        Err(error) => {
+            journal.finish().await;
+            return Err(failed(error, first_step));
+        }
+    };
+    let transaction = Arc::new(Mutex::new(Some(tx)));
+
+    let result: Result<OperationResult, Error> = async {
+        let mut pending_finish: Option<(&'static str, &'static str)> = None;
+        if let Some(display_name) = draft.display_name.clone() {
+            check_cancelled(&cancellation).map_err(|error| failed(error, "display_name"))?;
+            start_step(&events, "display_name", "set the AVD display name");
+            edit_transaction_action(&transaction, move |tx| tx.set_display_name(&display_name))
+                .await
+                .map_err(|error| failed(error, "display_name"))?;
+            journal
+                .record_step("display_name")
+                .await
+                .map_err(|error| failed(error, "display_name"))?;
+            pending_finish = Some(("display_name", "display name updated"));
+        }
+        if !draft.hardware.is_default() {
+            if let Some((step_id, msg)) = pending_finish.take() {
+                finish_step(&events, step_id, msg);
+            }
+            check_cancelled(&cancellation).map_err(|error| failed(error, "hardware"))?;
+            start_step(&events, "hardware", "apply hardware configuration overrides");
+            let hardware = draft.hardware.clone();
+            edit_transaction_action(&transaction, move |tx| tx.set_hardware(&hardware))
+                .await
+                .map_err(|error| failed(error, "hardware"))?;
+            journal
+                .record_step("hardware")
+                .await
+                .map_err(|error| failed(error, "hardware"))?;
+            pending_finish = Some(("hardware", "hardware configuration updated"));
+        }
+        if let Some(boot) = draft.default_boot {
+            if let Some((step_id, msg)) = pending_finish.take() {
+                finish_step(&events, step_id, msg);
+            }
+            check_cancelled(&cancellation).map_err(|error| failed(error, "default_boot"))?;
+            start_step(&events, "default_boot", "update default boot mode");
+            edit_transaction_action(&transaction, move |tx| tx.set_default_boot(boot))
+                .await
+                .map_err(|error| failed(error, "default_boot"))?;
+            journal
+                .record_step("default_boot")
+                .await
+                .map_err(|error| failed(error, "default_boot"))?;
+            pending_finish = Some(("default_boot", "default boot mode updated"));
+        }
+        let last_builtin_step = pending_finish.ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidInput,
+                "edit plan requires at least one configuration change",
+            )
+        })?;
+        run_custom_steps_and_finalize(
+            &custom,
+            last_builtin_step,
+            &journal,
+            &events,
+            &cancellation,
+            || async {
+                let root = snapshot.paths.avd_root.clone();
+                let user_root = snapshot.paths.user_root.clone();
+                let id = draft.id.clone();
+                let expected_display = draft.display_name.clone();
+                blocking(move || {
+                    let metadata = avdfs::AvdStore::new(root, user_root).get(&id)?;
+                    if let Some(expected) = expected_display {
+                        if metadata.display_name.as_deref() != Some(expected.as_str()) {
+                            return Err(Error::new(
+                                ErrorCode::Internal,
+                                "edited AVD failed post-execution display name verification",
+                            ));
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+                edit_transaction_action(&transaction, avdfs::EditTransaction::commit).await
+            },
+        )
+        .await?;
+        Ok(OperationResult::PlanCompleted { plan_id })
+    }
+    .await;
+
+    let final_result = match result {
+        Ok(value) => Ok(value),
+        Err(mut error) => {
+            let description = "restore the original AVD configuration";
+            let _ = events.send(Event::CompensationStarted {
+                step: first_step.into(),
+                message: description.into(),
+            });
+            let outcome =
+                edit_transaction_action(&transaction, avdfs::EditTransaction::compensate).await;
+            let (succeeded, message) = match outcome {
+                Ok(()) => (true, "original AVD configuration restored".into()),
+                Err(comp_error) => (false, comp_error.message),
+            };
+            let _ = events.send(Event::CompensationFinished {
+                step: first_step.into(),
+                succeeded,
+                message: message.clone(),
+            });
+            error.compensations.push(CompensationResult {
+                step: first_step.into(),
+                succeeded,
+                message,
+            });
+            Err(error)
+        }
+    };
+    journal.finish().await;
+    drop(directory_locks);
+    final_result
+}
+
+#[cfg(test)]
+async fn execute_move_with_backend(
+    operation_id: String,
+    draft: MoveDeviceDraft,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_move_with_context(
+        operation_id,
+        draft,
+        CustomStepContext::default(),
+        snapshot,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+async fn execute_move_with_context(
+    operation_id: String,
+    draft: MoveDeviceDraft,
+    custom: CustomStepContext,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    let mut keys = vec![draft.id.to_string()];
+    if let Some(new_id) = &draft.new_id {
+        keys.push(new_id.to_string());
+        keys.sort();
+        keys.dedup();
+    }
+    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    check_cancelled(&cancellation)?;
+    ensure_not_running(backend.as_ref(), &draft.id, &snapshot, &cancellation).await?;
+    if let Some(new_id) = &draft.new_id {
+        if new_id != &draft.id {
+            ensure_not_running(backend.as_ref(), new_id, &snapshot, &cancellation).await?;
+        }
+    }
+
+    let directory_locks = blocking({
+        let root = snapshot.paths.avd_root.clone();
+        move || DirectoryLocks::acquire(&root, &keys)
+    })
+    .await?;
+
+    blocking({
+        let root = snapshot.paths.avd_root.clone();
+        let user_root = snapshot.paths.user_root.clone();
+        let draft = draft.clone();
+        move || {
+            let store = avdfs::AvdStore::new(&root, &user_root);
+            let source = store.get(&draft.id)?;
+            if let Some(new_id) = &draft.new_id {
+                if new_id != &draft.id && store.contains_paths(new_id)? {
+                    return Err(Error::new(
+                        ErrorCode::NameConflict,
+                        format!("Android virtual device {new_id} already exists"),
+                    ));
+                }
+            }
+            if let Some(target_dir) = &draft.target_directory {
+                if target_dir != &source.directory
+                    && (target_dir.starts_with(&source.directory)
+                        || source.directory.starts_with(target_dir))
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "target AVD directory {} must not overlap source directory {}",
+                            target_dir.display(),
+                            source.directory.display()
+                        ),
+                    ));
+                }
+                if target_dir != &source.directory && target_dir.exists() {
+                    return Err(Error::new(
+                        ErrorCode::NameConflict,
+                        format!(
+                            "target AVD directory {} already exists",
+                            target_dir.display()
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    })
+    .await?;
+
+    let plan_id = format!("move:{}", draft.id);
+    let journal = PlanJournal::begin(
+        &snapshot.paths.data_root,
+        &operation_id,
+        &plan_id,
+        PlanKind::MoveDevice,
+        PlanIntent::MoveDevice {
+            draft: draft.clone(),
+        },
+    )
+    .await?;
+
+    let backup_root = snapshot.paths.data_root.join("backups").join(&operation_id);
+    let tx = match blocking({
+        let root = snapshot.paths.avd_root.clone();
+        let user_root = snapshot.paths.user_root.clone();
+        let draft = draft.clone();
+        move || {
+            avdfs::MoveTransaction::begin(
+                root,
+                user_root,
+                backup_root,
+                draft.id,
+                draft.new_id,
+                draft.target_directory,
+            )
+        }
+    })
+    .await
+    {
+        Ok(tx) => tx,
+        Err(error) => {
+            journal.finish().await;
+            return Err(failed(error, "relocate"));
+        }
+    };
+    let transaction = Arc::new(Mutex::new(Some(tx)));
+
+    let result: Result<OperationResult, Error> = async {
+        check_cancelled(&cancellation).map_err(|error| failed(error, "relocate"))?;
+        start_step(&events, "relocate", "relocate the AVD files");
+        move_transaction_action(&transaction, avdfs::MoveTransaction::relocate)
+            .await
+            .map_err(|error| failed(error, "relocate"))?;
+        journal
+            .record_step("relocate")
+            .await
+            .map_err(|error| failed(error, "relocate"))?;
+        finish_step(&events, "relocate", "AVD files relocated");
+
+        check_cancelled(&cancellation).map_err(|error| failed(error, "metadata"))?;
+        start_step(&events, "metadata", "rewrite AVD index and configuration paths");
+        move_transaction_action(&transaction, avdfs::MoveTransaction::rewrite_metadata)
+            .await
+            .map_err(|error| failed(error, "metadata"))?;
+        journal
+            .record_step("metadata")
+            .await
+            .map_err(|error| failed(error, "metadata"))?;
+
+        run_custom_steps_and_finalize(
+            &custom,
+            ("metadata", "AVD metadata rewritten"),
+            &journal,
+            &events,
+            &cancellation,
+            || async {
+                blocking({
+                    let root = snapshot.paths.avd_root.clone();
+                    let user_root = snapshot.paths.user_root.clone();
+                    let transaction = Arc::clone(&transaction);
+                    move || {
+                        let guard = transaction.lock().map_err(|_| {
+                            Error::new(ErrorCode::Internal, "transaction lock poisoned")
+                        })?;
+                        let tx = guard.as_ref().ok_or_else(|| {
+                            Error::new(ErrorCode::Internal, "missing move transaction")
+                        })?;
+                        let metadata = avdfs::AvdStore::new(root, user_root).get(tx.target_id())?;
+                        if metadata.directory != tx.target_directory() {
+                            return Err(Error::new(
+                                ErrorCode::Internal,
+                                "moved AVD failed post-execution directory verification",
+                            ));
+                        }
+                        Ok(())
+                    }
+                })
+                .await?;
+                move_transaction_action(&transaction, avdfs::MoveTransaction::commit).await
+            },
+        )
+        .await?;
+        Ok(OperationResult::PlanCompleted { plan_id })
+    }
+    .await;
+
+    let final_result = match result {
+        Ok(value) => Ok(value),
+        Err(mut error) => {
+            let description = "restore the original AVD directory and index";
+            let _ = events.send(Event::CompensationStarted {
+                step: "relocate".into(),
+                message: description.into(),
+            });
+            let outcome =
+                move_transaction_action(&transaction, avdfs::MoveTransaction::compensate).await;
+            let (succeeded, message) = match outcome {
+                Ok(()) => (true, "original AVD directory and index restored".into()),
+                Err(comp_error) => (false, comp_error.message),
+            };
+            let _ = events.send(Event::CompensationFinished {
+                step: "relocate".into(),
+                succeeded,
+                message: message.clone(),
+            });
+            error.compensations.push(CompensationResult {
+                step: "relocate".into(),
+                succeeded,
+                message,
+            });
+            Err(error)
+        }
+    };
+    journal.finish().await;
+    drop(directory_locks);
+    final_result
+}
+
+#[cfg(test)]
+async fn execute_duplicate_with_backend(
+    draft: DuplicateDeviceDraft,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_duplicate_with_context(
+        "op-duplicate-test".into(),
+        draft,
+        CustomStepContext::default(),
+        snapshot,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+async fn execute_duplicate_with_context(
+    operation_id: String,
+    draft: DuplicateDeviceDraft,
+    custom: CustomStepContext,
+    snapshot: EnvironmentSnapshot,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    let mut keys = vec![draft.source_id.to_string(), draft.target_id.to_string()];
+    keys.sort();
+    keys.dedup();
+    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    check_cancelled(&cancellation)?;
+    ensure_not_running(backend.as_ref(), &draft.source_id, &snapshot, &cancellation).await?;
+    ensure_not_running(backend.as_ref(), &draft.target_id, &snapshot, &cancellation).await?;
+
+    let directory_locks = blocking({
+        let root = snapshot.paths.avd_root.clone();
+        move || DirectoryLocks::acquire(&root, &keys)
+    })
+    .await?;
+
+    blocking({
+        let root = snapshot.paths.avd_root.clone();
+        let user_root = snapshot.paths.user_root.clone();
+        let draft = draft.clone();
+        move || {
+            let store = avdfs::AvdStore::new(&root, &user_root);
+            store.get(&draft.source_id)?;
+            if store.contains_paths(&draft.target_id)? {
+                return Err(Error::new(
+                    ErrorCode::NameConflict,
+                    format!("Android virtual device {} already exists", draft.target_id),
+                ));
+            }
+            Ok(())
+        }
+    })
+    .await?;
+
+    let plan_id = format!("duplicate:{}->{}", draft.source_id, draft.target_id);
+    let journal = PlanJournal::begin(
+        &snapshot.paths.data_root,
+        &operation_id,
+        &plan_id,
+        PlanKind::DuplicateDevice,
+        PlanIntent::DuplicateDevice {
+            draft: draft.clone(),
+        },
+    )
+    .await?;
+
+    let tx = match blocking({
+        let root = snapshot.paths.avd_root.clone();
+        let user_root = snapshot.paths.user_root.clone();
+        let source_id = draft.source_id.clone();
+        let target_id = draft.target_id.clone();
+        move || avdfs::DuplicateTransaction::begin(root, user_root, source_id, target_id)
+    })
+    .await
+    {
+        Ok(tx) => tx,
+        Err(error) => {
+            journal.finish().await;
+            return Err(failed(error, "copy"));
+        }
+    };
+    let transaction = Arc::new(Mutex::new(Some(tx)));
+
+    let result: Result<OperationResult, Error> = async {
+        check_cancelled(&cancellation).map_err(|error| failed(error, "copy"))?;
+        start_step(&events, "copy", "copy source AVD files to target");
+        let cancel_for_copy = cancellation.clone();
+        duplicate_transaction_action(&transaction, move |tx| {
+            tx.copy_files_with_cancel(|| cancel_for_copy.is_cancelled())
+        })
+        .await
+        .map_err(|error| failed(error, "copy"))?;
+        journal
+            .record_step("copy")
+            .await
+            .map_err(|error| failed(error, "copy"))?;
+        finish_step(&events, "copy", "AVD files copied");
+
+        check_cancelled(&cancellation).map_err(|error| failed(error, "clean_runtime"))?;
+        start_step(
+            &events,
+            "clean_runtime",
+            "remove runtime locks and stale snapshots from clone",
+        );
+        duplicate_transaction_action(
+            &transaction,
+            avdfs::DuplicateTransaction::clean_runtime_state,
+        )
+        .await
+        .map_err(|error| failed(error, "clean_runtime"))?;
+        journal
+            .record_step("clean_runtime")
+            .await
+            .map_err(|error| failed(error, "clean_runtime"))?;
+        finish_step(&events, "clean_runtime", "runtime locks and snapshots cleaned");
+
+        check_cancelled(&cancellation).map_err(|error| failed(error, "metadata"))?;
+        start_step(&events, "metadata", "rewrite cloned AVD identifier and display name");
+        let display_name = draft
+            .display_name
+            .clone()
+            .unwrap_or_else(|| draft.target_id.as_str().to_owned());
+        let expected_display = display_name.clone();
+        duplicate_transaction_action(&transaction, move |tx| tx.rewrite_metadata(&display_name))
+            .await
+            .map_err(|error| failed(error, "metadata"))?;
+        journal
+            .record_step("metadata")
+            .await
+            .map_err(|error| failed(error, "metadata"))?;
+
+        run_custom_steps_and_finalize(
+            &custom,
+            ("metadata", "cloned AVD metadata rewritten"),
+            &journal,
+            &events,
+            &cancellation,
+            || async {
+                blocking({
+                    let root = snapshot.paths.avd_root.clone();
+                    let user_root = snapshot.paths.user_root.clone();
+                    let target_id = draft.target_id.clone();
+                    move || {
+                        let metadata = avdfs::AvdStore::new(root, user_root).get(&target_id)?;
+                        if metadata.display_name.as_deref() != Some(expected_display.as_str()) {
+                            return Err(Error::new(
+                                ErrorCode::Internal,
+                                "duplicated AVD failed post-execution metadata verification",
+                            ));
+                        }
+                        Ok(())
+                    }
+                })
+                .await
+            },
+        )
+        .await?;
+
+        Ok(OperationResult::PlanCompleted { plan_id })
+    }
+    .await;
+
+    let final_result = match result {
+        Ok(value) => Ok(value),
+        Err(mut error) => {
+            let description = "remove the duplicated AVD files";
+            let _ = events.send(Event::CompensationStarted {
+                step: "copy".into(),
+                message: description.into(),
+            });
+            let outcome = duplicate_transaction_action(
+                &transaction,
+                avdfs::DuplicateTransaction::compensate,
+            )
+            .await;
+            let (succeeded, message) = match outcome {
+                Ok(()) => (true, "duplicated AVD files removed".into()),
+                Err(comp_error) => (false, comp_error.message),
+            };
+            let _ = events.send(Event::CompensationFinished {
+                step: "copy".into(),
+                succeeded,
+                message: message.clone(),
+            });
+            error.compensations.push(CompensationResult {
+                step: "copy".into(),
+                succeeded,
+                message,
+            });
+            Err(error)
+        }
+    };
+    journal.finish().await;
+    drop(directory_locks);
+    final_result
+}
+
+async fn run_custom_steps_and_finalize<F, Fut>(
+    custom: &CustomStepContext,
+    last_builtin_step: (&str, &str),
+    journal: &PlanJournal,
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+    finalize: F,
+) -> Result<(), Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), Error>>,
+{
+    if custom.steps.is_empty() {
+        finalize()
+            .await
+            .map_err(|error| failed(error, last_builtin_step.0))?;
+        finish_step(events, last_builtin_step.0, last_builtin_step.1);
+        return Ok(());
+    }
+
+    finish_step(events, last_builtin_step.0, last_builtin_step.1);
+    let Some(runner) = custom.runner.as_ref() else {
+        let first = &custom.steps[0].id;
+        return Err(failed(
+            Error::new(
+                ErrorCode::PreconditionFailed,
+                "plan contains caller_custom steps; provide a custom step runner",
+            ),
+            first,
+        ));
+    };
+    for (index, step) in custom.steps.iter().enumerate() {
+        check_cancelled(cancellation).map_err(|error| failed(error, &step.id))?;
+        start_step(events, &step.id, &step.description);
+        let runner = Arc::clone(runner);
+        let step_clone = step.clone();
+        blocking(move || runner(&step_clone))
+            .await
+            .map_err(|error| failed(error, &step.id))?;
+        journal
+            .record_step(&step.id)
+            .await
+            .map_err(|error| failed(error, &step.id))?;
+        if index + 1 < custom.steps.len() {
+            finish_step(events, &step.id, "caller custom step completed");
+        }
+    }
+    let last_custom = custom
+        .steps
+        .last()
+        .expect("custom.steps was checked non-empty");
+    finalize()
+        .await
+        .map_err(|error| failed(error, &last_custom.id))?;
+    finish_step(events, &last_custom.id, "caller custom step completed");
+    Ok(())
+}
+
+#[derive(Clone)]
+struct PlanJournal {
+    path: PathBuf,
+    record: Arc<Mutex<IncompletePlan>>,
+}
+
+impl PlanJournal {
+    async fn begin(
+        data_root: &Path,
+        operation_id: &str,
+        plan_id: &str,
+        kind: PlanKind,
+        intent: PlanIntent,
+    ) -> Result<Self, Error> {
+        let plans_dir = data_root.join("plans");
+        let path = plans_dir.join(format!("{operation_id}.json"));
+        let record = IncompletePlan {
+            operation_id: operation_id.into(),
+            owner_pid: std::process::id(),
+            plan_id: plan_id.into(),
+            kind,
+            intent,
+            completed_steps: Vec::new(),
+        };
+        let encoded = serde_json::to_string_pretty(&record)
+            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
+        let path_for_write = path.clone();
+        blocking(move || write_journal_atomic(&path_for_write, &encoded, true)).await?;
+        Ok(Self {
+            path,
+            record: Arc::new(Mutex::new(record)),
+        })
+    }
+
+    async fn record_step(&self, step_id: &str) -> Result<(), Error> {
+        let encoded = {
+            let mut guard = self
+                .record
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "plan journal lock poisoned"))?;
+            guard.completed_steps.push(step_id.into());
+            serde_json::to_string_pretty(&*guard)
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?
+        };
+        let path = self.path.clone();
+        blocking(move || write_journal_atomic(&path, &encoded, false)).await
+    }
+
+    async fn finish(&self) {
+        let path = self.path.clone();
+        let _ = blocking(move || match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error("remove plan journal", &path, error)),
+        })
+        .await;
+    }
+}
+
+fn write_journal_atomic(path: &Path, contents: &str, create_only: bool) -> Result<(), Error> {
+    let parent = path.parent().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("plan journal {} has no parent directory", path.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|error| io_error("create plan journal directory", parent, error))?;
+    if create_only && path.exists() {
+        return Err(Error::new(
+            ErrorCode::PreconditionFailed,
+            format!("plan journal {} already exists", path.display()),
+        ));
+    }
+    let temporary = parent.join(format!(
+        ".{PRODUCT_NAME}-journal-{}-{}.tmp",
+        std::process::id(),
+        NEXT_JOURNAL_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| io_error("create temporary plan journal", &temporary, error))?;
+        file.write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|error| io_error("write temporary plan journal", &temporary, error))?;
+        fs::rename(&temporary, path).map_err(|error| io_error("replace plan journal", path, error))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 async fn preflight(
@@ -514,6 +1626,75 @@ where
                 .map_err(|_| Error::new(ErrorCode::Internal, "transaction lock is poisoned"))?;
             let transaction = transaction.as_mut().ok_or_else(|| {
                 Error::new(ErrorCode::Internal, "file transaction was not initialized")
+            })?;
+            action(transaction)
+        }
+    })
+    .await
+}
+
+async fn edit_transaction_action<F>(
+    transaction: &Arc<Mutex<Option<avdfs::EditTransaction>>>,
+    action: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&mut avdfs::EditTransaction) -> Result<(), Error> + Send + 'static,
+{
+    blocking({
+        let transaction = Arc::clone(transaction);
+        move || {
+            let mut transaction = transaction
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "transaction lock is poisoned"))?;
+            let transaction = transaction.as_mut().ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "edit transaction was not initialized")
+            })?;
+            action(transaction)
+        }
+    })
+    .await
+}
+
+async fn move_transaction_action<F>(
+    transaction: &Arc<Mutex<Option<avdfs::MoveTransaction>>>,
+    action: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&mut avdfs::MoveTransaction) -> Result<(), Error> + Send + 'static,
+{
+    blocking({
+        let transaction = Arc::clone(transaction);
+        move || {
+            let mut transaction = transaction
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "transaction lock is poisoned"))?;
+            let transaction = transaction.as_mut().ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "move transaction was not initialized")
+            })?;
+            action(transaction)
+        }
+    })
+    .await
+}
+
+async fn duplicate_transaction_action<F>(
+    transaction: &Arc<Mutex<Option<avdfs::DuplicateTransaction>>>,
+    action: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&mut avdfs::DuplicateTransaction) -> Result<(), Error> + Send + 'static,
+{
+    blocking({
+        let transaction = Arc::clone(transaction);
+        move || {
+            let mut transaction = transaction
+                .lock()
+                .map_err(|_| Error::new(ErrorCode::Internal, "transaction lock is poisoned"))?;
+            let transaction = transaction.as_mut().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "duplicate transaction was not initialized",
+                )
             })?;
             action(transaction)
         }
@@ -885,6 +2066,7 @@ mod tests {
                 .collect(),
             legacy_tools: Vec::new(),
             installed_packages: packages,
+            incomplete_plans: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -1084,7 +2266,19 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
+    fn spawn_exited_pid() -> Option<u32> {
+        platform::process_exists(std::process::id()).ok()?;
+        let mut exited = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        exited.wait().unwrap();
+        Some(exited.id())
+    }
+
     #[test]
     fn directory_locks_use_stable_names_and_reclaim_locks_of_exited_owners() {
         let root = temp_root("locks");
@@ -1106,15 +2300,15 @@ mod tests {
         drop(held);
         assert!(!path.exists());
 
-        let mut exited = std::process::Command::new("/usr/bin/true").spawn().unwrap();
-        exited.wait().unwrap();
-        fs::write(&path, format!("{}\n", exited.id())).unwrap();
-        let reclaimed = DirectoryLocks::acquire(&root, std::slice::from_ref(&key)).unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap().trim(),
-            std::process::id().to_string()
-        );
-        drop(reclaimed);
+        if let Some(dead_pid) = spawn_exited_pid() {
+            fs::write(&path, format!("{dead_pid}\n")).unwrap();
+            let reclaimed = DirectoryLocks::acquire(&root, std::slice::from_ref(&key)).unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap().trim(),
+                std::process::id().to_string()
+            );
+            drop(reclaimed);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1157,6 +2351,266 @@ mod tests {
                 .contains_paths(&profile)
                 .unwrap()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn executes_create_with_custom_hardware_and_edit_move_duplicate_plans() {
+        let root = temp_root("all-plans");
+        let mut create_draft = draft("custom_hw");
+        create_draft.hardware = HardwareConfig {
+            ram_mib: Some(4096),
+            cpu_count: Some(6),
+            screen_width: Some(1600),
+            screen_height: Some(900),
+            screen_density: Some(280),
+            orientation: Some(model::ScreenOrientation::Landscape),
+            storage_mib: Some(8192),
+            sdcard_mib: Some(512),
+            vm_heap_mib: Some(384),
+            gpu_mode: Some(model::GpuMode::Host),
+            device_frame: Some(false),
+        };
+        let snapshot = snapshot(&root, &create_draft.image);
+        let (events, _rx) = mpsc::unbounded_channel();
+        let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+            malformed_create: false,
+        });
+
+        execute_create_with_backend(
+            "op-create-hw".into(),
+            create_draft.clone(),
+            snapshot.clone(),
+            AndroidCliMetrics::Inherit,
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+
+        let config_path = snapshot
+            .paths
+            .avd_root
+            .join(format!("{}.avd/config.ini", create_draft.id));
+        let config_text = fs::read_to_string(&config_path).unwrap();
+        assert!(config_text.contains("hw.ramSize=4096"));
+        assert!(config_text.contains("hw.lcd.density=280"));
+        assert!(config_text.contains("disk.dataPartition.size=8192M"));
+        assert!(config_text.contains("hw.gpu.mode=host"));
+
+        // Edit plan
+        let (events, _rx) = mpsc::unbounded_channel();
+        execute_edit_with_backend(
+            "op-edit".into(),
+            EditDeviceDraft {
+                id: create_draft.id.clone(),
+                display_name: Some("Edited Display".into()),
+                hardware: HardwareConfig {
+                    ram_mib: Some(8192),
+                    ..HardwareConfig::default()
+                },
+                default_boot: Some(model::DefaultBootMode::Cold),
+            },
+            snapshot.clone(),
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+        let edited_config = fs::read_to_string(&config_path).unwrap();
+        assert!(edited_config.contains("avd.ini.displayname=Edited Display"));
+        assert!(edited_config.contains("hw.ramSize=8192"));
+        assert!(edited_config.contains("fastboot.forceColdBoot=yes"));
+
+        // Duplicate plan
+        let clone_id = model::AvdId::new(format!("{}cloned", model::test_avd_prefix())).unwrap();
+        fs::write(
+            snapshot
+                .paths
+                .avd_root
+                .join(format!("{}.avd/multiinstance.lock", create_draft.id)),
+            "123",
+        )
+        .unwrap();
+        let (events, _rx) = mpsc::unbounded_channel();
+        execute_duplicate_with_backend(
+            DuplicateDeviceDraft {
+                source_id: create_draft.id.clone(),
+                target_id: clone_id.clone(),
+                display_name: Some("Cloned Phone".into()),
+            },
+            snapshot.clone(),
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+        let clone_dir = snapshot.paths.avd_root.join(format!("{clone_id}.avd"));
+        assert!(clone_dir.join("config.ini").is_file());
+        assert!(!clone_dir.join("multiinstance.lock").exists());
+
+        // Move plan (rename + relocate)
+        let moved_id = model::AvdId::new(format!("{}moved", model::test_avd_prefix())).unwrap();
+        let custom_dir = root.join("relocated/moved.avd");
+        let (events, _rx) = mpsc::unbounded_channel();
+        execute_move_with_backend(
+            "op-move".into(),
+            MoveDeviceDraft {
+                id: clone_id.clone(),
+                new_id: Some(moved_id.clone()),
+                target_directory: Some(custom_dir.clone()),
+            },
+            snapshot.clone(),
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+        let moved_meta = avdfs::AvdStore::new(&snapshot.paths.avd_root, &snapshot.paths.user_root)
+            .get(&moved_id)
+            .unwrap();
+        assert_eq!(moved_meta.directory, custom_dir);
+
+        // Delete relocated AVD and verify custom directory is also removed
+        let (events, _rx) = mpsc::unbounded_channel();
+        execute_delete_with_backend(
+            moved_id.clone(),
+            snapshot.clone(),
+            AndroidCliMetrics::Inherit,
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+        assert!(!custom_dir.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn caller_custom_steps_and_interrupted_plan_journal_recovery() {
+        let root = temp_root("custom-and-recovery");
+        let create_draft = draft("custom");
+        let snapshot = snapshot(&root, &create_draft.image);
+        let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+            malformed_create: false,
+        });
+
+        // 1. Failing caller_custom step triggers full compensation without emitting StepFinished
+        let custom_step = PlanStep {
+            id: "failing_hook".into(),
+            kind: model::PlanStepKind::CallerCustom,
+            description: "run caller hook".into(),
+            compensation: None,
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let err = execute_create_with_context(
+            "op-custom-fail".into(),
+            create_draft.clone(),
+            CustomStepContext {
+                steps: vec![custom_step],
+                runner: Some(Arc::new(|_step| {
+                    Err(Error::new(ErrorCode::Internal, "custom hook failed"))
+                })),
+            },
+            snapshot.clone(),
+            AndroidCliMetrics::Inherit,
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.failed_step.as_deref(), Some("failing_hook"));
+        assert!(err.compensations[0].succeeded);
+        let emitted = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(emitted
+            .iter()
+            .any(|e| matches!(e, Event::StepStarted { step, .. } if step == "failing_hook")));
+        assert!(!emitted
+            .iter()
+            .any(|e| matches!(e, Event::StepFinished { step, .. } if step == "failing_hook")));
+        assert!(
+            !avdfs::AvdStore::new(&snapshot.paths.avd_root, &snapshot.paths.user_root)
+                .contains_paths(&create_draft.id)
+                .unwrap()
+        );
+        assert!(!snapshot.paths.data_root.join("plans/op-custom-fail.json").exists());
+
+        // 2. Simulate an interrupted plan left by an exited process
+        if let Some(dead_pid) = spawn_exited_pid() {
+            let partial_dir = snapshot.paths.avd_root.join(format!("{}.avd", create_draft.id));
+            fs::create_dir_all(&partial_dir).unwrap();
+            fs::write(
+                snapshot.paths.avd_root.join(format!("{}.ini", create_draft.id)),
+                format!("path={}\n", partial_dir.display()),
+            )
+            .unwrap();
+            let plans_dir = snapshot.paths.data_root.join("plans");
+            fs::create_dir_all(&plans_dir).unwrap();
+            let interrupted = IncompletePlan {
+                operation_id: "op-crashed".into(),
+                owner_pid: dead_pid,
+                plan_id: format!("create:{}", create_draft.id),
+                kind: PlanKind::CreateDevice,
+                intent: PlanIntent::CreateDevice {
+                    draft: create_draft.clone(),
+                },
+                completed_steps: vec!["create".into(), "rename".into()],
+            };
+            fs::write(
+                plans_dir.join("op-crashed.json"),
+                serde_json::to_string(&interrupted).unwrap(),
+            )
+            .unwrap();
+
+            // Holding the device directory lock prevents concurrent recovery and sets failed_step
+            let held = DirectoryLocks::acquire(
+                &snapshot.paths.avd_root,
+                &[create_draft.id.to_string()],
+            )
+            .unwrap();
+            let (events, _rx) = mpsc::unbounded_channel();
+            let lock_err = execute_recover_plans_with_backend(
+                snapshot.clone(),
+                events,
+                CancellationToken::new(),
+                Arc::clone(&backend),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(lock_err.code, ErrorCode::PreconditionFailed);
+            assert_eq!(lock_err.failed_step.as_deref(), Some("op-crashed"));
+            drop(held);
+
+            let (events, _rx) = mpsc::unbounded_channel();
+            let recovered = execute_recover_plans_with_backend(
+                snapshot.clone(),
+                events,
+                CancellationToken::new(),
+                Arc::clone(&backend),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                recovered,
+                OperationResult::PlansRecovered {
+                    operation_ids: vec!["op-crashed".into()],
+                }
+            );
+            assert!(!plans_dir.join("op-crashed.json").exists());
+            assert!(
+                !avdfs::AvdStore::new(&snapshot.paths.avd_root, &snapshot.paths.user_root)
+                    .contains_paths(&create_draft.id)
+                    .unwrap()
+            );
+        }
+
         fs::remove_dir_all(root).unwrap();
     }
 }

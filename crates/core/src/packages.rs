@@ -123,7 +123,8 @@ async fn acquire_package_guard(
     cancellation: &CancellationToken,
 ) -> Result<PackageOperationGuard, Error> {
     check_cancelled(cancellation)?;
-    let process_lock = ProcessWriteLock::acquire(vec![PACKAGE_LOCK_KEY.into()])?;
+    let process_key = format!("{PACKAGE_LOCK_KEY}:{}", snapshot.paths.sdk_root.display());
+    let process_lock = ProcessWriteLock::acquire(vec![process_key])?;
     let android = tool_path(snapshot, &snapshot.tool_names.android)?;
     if let Some(policy) = license_policy {
         require_license_accepted(&snapshot.paths.sdk_root, policy)?;
@@ -615,6 +616,7 @@ mod tests {
             }],
             legacy_tools: Vec::new(),
             installed_packages: Vec::new(),
+            incomplete_plans: Vec::new(),
             diagnostics: Vec::new(),
         }
     }

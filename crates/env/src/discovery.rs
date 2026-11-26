@@ -8,8 +8,8 @@ use std::{
 
 use model::{
     Diagnostic, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentSnapshot,
-    EnvironmentValue, Error, ErrorCode, Field, Package, PackageId, Reason, ReasonCode, Revision,
-    ToolSource, ToolState, ToolStatus, ValueSource,
+    EnvironmentValue, Error, ErrorCode, Field, IncompletePlan, Package, PackageId, Reason,
+    ReasonCode, Revision, ToolSource, ToolState, ToolStatus, ValueSource,
 };
 use process::{CommandSpec, Runner};
 
@@ -123,15 +123,20 @@ pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Err
     diagnostics.extend(selection.diagnostics);
 
     let sdk_root = description.paths.sdk_root.clone();
+    let data_root = description.paths.data_root.clone();
     let tool_names = description.tools.clone();
-    let scan = tokio::task::spawn_blocking(move || scan_sdk(&sdk_root, &tool_names))
-        .await
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("SDK filesystem probe failed: {error}"),
-            )
-        })?;
+    let (scan, incomplete_plans) = tokio::task::spawn_blocking(move || {
+        let mut scan = scan_sdk(&sdk_root, &tool_names);
+        let incomplete_plans = scan_incomplete_plans(&data_root, &mut scan.diagnostics);
+        (scan, incomplete_plans)
+    })
+    .await
+    .map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("SDK filesystem probe failed: {error}"),
+        )
+    })?;
     diagnostics.extend(scan.diagnostics);
 
     let mut tools = vec![android_status];
@@ -146,6 +151,7 @@ pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Err
         tools,
         legacy_tools: scan.legacy_tools,
         installed_packages: scan.packages,
+        incomplete_plans,
         diagnostics,
     })
 }
@@ -667,6 +673,64 @@ fn collect_packages(
 
 fn package_revision(package: &Package) -> Option<&Revision> {
     package.revision.as_value()
+}
+
+pub fn scan_incomplete_plans(
+    data_root: &Path,
+    diagnostics: &mut Vec<EnvironmentDiagnostic>,
+) -> Vec<IncompletePlan> {
+    let plans_dir = data_root.join("plans");
+    let Ok(entries) = fs::read_dir(&plans_dir) else {
+        return Vec::new();
+    };
+    let mut incomplete = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) => {
+                diagnostics.push(EnvironmentDiagnostic {
+                    code: EnvironmentDiagnosticCode::ProbeFailed,
+                    message: format!("cannot read plan journal {}: {error}", path.display()),
+                    values: Vec::new(),
+                });
+                continue;
+            }
+        };
+        let plan: IncompletePlan = match serde_json::from_str(&contents) {
+            Ok(plan) => plan,
+            Err(error) => {
+                diagnostics.push(EnvironmentDiagnostic {
+                    code: EnvironmentDiagnosticCode::ProbeFailed,
+                    message: format!("invalid plan journal {}: {error}", path.display()),
+                    values: Vec::new(),
+                });
+                continue;
+            }
+        };
+        if plan.owner_pid != std::process::id()
+            && matches!(platform::process_exists(plan.owner_pid), Ok(false))
+        {
+            diagnostics.push(EnvironmentDiagnostic {
+                code: EnvironmentDiagnosticCode::IncompletePlan,
+                message: format!(
+                    "interrupted plan {} (operation {}) left by exited process {}",
+                    plan.plan_id, plan.operation_id, plan.owner_pid
+                ),
+                values: vec![EnvironmentValue {
+                    name: "operation_id".into(),
+                    value: plan.operation_id.clone(),
+                    source: ValueSource::PlatformDefault,
+                }],
+            });
+            incomplete.push(plan);
+        }
+    }
+    incomplete.sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
+    incomplete
 }
 
 fn error_diagnostic(message: &str, error: Error) -> EnvironmentDiagnostic {

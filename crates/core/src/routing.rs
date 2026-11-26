@@ -75,7 +75,7 @@ impl Router {
             | Id::PackagesUpdate => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
             Id::DevicesList | Id::DevicesGet => (vec![candidate(Impl::AvdFiles, &[])], true),
             Id::DevicesProfiles => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
-            Id::DevicesPlanCreate => (
+            Id::DevicesPlanCreate | Id::DevicesPlanCreateCustomHardware => (
                 vec![candidate(
                     Impl::AndroidCli,
                     &[
@@ -87,6 +87,9 @@ impl Router {
                 )],
                 true,
             ),
+            Id::DevicesPlanEdit | Id::DevicesPlanMove | Id::DevicesPlanDuplicate => {
+                (vec![candidate(Impl::AvdFiles, &[Req::Adb])], true)
+            }
             Id::DevicesDelete => (
                 vec![candidate(
                     Impl::AndroidCli,
@@ -146,8 +149,29 @@ impl Router {
             .ok_or_else(|| Error::not_implemented(id.as_str()))
     }
 
+    pub(crate) fn require_plan_recovery(self, snapshot: &EnvironmentSnapshot) -> Result<(), Error> {
+        let route = Route {
+            candidates: vec![Candidate {
+                implementation: Implementation::AvdFiles,
+                requirements: &[Requirement::Adb],
+            }],
+            implemented: true,
+        };
+        match self.route_state(&route, snapshot) {
+            CapabilityState::Available { .. } => Ok(()),
+            CapabilityState::Unavailable { reasons } => Err(Error::capability_unavailable(
+                "incomplete plan recovery is unavailable",
+                reasons,
+            )),
+        }
+    }
+
     fn state(self, id: CapabilityId, snapshot: &EnvironmentSnapshot) -> CapabilityState {
         let route = self.route(id);
+        self.route_state(&route, snapshot)
+    }
+
+    fn route_state(self, route: &Route, snapshot: &EnvironmentSnapshot) -> CapabilityState {
         let selected = route
             .candidates
             .iter()
@@ -281,6 +305,7 @@ mod tests {
                 .collect(),
             legacy_tools: Vec::new(),
             installed_packages: Vec::new(),
+            incomplete_plans: Vec::new(),
             diagnostics: Vec::new(),
             tool_names,
         }
@@ -322,6 +347,21 @@ mod tests {
             implementations(CapabilityId::DevicesPlanCreate),
             [Implementation::AndroidCli]
         );
+        assert_eq!(
+            implementations(CapabilityId::DevicesPlanCreateCustomHardware),
+            [Implementation::AndroidCli]
+        );
+        for id in [
+            CapabilityId::DevicesPlanEdit,
+            CapabilityId::DevicesPlanMove,
+            CapabilityId::DevicesPlanDuplicate,
+        ] {
+            assert_eq!(implementations(id), [Implementation::AvdFiles]);
+            assert!(matches!(
+                state(&snapshot(&["adb"]), id),
+                CapabilityState::Available { implementation } if implementation == "avd_files"
+            ));
+        }
         assert_eq!(
             implementations(CapabilityId::DevicesDelete),
             [Implementation::AndroidCli]

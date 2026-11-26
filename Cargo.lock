@@ -96,6 +96,7 @@ name = "avdkit-avdfs"
 version = "0.1.0"
 dependencies = [
  "avdkit-model",
+ "avdkit-platform",
 ]
 
 [[package]]
@@ -127,6 +128,7 @@ dependencies = [
  "avdkit-model",
  "avdkit-platform",
  "avdkit-process",
+ "serde_json",
  "tokio",
 ]
 

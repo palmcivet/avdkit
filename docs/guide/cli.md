@@ -45,15 +45,19 @@ avdkit devices delete <id> --approve
 avdkit devices cleanup-tests --approve
 ```
 
-创建计划：
+组合计划（硬件参数支持 `--ram-mib`、`--cpu-count`、`--screen-width`、`--screen-height`、`--screen-density`、`--orientation`、`--storage-mib`、`--sdcard-mib`、`--vm-heap-mib`、`--gpu-mode`、`--device-frame <true|false>`）：
 
 ```text
-avdkit plan create --id <id> --profile <profile> --image <image> [--display-name <name>] [--output <path>]
+avdkit plan create --id <id> --profile <profile> --image <image> [--display-name <name>] [硬件参数...] [--output <path>]
+avdkit plan edit --id <id> [--display-name <name>] [--default-boot <quick|cold>] [硬件参数...] [--output <path>]
+avdkit plan move --id <id> [--new-id <id>] [--target-directory <abs-path>] [--output <path>]
+avdkit plan duplicate --source-id <id> --target-id <id> [--display-name <name>] [--output <path>]
 avdkit plan show <path>
 avdkit plan execute <path> --approve
+avdkit plan recover --approve
 ```
 
-`--output` 保存可再次读取的完整 JSON 计划。执行器仍会重新编译并校验计划，`--approve` 只表达调用方已经审阅副作用，不绕过能力、策略或预检。
+`--output` 保存可再次读取的完整 JSON 计划。执行器仍会重新编译并校验计划，`--approve` 只表达调用方已经审阅副作用，不绕过能力、策略或预检。`plan recover --approve` 用于回滚并清理崩溃进程遗留的未完成计划日志。
 
 写出的计划文件和 JSON 响应一样使用 `Envelope<Plan>`，带有 `schema_version`。`plan show` 与 `plan execute` 只接受与当前构建相同 schema 版本的文件，否则返回 `invalid_input` 并说明文件的版本。
 

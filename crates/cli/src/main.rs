@@ -4,11 +4,12 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use kit::{
-    test_avd_prefix, AvdId, CreateDeviceDraft, Envelope, Error, ErrorCode, Event, Field,
-    HardwareConfig, Kit, KitConfig, Operation, Package, PackageFilter, PackageId, PackageKind,
-    Plan, ProfileId, SCHEMA_VERSION,
+    test_avd_prefix, AvdId, CreateDeviceDraft, DefaultBootMode, DuplicateDeviceDraft,
+    EditDeviceDraft, Envelope, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig, Kit,
+    KitConfig, MoveDeviceDraft, Operation, Package, PackageFilter, PackageId, PackageKind, Plan,
+    ProfileId, ScreenOrientation, SCHEMA_VERSION,
 };
 
 #[derive(Debug, Parser)]
@@ -95,6 +96,74 @@ enum DevicesCommand {
     },
 }
 
+#[derive(Debug, Clone, Default, Args)]
+struct HardwareArgs {
+    #[arg(long)]
+    ram_mib: Option<u32>,
+    #[arg(long)]
+    cpu_count: Option<u32>,
+    #[arg(long)]
+    screen_width: Option<u32>,
+    #[arg(long)]
+    screen_height: Option<u32>,
+    #[arg(long)]
+    screen_density: Option<u32>,
+    #[arg(long)]
+    orientation: Option<String>,
+    #[arg(long)]
+    storage_mib: Option<u32>,
+    #[arg(long)]
+    sdcard_mib: Option<u32>,
+    #[arg(long)]
+    vm_heap_mib: Option<u32>,
+    #[arg(long)]
+    gpu_mode: Option<String>,
+    #[arg(long)]
+    device_frame: Option<bool>,
+}
+
+impl HardwareArgs {
+    fn into_config(self) -> Result<HardwareConfig, Error> {
+        let orientation = match self.orientation.as_deref() {
+            None => None,
+            Some("portrait") => Some(ScreenOrientation::Portrait),
+            Some("landscape") => Some(ScreenOrientation::Landscape),
+            Some(other) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid orientation {other}; expected portrait or landscape"),
+                ))
+            }
+        };
+        let gpu_mode = match self.gpu_mode.as_deref() {
+            None => None,
+            Some("auto") => Some(GpuMode::Auto),
+            Some("host") => Some(GpuMode::Host),
+            Some("software") => Some(GpuMode::Software),
+            Some("off") => Some(GpuMode::Off),
+            Some(other) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid gpu_mode {other}; expected auto, host, software, or off"),
+                ))
+            }
+        };
+        Ok(HardwareConfig {
+            ram_mib: self.ram_mib,
+            cpu_count: self.cpu_count,
+            screen_width: self.screen_width,
+            screen_height: self.screen_height,
+            screen_density: self.screen_density,
+            orientation,
+            storage_mib: self.storage_mib,
+            sdcard_mib: self.sdcard_mib,
+            vm_heap_mib: self.vm_heap_mib,
+            gpu_mode,
+            device_frame: self.device_frame,
+        })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum PlanCommand {
     Create {
@@ -106,6 +175,40 @@ enum PlanCommand {
         image: String,
         #[arg(long)]
         display_name: Option<String>,
+        #[command(flatten)]
+        hardware: HardwareArgs,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    Edit {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        default_boot: Option<String>,
+        #[command(flatten)]
+        hardware: HardwareArgs,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    Move {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        new_id: Option<String>,
+        #[arg(long)]
+        target_directory: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    Duplicate {
+        #[arg(long)]
+        source_id: String,
+        #[arg(long)]
+        target_id: String,
+        #[arg(long)]
+        display_name: Option<String>,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -114,6 +217,10 @@ enum PlanCommand {
     },
     Execute {
         path: PathBuf,
+        #[arg(long)]
+        approve: bool,
+    },
+    Recover {
         #[arg(long)]
         approve: bool,
     },
@@ -347,6 +454,7 @@ async fn run(cli: Cli) -> Result<(), CliFailure> {
                 profile,
                 image,
                 display_name,
+                hardware,
                 output,
             } => {
                 let plan = kit.plan_create(CreateDeviceDraft {
@@ -354,7 +462,69 @@ async fn run(cli: Cli) -> Result<(), CliFailure> {
                     profile: ProfileId::new(profile).map_err(Error::from)?,
                     image: parse_image(&image)?,
                     display_name,
-                    hardware: HardwareConfig::default(),
+                    hardware: hardware.into_config()?,
+                })?;
+                if let Some(path) = output {
+                    write_plan(&path, &plan)?;
+                }
+                render_plan(&plan, cli.json);
+            }
+            PlanCommand::Edit {
+                id,
+                display_name,
+                default_boot,
+                hardware,
+                output,
+            } => {
+                let default_boot = match default_boot.as_deref() {
+                    None => None,
+                    Some("quick") => Some(DefaultBootMode::Quick),
+                    Some("cold") => Some(DefaultBootMode::Cold),
+                    Some(other) => {
+                        return Err(Error::new(
+                            ErrorCode::InvalidInput,
+                            format!("invalid default_boot {other}; expected quick or cold"),
+                        )
+                        .into())
+                    }
+                };
+                let plan = kit.plan_edit(EditDeviceDraft {
+                    id: AvdId::new(id).map_err(Error::from)?,
+                    display_name,
+                    hardware: hardware.into_config()?,
+                    default_boot,
+                })?;
+                if let Some(path) = output {
+                    write_plan(&path, &plan)?;
+                }
+                render_plan(&plan, cli.json);
+            }
+            PlanCommand::Move {
+                id,
+                new_id,
+                target_directory,
+                output,
+            } => {
+                let plan = kit.plan_move(MoveDeviceDraft {
+                    id: AvdId::new(id).map_err(Error::from)?,
+                    new_id: new_id.map(AvdId::new).transpose().map_err(Error::from)?,
+                    target_directory,
+                })?;
+                if let Some(path) = output {
+                    write_plan(&path, &plan)?;
+                }
+                render_plan(&plan, cli.json);
+            }
+            PlanCommand::Duplicate {
+                source_id,
+                target_id,
+                display_name,
+                output,
+            } => {
+                let plan = kit.plan_duplicate(DuplicateDeviceDraft {
+                    source_id: AvdId::new(source_id).map_err(Error::from)?,
+                    target_id: AvdId::new(target_id).map_err(Error::from)?,
+                    display_name,
                 })?;
                 if let Some(path) = output {
                     write_plan(&path, &plan)?;
@@ -375,6 +545,16 @@ async fn run(cli: Cli) -> Result<(), CliFailure> {
                 }
                 let plan = read_plan(&path)?;
                 run_operation(kit.execute_plan(plan), cli.json).await?;
+            }
+            PlanCommand::Recover { approve } => {
+                if !approve {
+                    return Err(Error::new(
+                        ErrorCode::InvalidInput,
+                        "incomplete plan recovery requires --approve",
+                    )
+                    .into());
+                }
+                run_operation(kit.recover_incomplete_plans(), cli.json).await?;
             }
         },
         Command::Runtime { command } => match command {

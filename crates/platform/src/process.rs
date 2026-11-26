@@ -1,4 +1,23 @@
-use std::{io, path::PathBuf, process::Command};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Returns whether an I/O error indicates a cross-filesystem rename failure (`EXDEV`).
+pub fn is_cross_device_error(error: &io::Error) -> bool {
+    os::is_cross_device_error(error)
+}
+
+/// Recreates a symbolic link at `target` pointing to the same link target as `source`.
+pub fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
+    os::copy_symlink(source, target)
+}
+
+/// Creates a symbolic link at `link` pointing to `target`.
+pub fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+    os::create_symlink(target, link)
+}
 
 /// Configures a child so its descendants can be terminated as one unit.
 pub fn prepare_child(command: &mut Command) {
@@ -82,7 +101,25 @@ impl Drop for ProcessGroup {
 #[cfg(unix)]
 mod os {
     use super::ProcessSignal;
-    use std::{io, os::unix::process::CommandExt, path::PathBuf, process::Command};
+    use std::{
+        io,
+        os::unix::{fs as unix_fs, process::CommandExt},
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    pub fn is_cross_device_error(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::EXDEV)
+    }
+
+    pub fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
+        let link_target = std::fs::read_link(source)?;
+        unix_fs::symlink(link_target, target)
+    }
+
+    pub fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+        unix_fs::symlink(target, link)
+    }
 
     pub fn prepare_child(command: &mut Command) {
         command.process_group(0);
@@ -188,7 +225,23 @@ mod os {
 #[cfg(not(unix))]
 mod os {
     use super::ProcessSignal;
-    use std::{io, path::PathBuf, process::Command};
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    pub fn is_cross_device_error(_error: &io::Error) -> bool {
+        false
+    }
+
+    pub fn copy_symlink(_source: &Path, _target: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn create_symlink(_target: &Path, _link: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     // Short-lived commands still terminate through `kill_on_drop`; only their
     // descendants are not grouped on this platform.

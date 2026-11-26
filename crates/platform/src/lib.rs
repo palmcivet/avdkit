@@ -14,8 +14,8 @@ use std::{
 use model::{CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolNames};
 
 pub use process::{
-    prepare_child, prepare_detached_child, process_executable, process_exists,
-    signal_process_group, ProcessGroup, ProcessSignal,
+    copy_symlink, create_symlink, is_cross_device_error, prepare_child, prepare_detached_child,
+    process_executable, process_exists, signal_process_group, ProcessGroup, ProcessSignal,
 };
 
 /// Host-specific defaults consumed by environment discovery.

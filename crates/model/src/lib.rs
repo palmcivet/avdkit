@@ -38,8 +38,8 @@ pub use config::{
     AndroidCliMetrics, KitConfig, LicenseAcceptance, Policy, Timeouts, ToolPreference,
 };
 pub use device::{
-    BootStatus, Device, HardwareConfig, Package, PackageFilter, Profile, RunningInstance,
-    StartOptions,
+    BootStatus, DefaultBootMode, Device, GpuMode, HardwareConfig, Package, PackageFilter, Profile,
+    RunningInstance, ScreenOrientation, StartOptions,
 };
 pub use envelope::{Envelope, SCHEMA_VERSION};
 pub use environment::{
@@ -52,6 +52,6 @@ pub use field::Field;
 pub use host::{CpuArchitecture, Host, Platform, PlatformPaths, ToolNames};
 pub use ids::{AvdId, PackageId, PackageKind, ProfileId, Revision, Serial};
 pub use plan::{
-    Compensation, CreateDeviceDraft, OperationResult, Plan, PlanIntent, PlanKind, PlanStep,
-    PlanStepKind,
+    Compensation, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft, IncompletePlan,
+    MoveDeviceDraft, OperationResult, Plan, PlanIntent, PlanKind, PlanStep, PlanStepKind,
 };

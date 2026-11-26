@@ -18,7 +18,14 @@
         "ram_mib": null,
         "cpu_count": null,
         "screen_width": null,
-        "screen_height": null
+        "screen_height": null,
+        "screen_density": null,
+        "orientation": null,
+        "storage_mib": null,
+        "sdcard_mib": null,
+        "vm_heap_mib": null,
+        "gpu_mode": null,
+        "device_frame": null
       }
     }
   },

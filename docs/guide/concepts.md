@@ -124,7 +124,7 @@ let result = operation.result().await?;
 let plan = kit.plan_create(draft)?;
 ```
 
-调用方可以在产生副作用前展示、记录或审批计划，再用 `execute_plan` 启动执行。`plan_create` 是纯编译，不依赖平台和工具；`execute_plan` 才检查 `devices_plan_create` 能力。执行细节见[创建计划](plans.md)。
+调用方可以在产生副作用前展示、记录或审批计划，再用 `execute_plan`（或带自定义步骤的 `execute_plan_with_custom_steps`）启动执行。`plan_*` 是纯编译，不依赖平台和工具；`execute_plan` 才检查对应计划能力。执行细节见[组合计划](plans.md)。
 
 ## 可选字段不是 `null`
 

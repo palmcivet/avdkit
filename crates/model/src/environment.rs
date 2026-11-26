@@ -9,6 +9,7 @@ use crate::{
     field::Field,
     host::{Host, PlatformPaths, ToolNames},
     ids::Revision,
+    plan::IncompletePlan,
     Reason,
 };
 
@@ -95,6 +96,8 @@ pub enum EnvironmentDiagnosticCode {
     SourceConflict,
     /// A probe command or filesystem scan failed.
     ProbeFailed,
+    /// An interrupted plan journal from an exited process was found.
+    IncompletePlan,
 }
 
 /// Non-fatal issue found while constructing an environment snapshot.
@@ -127,6 +130,9 @@ pub struct EnvironmentSnapshot {
     pub legacy_tools: Vec<ToolStatus>,
     /// SDK packages discovered from `source.properties`.
     pub installed_packages: Vec<Package>,
+    /// Interrupted plan journals left behind by exited processes.
+    #[serde(default)]
+    pub incomplete_plans: Vec<IncompletePlan>,
     /// Non-fatal conflicts and probe failures.
     pub diagnostics: Vec<EnvironmentDiagnostic>,
 }

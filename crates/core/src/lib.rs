@@ -16,17 +16,19 @@ mod runtime;
 
 use std::sync::{Arc, RwLock};
 
+pub use executor::CustomStepRunner;
 pub use model::{
     environment_prefix, test_avd_prefix, AndroidCliMetrics, AvdId, BootStatus, Capability,
     CapabilityId, CapabilityMatrix, CapabilityState, Compensation, CompensationResult,
-    CpuArchitecture, CreateDeviceDraft, Device, Diagnostic, Envelope, EnvironmentDiagnostic,
-    EnvironmentDiagnosticCode, EnvironmentReport, EnvironmentSnapshot, EnvironmentValue, Error,
-    ErrorCode, Event, Field, HardwareConfig, Host, KitConfig, LicenseAcceptance, LogStream,
-    ModelError, OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan, PlanIntent,
-    PlanKind, PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
-    ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, Serial, StartOptions, Timeouts,
-    ToolNames, ToolPreference, ToolSource, ToolState, ToolStatus, ValueSource, PRODUCT_NAME,
-    SCHEMA_VERSION,
+    CpuArchitecture, CreateDeviceDraft, DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft,
+    EditDeviceDraft, Envelope, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
+    EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig,
+    Host, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError, MoveDeviceDraft,
+    OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan, PlanIntent, PlanKind,
+    PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
+    ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, ScreenOrientation, Serial,
+    StartOptions, Timeouts, ToolNames, ToolPreference, ToolSource, ToolState, ToolStatus,
+    ValueSource, PRODUCT_NAME, SCHEMA_VERSION,
 };
 pub use operation::Operation;
 use routing::{Implementation, Router};
@@ -256,12 +258,25 @@ impl Kit {
     /// Compiles a serializable plan for creating an AVD.
     ///
     /// Compilation has no side effects and does not depend on installed tools;
-    /// [`Kit::execute_plan`] checks the `devices_plan_create` capability.
+    /// [`Kit::execute_plan`] checks the `devices_plan_create` or
+    /// `devices_plan_create_custom_hardware` capability.
     pub fn plan_create(&self, draft: CreateDeviceDraft) -> Result<Plan, Error> {
-        if !draft.hardware.is_default() {
-            return Err(Error::not_implemented("custom hardware"));
-        }
-        Ok(planner::compile_create(&draft))
+        planner::compile_create(&draft)
+    }
+
+    /// Compiles a serializable plan for editing an existing AVD's configuration.
+    pub fn plan_edit(&self, draft: EditDeviceDraft) -> Result<Plan, Error> {
+        planner::compile_edit(&draft)
+    }
+
+    /// Compiles a serializable plan for renaming or relocating an existing AVD.
+    pub fn plan_move(&self, draft: MoveDeviceDraft) -> Result<Plan, Error> {
+        planner::compile_move(&draft)
+    }
+
+    /// Compiles a serializable plan for duplicating an existing AVD.
+    pub fn plan_duplicate(&self, draft: DuplicateDeviceDraft) -> Result<Plan, Error> {
+        planner::compile_duplicate(&draft)
     }
 
     /// Starts execution of a previously compiled plan.
@@ -269,11 +284,63 @@ impl Kit {
     /// The plan's intent is recompiled and its step structure must match;
     /// step descriptions are presentation only and are not compared.
     pub fn execute_plan(&self, plan: Plan) -> Operation {
-        let draft = match planner::create_draft(&plan) {
-            Ok(draft) => draft,
+        self.execute_plan_internal(plan, None)
+    }
+
+    /// Starts execution of a previously compiled plan with a callback for
+    /// `PlanStepKind::CallerCustom` steps.
+    pub fn execute_plan_with_custom_steps(
+        &self,
+        plan: Plan,
+        custom_runner: CustomStepRunner,
+    ) -> Operation {
+        self.execute_plan_internal(plan, Some(custom_runner))
+    }
+
+    /// Rolls back and cleans up any interrupted plan journals left behind by exited processes.
+    pub fn recover_incomplete_plans(&self) -> Operation {
+        let snapshot = match self.read_report() {
+            Ok(report) => report.snapshot,
             Err(error) => return Operation::failed(error),
         };
-        if let Err(error) = self.require_capability(CapabilityId::DevicesPlanCreate) {
+        if let Err(error) = Router.require_plan_recovery(&snapshot) {
+            return Operation::failed(error);
+        }
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(executor::execute_recover_plans(
+                snapshot,
+                events,
+                cancellation,
+            ))
+        })
+    }
+
+    fn execute_plan_internal(
+        &self,
+        plan: Plan,
+        custom_runner: Option<CustomStepRunner>,
+    ) -> Operation {
+        let (intent, custom_steps) = match planner::validate_plan(&plan) {
+            Ok(validated) => validated,
+            Err(error) => return Operation::failed(error),
+        };
+        if !custom_steps.is_empty() && custom_runner.is_none() {
+            return Operation::failed(Error::new(
+                ErrorCode::PreconditionFailed,
+                "plan contains caller_custom steps; use execute_plan_with_custom_steps",
+            ));
+        }
+        let required_capability = match &intent {
+            PlanIntent::CreateDevice { draft } if draft.hardware.is_default() => {
+                CapabilityId::DevicesPlanCreate
+            }
+            PlanIntent::CreateDevice { .. } => CapabilityId::DevicesPlanCreateCustomHardware,
+            PlanIntent::EditDevice { .. } => CapabilityId::DevicesPlanEdit,
+            PlanIntent::MoveDevice { .. } => CapabilityId::DevicesPlanMove,
+            PlanIntent::DuplicateDevice { .. } => CapabilityId::DevicesPlanDuplicate,
+            _ => return Operation::not_implemented("this plan intent"),
+        };
+        if let Err(error) = self.require_capability(required_capability) {
             return Operation::failed(error);
         }
         let snapshot = match self.read_report() {
@@ -281,15 +348,45 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         let metrics = self.config.policy.android_cli_metrics;
-        Operation::spawn(move |operation_id, events, cancellation| {
-            Box::pin(executor::execute_create(
+        let custom = executor::CustomStepContext {
+            steps: custom_steps,
+            runner: custom_runner,
+        };
+        Operation::spawn(move |operation_id, events, cancellation| match intent {
+            PlanIntent::CreateDevice { draft } => Box::pin(executor::execute_create(
                 operation_id,
                 draft,
+                custom,
                 snapshot,
                 metrics,
                 events,
                 cancellation,
-            ))
+            )),
+            PlanIntent::EditDevice { draft } => Box::pin(executor::execute_edit(
+                operation_id,
+                draft,
+                custom,
+                snapshot,
+                events,
+                cancellation,
+            )),
+            PlanIntent::MoveDevice { draft } => Box::pin(executor::execute_move(
+                operation_id,
+                draft,
+                custom,
+                snapshot,
+                events,
+                cancellation,
+            )),
+            PlanIntent::DuplicateDevice { draft } => Box::pin(executor::execute_duplicate(
+                operation_id,
+                draft,
+                custom,
+                snapshot,
+                events,
+                cancellation,
+            )),
+            _ => Box::pin(async { Err(Error::not_implemented("this plan intent")) }),
         })
     }
 
@@ -517,12 +614,16 @@ mod tests {
     }
 
     #[test]
-    fn plan_create_rejects_custom_hardware() {
-        let mut draft = draft();
-        draft.hardware.ram_mib = Some(4096);
-        let error = kit().plan_create(draft).unwrap_err();
-        assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
-        assert_eq!(error.reasons[0].code, ReasonCode::NotImplemented);
+    fn plan_create_supports_custom_hardware_and_rejects_zero_values() {
+        let mut custom = draft();
+        custom.hardware.ram_mib = Some(4096);
+        let plan = kit().plan_create(custom).unwrap();
+        assert_eq!(plan.steps.len(), 5);
+
+        let mut invalid = draft();
+        invalid.hardware.ram_mib = Some(0);
+        let error = kit().plan_create(invalid).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
     }
 
     #[tokio::test]

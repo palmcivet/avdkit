@@ -1,10 +1,14 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::{future::Future, pin::Pin};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
+use std::{future::Future, pin::Pin, time::SystemTime};
 
 use model::{Error, ErrorCode, Event, OperationResult};
 use process::CancellationToken;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+static PROCESS_START_NANOS: OnceLock<u128> = OnceLock::new();
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Handle for consuming events, cancelling work, and obtaining one final result.
@@ -13,7 +17,7 @@ static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 /// An operation rejected before it starts emits no events and completes with its error.
 #[derive(Debug)]
 pub struct Operation {
-    /// Process-local operation identifier.
+    /// Unique operation identifier used across events, backups, and crash journals.
     pub id: String,
     events: Mutex<mpsc::UnboundedReceiver<Event>>,
     result: Mutex<Option<oneshot::Receiver<Result<OperationResult, Error>>>>,
@@ -22,7 +26,13 @@ pub struct Operation {
 
 impl Operation {
     fn next_id() -> String {
-        format!("op-{}", NEXT_OPERATION.fetch_add(1, Ordering::Relaxed))
+        let start = *PROCESS_START_NANOS.get_or_init(|| {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        });
+        let seq = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
+        format!("op-{}-{start:x}-{seq}", std::process::id())
     }
 
     /// Creates an already-completed failed operation.

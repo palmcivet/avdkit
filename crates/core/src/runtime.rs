@@ -1127,6 +1127,7 @@ mod tests {
                 .collect(),
             legacy_tools: Vec::new(),
             installed_packages: Vec::new(),
+            incomplete_plans: Vec::new(),
             diagnostics: Vec::new(),
         }
     }

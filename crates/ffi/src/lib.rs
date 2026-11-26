@@ -272,6 +272,16 @@ pub struct ToolStatus {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct IncompletePlan {
+    pub operation_id: String,
+    pub owner_pid: u32,
+    pub plan_id: String,
+    pub kind: PlanKind,
+    pub completed_steps: Vec<String>,
+    pub json: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct EnvironmentSnapshot {
     pub host: Host,
     pub paths: PlatformPaths,
@@ -280,6 +290,7 @@ pub struct EnvironmentSnapshot {
     pub tools: Vec<ToolStatus>,
     pub legacy_tools: Vec<ToolStatus>,
     pub installed_packages: Vec<Package>,
+    pub incomplete_plans: Vec<IncompletePlan>,
     pub diagnostics_json: String,
 }
 
@@ -320,12 +331,56 @@ pub enum BootStatus {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ScreenOrientation {
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum GpuMode {
+    Auto,
+    Host,
+    Software,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DefaultBootMode {
+    Quick,
+    Cold,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct HardwareConfig {
     pub ram_mib: Option<u32>,
     pub cpu_count: Option<u32>,
     pub screen_width: Option<u32>,
     pub screen_height: Option<u32>,
+    pub screen_density: Option<u32>,
+    pub orientation: Option<ScreenOrientation>,
+    pub storage_mib: Option<u32>,
+    pub sdcard_mib: Option<u32>,
+    pub vm_heap_mib: Option<u32>,
+    pub gpu_mode: Option<GpuMode>,
+    pub device_frame: Option<bool>,
+}
+
+#[uniffi::export]
+pub fn default_hardware_config() -> HardwareConfig {
+    HardwareConfig {
+        ram_mib: None,
+        cpu_count: None,
+        screen_width: None,
+        screen_height: None,
+        screen_density: None,
+        orientation: None,
+        storage_mib: None,
+        sdcard_mib: None,
+        vm_heap_mib: None,
+        gpu_mode: None,
+        device_frame: None,
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -335,6 +390,28 @@ pub struct CreateDeviceDraft {
     pub image: PackageId,
     pub display_name: Option<String>,
     pub hardware: HardwareConfig,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EditDeviceDraft {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub hardware: HardwareConfig,
+    pub default_boot: Option<DefaultBootMode>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MoveDeviceDraft {
+    pub id: String,
+    pub new_id: Option<String>,
+    pub target_directory: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DuplicateDeviceDraft {
+    pub source_id: String,
+    pub target_id: String,
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -348,6 +425,9 @@ pub struct StartOptions {
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
 pub enum PlanKind {
     CreateDevice,
+    EditDevice,
+    MoveDevice,
+    DuplicateDevice,
     Unknown,
 }
 
@@ -373,6 +453,22 @@ pub struct Plan {
     pub kind: PlanKind,
     pub steps: Vec<PlanStep>,
     pub json: String,
+}
+
+#[uniffi::export]
+pub fn append_custom_step(
+    plan: Plan,
+    id: String,
+    description: String,
+) -> Result<Plan, BindingError> {
+    let core_plan: core::Plan = serde_json::from_str(&plan.json)
+        .map_err(|error| BindingError::InvalidInput(format!("invalid serialized plan: {error}")))?;
+    Ok(Plan::from(core_plan.with_custom_step(id, description)))
+}
+
+#[uniffi::export(with_foreign)]
+pub trait CustomStepHandler: Send + Sync {
+    fn run_step(&self, step: PlanStep) -> Result<(), BindingError>;
 }
 
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
@@ -424,6 +520,7 @@ pub enum OperationResult {
     DeviceStarted { instance: RunningInstance },
     DeviceStopped { id: String },
     PlanCompleted { plan_id: String },
+    PlansRecovered { operation_ids: Vec<String> },
     Unknown { json: String },
 }
 
@@ -548,11 +645,54 @@ impl Kit {
             .map_err(BindingError::from)
     }
 
+    pub fn plan_edit(&self, draft: EditDeviceDraft) -> Result<Plan, BindingError> {
+        self.inner
+            .plan_edit(draft.try_into()?)
+            .map(Plan::from)
+            .map_err(BindingError::from)
+    }
+
+    pub fn plan_move(&self, draft: MoveDeviceDraft) -> Result<Plan, BindingError> {
+        self.inner
+            .plan_move(draft.try_into()?)
+            .map(Plan::from)
+            .map_err(BindingError::from)
+    }
+
+    pub fn plan_duplicate(&self, draft: DuplicateDeviceDraft) -> Result<Plan, BindingError> {
+        self.inner
+            .plan_duplicate(draft.try_into()?)
+            .map(Plan::from)
+            .map_err(BindingError::from)
+    }
+
     pub async fn execute_plan(&self, plan: Plan) -> Result<Arc<Operation>, BindingError> {
         let plan = serde_json::from_str(&plan.json).map_err(|error| {
             BindingError::InvalidInput(format!("invalid serialized plan: {error}"))
         })?;
         Ok(Operation::new(self.inner.execute_plan(plan)))
+    }
+
+    pub async fn execute_plan_with_custom_steps(
+        &self,
+        plan: Plan,
+        handler: Arc<dyn CustomStepHandler>,
+    ) -> Result<Arc<Operation>, BindingError> {
+        let plan = serde_json::from_str(&plan.json).map_err(|error| {
+            BindingError::InvalidInput(format!("invalid serialized plan: {error}"))
+        })?;
+        let runner: core::CustomStepRunner = Arc::new(move |step| {
+            handler
+                .run_step(PlanStep::from(step.clone()))
+                .map_err(core::Error::from)
+        });
+        Ok(Operation::new(
+            self.inner.execute_plan_with_custom_steps(plan, runner),
+        ))
+    }
+
+    pub async fn recover_incomplete_plans(&self) -> Arc<Operation> {
+        Operation::new(self.inner.recover_incomplete_plans())
     }
 
     pub async fn install(&self, package: PackageId) -> Arc<Operation> {
@@ -1017,6 +1157,20 @@ impl From<core::ToolStatus> for ToolStatus {
     }
 }
 
+impl From<core::IncompletePlan> for IncompletePlan {
+    fn from(value: core::IncompletePlan) -> Self {
+        let json = serde_json::to_string(&value).expect("public incomplete plan must serialize");
+        Self {
+            operation_id: value.operation_id,
+            owner_pid: value.owner_pid,
+            plan_id: value.plan_id,
+            kind: value.kind.into(),
+            completed_steps: value.completed_steps,
+            json,
+        }
+    }
+}
+
 impl From<core::EnvironmentSnapshot> for EnvironmentSnapshot {
     fn from(value: core::EnvironmentSnapshot) -> Self {
         let diagnostics_json =
@@ -1040,6 +1194,11 @@ impl From<core::EnvironmentSnapshot> for EnvironmentSnapshot {
                 .installed_packages
                 .into_iter()
                 .map(Package::from)
+                .collect(),
+            incomplete_plans: value
+                .incomplete_plans
+                .into_iter()
+                .map(IncompletePlan::from)
                 .collect(),
             diagnostics_json,
         }
@@ -1116,6 +1275,53 @@ impl From<core::BootStatus> for BootStatus {
     }
 }
 
+impl From<ScreenOrientation> for core::ScreenOrientation {
+    fn from(value: ScreenOrientation) -> Self {
+        match value {
+            ScreenOrientation::Portrait => Self::Portrait,
+            ScreenOrientation::Landscape => Self::Landscape,
+        }
+    }
+}
+
+impl From<GpuMode> for core::GpuMode {
+    fn from(value: GpuMode) -> Self {
+        match value {
+            GpuMode::Auto => Self::Auto,
+            GpuMode::Host => Self::Host,
+            GpuMode::Software => Self::Software,
+            GpuMode::Off => Self::Off,
+        }
+    }
+}
+
+impl From<DefaultBootMode> for core::DefaultBootMode {
+    fn from(value: DefaultBootMode) -> Self {
+        match value {
+            DefaultBootMode::Quick => Self::Quick,
+            DefaultBootMode::Cold => Self::Cold,
+        }
+    }
+}
+
+impl From<HardwareConfig> for core::HardwareConfig {
+    fn from(value: HardwareConfig) -> Self {
+        Self {
+            ram_mib: value.ram_mib,
+            cpu_count: value.cpu_count,
+            screen_width: value.screen_width,
+            screen_height: value.screen_height,
+            screen_density: value.screen_density,
+            orientation: value.orientation.map(core::ScreenOrientation::from),
+            storage_mib: value.storage_mib,
+            sdcard_mib: value.sdcard_mib,
+            vm_heap_mib: value.vm_heap_mib,
+            gpu_mode: value.gpu_mode.map(core::GpuMode::from),
+            device_frame: value.device_frame,
+        }
+    }
+}
+
 impl TryFrom<CreateDeviceDraft> for core::CreateDeviceDraft {
     type Error = BindingError;
 
@@ -1125,12 +1331,48 @@ impl TryFrom<CreateDeviceDraft> for core::CreateDeviceDraft {
             profile: core::ProfileId::new(value.profile).map_err(core::Error::from)?,
             image: value.image.into(),
             display_name: value.display_name,
-            hardware: core::HardwareConfig {
-                ram_mib: value.hardware.ram_mib,
-                cpu_count: value.hardware.cpu_count,
-                screen_width: value.hardware.screen_width,
-                screen_height: value.hardware.screen_height,
-            },
+            hardware: value.hardware.into(),
+        })
+    }
+}
+
+impl TryFrom<EditDeviceDraft> for core::EditDeviceDraft {
+    type Error = BindingError;
+
+    fn try_from(value: EditDeviceDraft) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: core::AvdId::new(value.id).map_err(core::Error::from)?,
+            display_name: value.display_name,
+            hardware: value.hardware.into(),
+            default_boot: value.default_boot.map(core::DefaultBootMode::from),
+        })
+    }
+}
+
+impl TryFrom<MoveDeviceDraft> for core::MoveDeviceDraft {
+    type Error = BindingError;
+
+    fn try_from(value: MoveDeviceDraft) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: core::AvdId::new(value.id).map_err(core::Error::from)?,
+            new_id: value
+                .new_id
+                .map(core::AvdId::new)
+                .transpose()
+                .map_err(core::Error::from)?,
+            target_directory: value.target_directory.map(PathBuf::from),
+        })
+    }
+}
+
+impl TryFrom<DuplicateDeviceDraft> for core::DuplicateDeviceDraft {
+    type Error = BindingError;
+
+    fn try_from(value: DuplicateDeviceDraft) -> Result<Self, Self::Error> {
+        Ok(Self {
+            source_id: core::AvdId::new(value.source_id).map_err(core::Error::from)?,
+            target_id: core::AvdId::new(value.target_id).map_err(core::Error::from)?,
+            display_name: value.display_name,
         })
     }
 }
@@ -1150,6 +1392,9 @@ impl From<core::PlanKind> for PlanKind {
     fn from(value: core::PlanKind) -> Self {
         match value {
             core::PlanKind::CreateDevice => Self::CreateDevice,
+            core::PlanKind::EditDevice => Self::EditDevice,
+            core::PlanKind::MoveDevice => Self::MoveDevice,
+            core::PlanKind::DuplicateDevice => Self::DuplicateDevice,
             _ => Self::Unknown,
         }
     }
@@ -1166,24 +1411,26 @@ impl From<core::PlanStepKind> for PlanStepKind {
     }
 }
 
+impl From<core::PlanStep> for PlanStep {
+    fn from(step: core::PlanStep) -> Self {
+        Self {
+            id: step.id,
+            kind: step.kind.into(),
+            description: step.description,
+            compensation: step
+                .compensation
+                .map(|compensation| compensation.description),
+        }
+    }
+}
+
 impl From<core::Plan> for Plan {
     fn from(value: core::Plan) -> Self {
         let json = serde_json::to_string(&value).expect("public plan must serialize");
         Self {
             id: value.id,
             kind: value.kind.into(),
-            steps: value
-                .steps
-                .into_iter()
-                .map(|step| PlanStep {
-                    id: step.id,
-                    kind: step.kind.into(),
-                    description: step.description,
-                    compensation: step
-                        .compensation
-                        .map(|compensation| compensation.description),
-                })
-                .collect(),
+            steps: value.steps.into_iter().map(PlanStep::from).collect(),
             json,
         }
     }
@@ -1250,6 +1497,9 @@ impl From<core::OperationResult> for OperationResult {
                 Self::DeviceStopped { id: id.to_string() }
             }
             core::OperationResult::PlanCompleted { plan_id } => Self::PlanCompleted { plan_id },
+            core::OperationResult::PlansRecovered { operation_ids } => {
+                Self::PlansRecovered { operation_ids }
+            }
             _ => Self::Unknown {
                 json: serde_json::to_string(&value).expect("public results must serialize"),
             },
@@ -1339,6 +1589,36 @@ impl TryFrom<KitConfig> for core::KitConfig {
     }
 }
 
+impl From<BindingError> for core::Error {
+    fn from(value: BindingError) -> Self {
+        use core::ErrorCode as Code;
+        match value {
+            BindingError::ToolNotFound(message) => Self::new(Code::ToolNotFound, message),
+            BindingError::CapabilityUnavailable(message) => {
+                Self::new(Code::CapabilityUnavailable, message)
+            }
+            BindingError::PreconditionFailed(message) => {
+                Self::new(Code::PreconditionFailed, message)
+            }
+            BindingError::DeviceRunning(message) => Self::new(Code::DeviceRunning, message),
+            BindingError::DeviceNotFound(message) => Self::new(Code::DeviceNotFound, message),
+            BindingError::NameConflict(message) => Self::new(Code::NameConflict, message),
+            BindingError::PackageNotFound(message) => Self::new(Code::PackageNotFound, message),
+            BindingError::LaunchFailed(message) => Self::new(Code::LaunchFailed, message),
+            BindingError::ToolOutputUnrecognized(message) => {
+                Self::new(Code::ToolOutputUnrecognized, message)
+            }
+            BindingError::Timeout(message) => Self::new(Code::Timeout, message),
+            BindingError::Cancelled(message) => Self::new(Code::Cancelled, message),
+            BindingError::PlatformNotSupported(message) => {
+                Self::new(Code::PlatformNotSupported, message)
+            }
+            BindingError::InvalidInput(message) => Self::new(Code::InvalidInput, message),
+            BindingError::Internal(message) => Self::new(Code::Internal, message),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1636,13 @@ mod tests {
         let ffi = default_kit_config();
         let core: core::KitConfig = ffi.try_into().unwrap();
         assert_eq!(core, core::KitConfig::default());
+    }
+
+    #[test]
+    fn custom_step_binding_errors_preserve_structured_error_codes() {
+        let converted = core::Error::from(BindingError::Cancelled("aborted by caller".into()));
+        assert_eq!(converted.code, core::ErrorCode::Cancelled);
+        assert_eq!(converted.message, "aborted by caller");
     }
 
     #[test]

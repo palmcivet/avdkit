@@ -155,6 +155,7 @@ fn destructive_device_commands_require_approval() {
             "system-images/android-36/google_apis/arm64-v8a",
         ],
         vec!["packages", "update"],
+        vec!["plan", "recover"],
     ] {
         let output = command().args(arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -175,6 +176,87 @@ fn lists_installed_packages_in_json() {
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["schema_version"], "0.1.0");
     assert!(response["data"].is_array());
+}
+
+#[test]
+fn compiles_edit_move_duplicate_and_custom_hardware_create_plans() {
+    let output = command()
+        .args([
+            "--json",
+            "plan",
+            "create",
+            "--id",
+            "avdkit_test_cli_hw",
+            "--profile",
+            "medium_phone",
+            "--image",
+            "system-images;android-36;google_apis;arm64-v8a",
+            "--ram-mib",
+            "4096",
+            "--screen-density",
+            "280",
+            "--gpu-mode",
+            "host",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let create_plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(create_plan["data"]["kind"], "create_device");
+    assert_eq!(create_plan["data"]["steps"].as_array().unwrap().len(), 5);
+
+    let output = command()
+        .args([
+            "--json",
+            "plan",
+            "edit",
+            "--id",
+            "avdkit_test_cli_hw",
+            "--display-name",
+            "Edited Name",
+            "--default-boot",
+            "cold",
+            "--cpu-count",
+            "6",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let edit_plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(edit_plan["data"]["kind"], "edit_device");
+    assert_eq!(edit_plan["data"]["steps"].as_array().unwrap().len(), 3);
+
+    let output = command()
+        .args([
+            "--json",
+            "plan",
+            "move",
+            "--id",
+            "avdkit_test_cli_hw",
+            "--new-id",
+            "avdkit_test_cli_moved",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let move_plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(move_plan["data"]["kind"], "move_device");
+
+    let output = command()
+        .args([
+            "--json",
+            "plan",
+            "duplicate",
+            "--source-id",
+            "avdkit_test_cli_hw",
+            "--target-id",
+            "avdkit_test_cli_clone",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let dup_plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(dup_plan["data"]["kind"], "duplicate_device");
 }
 
 #[test]

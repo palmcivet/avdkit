@@ -157,12 +157,7 @@ struct CancellationValidation {
                 qualifier: nil
             ),
             displayName: "Swift Cancellation Probe",
-            hardware: HardwareConfig(
-                ramMib: nil,
-                cpuCount: nil,
-                screenWidth: nil,
-                screenHeight: nil
-            )
+            hardware: defaultHardwareConfig()
         )
         let operation = try await kit.executePlan(plan: kit.planCreate(draft: draft))
         let task = Task {

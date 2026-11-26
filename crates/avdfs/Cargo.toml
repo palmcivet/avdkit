@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 model = { package = "avdkit-model", path = "../model" }
+platform = { package = "avdkit-platform", path = "../platform" }

@@ -34,7 +34,11 @@
 | `packages_update` | 许可预检后更新指定包或全部已安装包，实现名 `android_cli` |
 | `devices_list` / `devices_get` | 读 AVD 文件，实现名 `avd_files` |
 | `devices_profiles` | Android CLI 六个预设档位 |
-| `devices_plan_create` | 执行创建计划；编译计划本身不检查此能力 |
+| `devices_plan_create` | 执行预设硬件创建计划，实现名 `android_cli`；编译计划本身不检查此能力 |
+| `devices_plan_create_custom_hardware` | 执行自定义硬件创建计划，实现名 `android_cli`；编译计划本身不检查此能力 |
+| `devices_plan_edit` | 执行设备配置编辑计划，要求 `adb` 以确认设备未运行，实现名 `avd_files` |
+| `devices_plan_move` | 执行设备重命名或目录迁移计划，要求 `adb`，实现名 `avd_files` |
+| `devices_plan_duplicate` | 执行设备克隆计划，要求 `adb`，实现名 `avd_files` |
 | `devices_delete` | 删除设备，要求 Android CLI 与标准 AVD 布局 |
 | `runtime_running` | adb 与发现文件 |
 | `runtime_boot_status` | 开机探测 |
@@ -43,7 +47,6 @@
 
 下列入口已出现在公开枚举中，调用返回 `capability_unavailable`，原因是 `not_implemented`：
 
-- `devices_plan_create_custom_hardware`、`devices_plan_edit`、`devices_plan_move`、`devices_plan_duplicate`
 - `runtime_start_custom`、`runtime_stop_all`
 - `snapshots_list`、`snapshots_save`、`snapshots_load`、`snapshots_delete`
 

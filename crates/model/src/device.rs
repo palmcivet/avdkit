@@ -122,7 +122,7 @@ impl PackageFilter {
     }
 }
 
-/// Optional hardware overrides for a device-creation request.
+/// Optional hardware overrides for a device-creation or device-edit request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HardwareConfig {
     /// Guest RAM in mebibytes.
@@ -133,12 +133,125 @@ pub struct HardwareConfig {
     pub screen_width: Option<u32>,
     /// Screen height in pixels.
     pub screen_height: Option<u32>,
+    /// Screen pixel density in DPI.
+    pub screen_density: Option<u32>,
+    /// Initial screen orientation.
+    pub orientation: Option<ScreenOrientation>,
+    /// Internal data partition size in mebibytes.
+    pub storage_mib: Option<u32>,
+    /// Virtual SD card size in mebibytes (`0` disables the SD card).
+    pub sdcard_mib: Option<u32>,
+    /// Dalvik/ART VM heap size in mebibytes.
+    pub vm_heap_mib: Option<u32>,
+    /// GPU acceleration mode.
+    pub gpu_mode: Option<GpuMode>,
+    /// Whether to show the device frame around the emulator window.
+    pub device_frame: Option<bool>,
 }
 
 impl HardwareConfig {
     /// Returns whether no hardware overrides were selected.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Validates that specified numeric dimensions and capacities are non-zero.
+    pub fn validate(&self) -> Result<(), crate::error::Error> {
+        use crate::error::{Error, ErrorCode};
+        for (value, label) in [
+            (self.ram_mib, "ram_mib"),
+            (self.cpu_count, "cpu_count"),
+            (self.screen_width, "screen_width"),
+            (self.screen_height, "screen_height"),
+            (self.screen_density, "screen_density"),
+            (self.storage_mib, "storage_mib"),
+            (self.vm_heap_mib, "vm_heap_mib"),
+        ] {
+            if value == Some(0) {
+                return Err(Error::new(
+                    ErrorCode::InvalidInput,
+                    format!("{label} must be greater than zero"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Initial screen orientation of a virtual device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScreenOrientation {
+    /// Portrait screen orientation.
+    Portrait,
+    /// Landscape screen orientation.
+    Landscape,
+}
+
+impl ScreenOrientation {
+    /// Returns the `config.ini` value for `hw.initialOrientation`.
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::Landscape => "landscape",
+        }
+    }
+}
+
+/// GPU emulation mode for a virtual device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GpuMode {
+    /// Let the emulator choose the GPU backend automatically.
+    Auto,
+    /// Use host hardware GPU acceleration.
+    Host,
+    /// Use software rendering (`swiftshader_indirect`).
+    Software,
+    /// Disable GPU emulation (`hw.gpu.enabled=no`).
+    Off,
+}
+
+impl GpuMode {
+    /// Returns `(hw.gpu.enabled, hw.gpu.mode)` values for `config.ini`.
+    pub fn ini_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Auto => ("yes", "auto"),
+            Self::Host => ("yes", "host"),
+            Self::Software => ("yes", "swiftshader_indirect"),
+            Self::Off => ("no", "off"),
+        }
+    }
+}
+
+/// Default boot mode stored in an AVD's configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DefaultBootMode {
+    /// Boot from the quick-boot snapshot when available.
+    Quick,
+    /// Always perform a cold boot.
+    Cold,
+}
+
+impl DefaultBootMode {
+    /// Returns the stable snake-case identifier used by text outlets.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Cold => "cold",
+        }
+    }
+
+    /// Returns `(forceColdBoot, forceFastBoot, forceChosenSnapshotBoot)` values for `config.ini`.
+    pub fn ini_values(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Quick => ("no", "yes", "no"),
+            Self::Cold => ("yes", "no", "no"),
+        }
     }
 }
 
