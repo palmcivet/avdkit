@@ -1,54 +1,83 @@
-# 能力与原因
+# 能力、原因与补救
 
-`capabilities()` 返回所有已声明能力，而不只是当前可用项。每项带有实现名，或一组结构化原因和可选补救。调用方法仍会再次检查能力。
+`capabilities()` 返回所有已声明能力，而不只是当前可用项。每项带有选中的实现名，或一组结构化原因（`Reason`）和可执行补救建议（`Remedy`）。调用具体方法时仍会再次检查能力。
 
-能力矩阵只使用平台支持状态、工具状态与版本、路由和实现接入状态。AVD 是否运行、名称是否冲突、镜像是否满足某次创建请求等动态条件不进入矩阵，由具体操作的预检判断。
+能力矩阵使用平台支持状态、工具状态与版本、调用方策略（`explicit_install`、`file_operations`）、路由偏好（`tool_preference`）以及实现接入状态。AVD 是否运行、名称是否冲突、某次创建请求指定的镜像是否已安装等请求级动态条件不进入矩阵，由具体操作的预检判断。
 
-## 原因码
+## 原因码与补救（`Remedy`）
 
-| 码 | 含义 |
+| 原因码 | 含义 |
 | --- | --- |
-| `not_implemented` | 库声明了入口，但当前没有实现 |
+| `not_implemented` | 库声明了入口或配置路径，但当前工具链尚不支持 |
 | `tool_not_found` | 所需可执行文件不存在 |
-| `tool_not_ready` | 可执行文件存在，但尚不能使用（例如首次运行条款） |
+| `tool_not_ready` | 可执行文件或环境存在，但尚未就绪（如首次运行条款、包元数据损坏、许可未接受） |
 | `platform_not_supported` | 当前主机平台没有实现 |
-| `capability_unavailable` | 依赖的更底层能力不可用 |
+| `capability_unavailable` | 依赖的更底层能力、SDK 包或策略权限不可用 |
 
-补救（`Remedy`）可以指向另一次库操作，或给出调用方需在库外完成的步骤。`RemedyKind` 为 `library_operation` 或 `manual`。
+每个 `Reason` 包含 `remedies: Vec<Remedy>`。`Remedy` 通过 `kind`（`RemedyKind`）区分补救方式：
 
-区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`devices_plan_create` 在 `ANDROID_AVD_HOME` 独立于 `ANDROID_USER_HOME/avd` 时是 `not_implemented`。
+- `library_operation`：可通过调用另一项库能力完成补救，`operation` 字段给出对应的 `CapabilityId`（例如 `packages_install`），`command` 给出等价的已转义命令供界面展示。
+- `manual`：需要在库外或通过修改配置完成（例如安装 `android` CLI、在终端完成首次运行条款确认、接受 SDK 许可哈希、调整 `ANDROID_AVD_HOME` 或开启策略开关）。
+
+典型场景生成的补救建议：
+
+| 场景 | 原因码 | `RemedyKind` | `operation` | `command` 示例 |
+| --- | --- | --- | --- | --- |
+| 缺少 `android` CLI | `tool_not_found` | `manual` | `None` | macOS 上为 `brew install --cask android-cli` |
+| `android` 未完成首次运行 | `tool_not_ready` | `manual` | `None` | `<android> --version` |
+| 缺少或损坏 `emulator` / `adb` / `sdkmanager` / `avdmanager` | `tool_not_found` / `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install emulator`（或 `platform-tools`、`cmdline-tools/latest`） |
+| 仅存在已废弃的 `tools/bin` | `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install cmdline-tools/latest` |
+| 创建设备缺少目标系统镜像 | `capability_unavailable` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install system-images/...` |
+| SDK 许可未接受（`license_acceptance = never`） | `tool_not_ready` | `manual` | `None` | `mkdir -p <SDK>/licenses && printf '%s\n' <HASH> >> <SDK>/licenses/android-sdk-license` |
+| Android CLI 下使用独立 `ANDROID_AVD_HOME` | `not_implemented` | `manual` | `None` | `export ANDROID_AVD_HOME=<USER_ROOT>/avd` |
+| `explicit_install` 或 `file_operations` 被策略关闭 | `capability_unavailable` | `manual` | `None` | `None`（提示在 `KitConfig` 中启用对应策略） |
+
+所有生成的 shell 命令参数均经过 POSIX 单引号安全转义（`shell_quote`），包含空格或单引号的 SDK 路径也能直接复制执行。
+
+## 实现标识（`ImplementationId`）
+
+路由候选与 `ToolPreference` 共享稳定的实现标识（`ImplementationId` / `KNOWN_IMPLEMENTATIONS`）：
+
+- `platform_probe`
+- `avd_files`
+- `android_cli`
+- `installed_sdk_files`
+- `runtime_discovery`
+- `emulator_binary`
+- `adb_emu_kill`
+- `adb_emu_snapshot`
+- `sdkmanager`
+- `avdmanager`
 
 ## 当前能力
 
-实现名是路由选中的候选，例如 `android_cli`、`avd_files`、`emulator_binary`。未支持的平台上，下列已接入能力仍会变为 `unavailable`，原因包含 `platform_not_supported`。
+未支持的平台上，除 `environment`、`capabilities`、`refresh` 外的领域能力均为 `unavailable`，原因包含 `platform_not_supported`。
 
 | ID | 当前行为 |
 | --- | --- |
-| `environment` | 返回缓存的环境报告 |
-| `capabilities` | 返回能力矩阵 |
-| `refresh` | 重新探测并替换快照 |
+| `environment` | 返回缓存的环境报告，实现名 `platform_probe` |
+| `capabilities` | 返回能力矩阵，实现名 `platform_probe` |
+| `refresh` | 重新探测并替换快照，实现名 `platform_probe` |
 | `packages_list_installed` | 返回快照中扫描到的已安装包，实现名 `installed_sdk_files` |
 | `packages_list_available` | 查询远程可安装包并按 API / tag / ABI 过滤，实现名 `android_cli` |
-| `packages_install` | 许可预检后安装 SDK 包并报告进度，实现名 `android_cli` |
-| `packages_remove` | 移除 SDK 包并清理残留空父目录，实现名 `android_cli` |
-| `packages_update` | 许可预检后更新指定包或全部已安装包，实现名 `android_cli` |
+| `packages_install` | 要求 `policy.explicit_install`，许可检查后安装 SDK 包、报告进度并刷新缓存的 SDK 状态，实现名 `android_cli` |
+| `packages_remove` | 要求 `policy.explicit_install`，移除 SDK 包、清理残留空父目录并刷新缓存的 SDK 状态，实现名 `android_cli` |
+| `packages_update` | 要求 `policy.explicit_install`，许可检查后更新指定包或全部已安装包并刷新缓存的 SDK 状态，实现名 `android_cli` |
 | `devices_list` / `devices_get` | 读 AVD 文件，实现名 `avd_files` |
-| `devices_profiles` | Android CLI 六个预设档位 |
-| `devices_plan_create` | 执行预设硬件创建计划，实现名 `android_cli`；编译计划本身不检查此能力 |
-| `devices_plan_create_custom_hardware` | 执行自定义硬件创建计划，实现名 `android_cli`；编译计划本身不检查此能力 |
-| `devices_plan_edit` | 执行设备配置编辑计划，要求 `adb` 以确认设备未运行，实现名 `avd_files` |
-| `devices_plan_move` | 执行设备重命名或目录迁移计划，要求 `adb`，实现名 `avd_files` |
-| `devices_plan_duplicate` | 执行设备克隆计划，要求 `adb`，实现名 `avd_files` |
-| `devices_delete` | 删除设备，要求 Android CLI 与标准 AVD 布局 |
-| `runtime_running` | adb 与发现文件 |
-| `runtime_boot_status` | 开机探测（区分 `offline`、`booting`、`ready`、`stuck`） |
+| `devices_profiles` | Android CLI 六个预设档位，实现名 `android_cli` |
+| `devices_plan_create` | 执行预设硬件创建计划，要求 Android CLI、`emulator`、`adb`、标准 AVD 目录布局及 `policy.file_operations`，实现名 `android_cli`；编译计划本身不检查此能力 |
+| `devices_plan_create_custom_hardware` | 执行自定义硬件创建计划，前提同 `devices_plan_create`，实现名 `android_cli` |
+| `devices_plan_edit` | 执行设备配置编辑计划，要求 `adb` 与 `policy.file_operations`，实现名 `avd_files` |
+| `devices_plan_move` | 执行设备重命名或目录迁移计划，要求 `adb` 与 `policy.file_operations`，实现名 `avd_files` |
+| `devices_plan_duplicate` | 执行设备克隆计划，要求 `adb` 与 `policy.file_operations`，实现名 `avd_files` |
+| `devices_delete` | 删除设备，要求 Android CLI、`adb` 与标准 AVD 目录布局，实现名 `android_cli` |
+| `runtime_running` | `adb` 与发现文件组合查询，实现名 `runtime_discovery` |
+| `runtime_boot_status` | 开机探测（区分 `offline`、`booting`、`ready`、`stuck`），实现名 `runtime_discovery` |
 | `runtime_start` | 预设参数启动 emulator，实现名 `emulator_binary` |
 | `runtime_start_custom` | 自定义选项（`cold`、`no_snapshot_save`、`snapshot`、`wipe_data`、`headless`、`multi_instance`）启动 emulator，实现名 `emulator_binary` |
-| `runtime_stop` | 停止单个 AVD 的运行实例，优先 `adb_emu_kill`，备选 `android_cli` |
-| `runtime_stop_all` | 停止全部运行实例，优先 `adb_emu_kill`，备选 `android_cli` |
+| `runtime_stop` | 停止单个 AVD 的运行实例，默认优先 `adb_emu_kill`，备选 `android_cli`（可由 `tool_preference` 调整） |
+| `runtime_stop_all` | 停止全部运行实例，默认优先 `adb_emu_kill`，备选 `android_cli`（可由 `tool_preference` 调整） |
 | `snapshots_list` | 扫描 AVD `snapshots/` 目录并统计体积，实现名 `avd_files` |
 | `snapshots_save` | 对已开机就绪的单实例保存命名快照，实现名 `adb_emu_snapshot` |
-| `snapshots_load` | 对已连接 adb 的单实例加载命名快照，实现名 `adb_emu_snapshot` |
-| `snapshots_delete` | 删除命名快照，优先 `adb_emu_snapshot`（在线调用 `adb emu`，离线删目录），无 `adb` 时备选 `avd_files` |
-
-创建与删除还要求 AVD 目录位于 `ANDROID_USER_HOME/avd`。单独设置的 `ANDROID_AVD_HOME` 会被 Android CLI 忽略，因此其他布局报告 `not_implemented`，而不是写到错误目录。见[环境与路由](../explanation/environment.md)。
+| `snapshots_load` | 对已连接 `adb` 的单实例加载命名快照，实现名 `adb_emu_snapshot` |
+| `snapshots_delete` | 删除命名快照，默认优先 `adb_emu_snapshot`，备选要求 `policy.file_operations` 的 `avd_files`（可由 `tool_preference` 调整） |

@@ -44,4 +44,4 @@
 
 ## 可扩展枚举
 
-会随新工具、平台或操作增长的公开枚举标注为 `#[non_exhaustive]`，包括 `ErrorCode`、`ReasonCode`、`CapabilityId`、`Event`、`OperationResult`、`BootStatus`、`PlanKind`、`PlanIntent`、`PlanStepKind`、`PackageKind`、`Platform`、`CpuArchitecture`、`EnvironmentDiagnosticCode` 和 `RemedyKind`。库在次版本中新增变体不构成破坏性变更。`Field`、`LogStream`、`CapabilityState` 等封闭集合保持穷尽匹配。
+会随新工具、平台或操作增长的公开枚举标注为 `#[non_exhaustive]`，包括 `ErrorCode`、`ReasonCode`、`CapabilityId`、`ImplementationId`、`Event`、`OperationResult`、`BootStatus`、`PlanKind`、`PlanIntent`、`PlanStepKind`、`PackageKind`、`Platform`、`CpuArchitecture`、`EnvironmentDiagnosticCode` 和 `RemedyKind`。库在次版本中新增变体不构成破坏性变更。`Field`、`LogStream`、`CapabilityState` 等封闭集合保持穷尽匹配。

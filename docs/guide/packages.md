@@ -54,13 +54,16 @@ let result = operation.result().await?;
 kit.refresh().await?;
 ```
 
-`update(None)` 更新全部已安装包，`update(Some(id))` 只更新指定包，完成后返回 `OperationResult::PackagesUpdated { package }`。安装或移除完成后若需在 `list_installed()` 中看到最新快照，调用 `kit.refresh().await?`。
+`update(None)` 更新全部已安装包，`update(Some(id))` 只更新指定包，完成后返回 `OperationResult::PackagesUpdated { package }`。`install`、`remove` 与 `update` 成功后会自动重扫本地 SDK 目录并刷新 `Kit` 缓存的已安装包与能力矩阵；仅当外部进程在库外修改了 SDK 或环境变量时才需要手动调用 `kit.refresh().await?`。
 
-## 许可预检
+## 策略与许可检查
+
+显式包管理操作要求 `policy.explicit_install` 为 `true`（默认值）；关闭时能力矩阵将 `packages_install`、`packages_remove`、`packages_update` 标记为 `unavailable`，直接调用返回 `capability_unavailable`（内部执行器同样拒绝并返回 `precondition_failed`）。
 
 Android CLI 在执行 `sdk install` 或 `sdk update` 时会自动计算许可哈希并写入 `<sdk>/licenses/`，不会提示调用方确认。
 
-为遵守 `LicenseAcceptance::Never`（默认策略，不代调用方接受协议），`install` 与 `update` 在启动 Android CLI 之前先通过 `env::android_sdk_license_accepted` 检查 `<sdk>/licenses/android-sdk-license` 是否已包含标准哈希。未接受时操作直接以 `precondition_failed` 失败，不会启动底层下载进程。
+- `LicenseAcceptance::Never`（默认策略，不代调用方接受协议）：`install` 与 `update` 在启动 Android CLI 之前先通过 `env::android_sdk_license_accepted` 检查 `<sdk>/licenses/android-sdk-license` 是否已包含标准哈希。未接受时操作直接以 `precondition_failed` 失败，并在 `Error.reasons` 中附带写入许可哈希或开启 `allow` 的 `Manual` 补救建议，不会启动底层下载进程。
+- `LicenseAcceptance::Allow`：在获取 SDK 包目录锁后，若标准哈希尚未存在，先通过临时文件 + `sync_all` + 原子重命名写入 `<sdk>/licenses/android-sdk-license`，再启动工具。
 
 ## 流式日志与安装进度
 

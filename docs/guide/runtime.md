@@ -72,17 +72,17 @@ stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD 
 
 1. 存活的发现文件，预设超时 15 秒
 2. adb 中对应的 serial，预设超时 60 秒
-3. 两项开机条件，预设总超时 300 秒
+3. 两项开机条件，预设总超时 300 秒（可通过 `KitConfig.timeouts.boot_seconds` 覆盖；若小于 15 秒或 60 秒，前两阶段窗口自动同步收敛）
 
-使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`no_snapshot_save`、`snapshot`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
+使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒（或 `boot_seconds`）；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`no_snapshot_save`、`snapshot`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
 
 本次启动的 emulator 在等待期间提前退出时，返回 `launch_failed`，日志和退出状态进入 `Diagnostic`。超时或取消会强制清理本次启动的进程组；已在运行的实例不属于本次操作，不会被清理。
 
 ## 停止与强制终止
 
-有 adb 时，`stop(id)` 对该 AVD 下所有已发现运行实例执行 `adb -s <serial> emu kill`，随后同时等待 serial 从 adb 消失以及发现文件中的 emulator 进程退出。两项都满足才报告成功。PID 已被无关进程复用时视为 emulator 已退出，也不会收到信号；若实例没有已知宿主 PID（仅通过 adb 回退识别），优雅等待超时后直接返回 `timeout`，不会进行无效的信号升级等待。
+默认优先路由到 `adb_emu_kill`（可通过 `KitConfig.tool_preference` 改为优先使用 `android_cli`）。有 adb 且选中 `adb_emu_kill` 时，`stop(id)` 对该 AVD 下所有已发现运行实例执行 `adb -s <serial> emu kill`，随后同时等待 serial 从 adb 消失以及发现文件中的 emulator 进程退出。两项都满足才报告成功。PID 已被无关进程复用时视为 emulator 已退出，也不会收到信号；若实例没有已知宿主 PID（仅通过 adb 回退识别），优雅等待超时后直接返回 `timeout`，不会进行无效的信号升级等待。
 
-优雅停止十秒后仍未完成时：
+优雅停止十秒（可通过 `KitConfig.timeouts.stop_seconds` 覆盖）后仍未完成时：
 
 1. 发送 `Warning`，说明强制停止可能损坏快照
 2. 向模拟器进程组发送 SIGTERM，再等待五秒
@@ -113,11 +113,11 @@ adb 不可用但 Android CLI 可用时，固定路由回退到 `android emulator
 1. 获取目标 AVD 的进程内写锁与目录锁，并确认设备索引存在
 2. 探测目标 AVD 的运行实例：未运行、在 adb 中尚未进入 `device` 状态，或存在多个并行实例时返回 `precondition_failed`
 3. `save_snapshot` 额外要求该实例已满足开机就绪条件（`sys.boot_completed == 1` 且 `pm path android` 成功），避免保存半开机状态；`load_snapshot` 只要求实例已在 adb 连接，允许在开机过程中直接恢复到目标快照
-4. 执行 `adb -s <serial> emu avd snapshot save|load <snapshot>`（预设超时 5 分钟），将输出转发为 `Event::Log`，完成后返回 `OperationResult::SnapshotSaved` 或 `SnapshotLoaded`；若保存中途失败，顺手清理可能已创建的同名空目录
+4. 执行 `adb -s <serial> emu avd snapshot save|load <snapshot>`（预设超时 5 分钟，可通过 `KitConfig.timeouts.snapshot_seconds` 覆盖），将输出转发为 `Event::Log`，完成后返回 `OperationResult::SnapshotSaved` 或 `SnapshotLoaded`；若保存中途失败，顺手清理可能已创建的同名空目录
 
 ### 删除
 
-`delete_snapshot(id, snapshot)`（能力 `snapshots_delete`）优先路由到 `adb_emu_snapshot`，`adb` 不可用时回退到 `avd_files`：
+`delete_snapshot(id, snapshot)`（能力 `snapshots_delete`）默认优先路由到 `adb_emu_snapshot`，`adb` 不可用或 `tool_preference` 指定 `avd_files` 时走 `avd_files`：
 
 - **单实例在线（`adb_emu_snapshot`）**：通过 `adb -s <serial> emu avd snapshot del <snapshot>` 删除，并在命令成功后清理可能残留的同名空目录，不触碰运行中实例正在使用的 `read-snapshot.txt`；若目标存在多个运行实例或实例尚未在 adb 连接，返回 `precondition_failed`。
 - **设备离线**：检查 `policy.file_operations`，在进程写锁与目录锁保护下直接删除 `<avd>.avd/snapshots/<snapshot>` 目录（不要求 `snapshot.pb` 存在，以便清理中断或损坏残留的半成品快照目录；目录本身不存在时返回 `precondition_failed`）；删除 `default_boot` 时一并清理 `read-snapshot.txt` 与 `snapshot.trace`。若无 `adb` 但存活发现文件表明该 AVD 仍在运行，返回 `device_running`。

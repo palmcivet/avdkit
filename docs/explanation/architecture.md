@@ -106,7 +106,8 @@ model     → 无 workspace 依赖
 
 当前真正贯通公开出口的功能是：
 
-- 环境探测、能力查询与刷新
+- 环境探测、能力查询（含结构化原因与补救建议）与刷新
+- 配置与策略：SDK 根目录覆盖、`Policy`（隐式安装、显式包管理开关、许可自动接受、文件操作开关、`--no-metrics`）、`ToolPreference` 路由偏好、`Timeouts` 五类超时覆盖与 `backup_dir` 事务备份目录
 - SDK 包列表（已安装与远程可安装）、安装、移除与更新
 - Android CLI 预设机型查询
 - AVD 文件设备列表与详情
@@ -116,4 +117,4 @@ model     → 无 workspace 依赖
 - AVD 快照列表、保存、加载、删除与快速启动快照失效清理
 - Swift UniFFI 绑定和仅含 macOS arm64 切片的 XCFramework
 
-未满足静态前提或尚未开放的配置路径返回结构化的 `capability_unavailable`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。
+未满足前提或受策略限制的路径返回结构化的 `capability_unavailable` 或 `precondition_failed`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。

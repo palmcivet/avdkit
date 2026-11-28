@@ -15,7 +15,8 @@ avdkit 把 Android 虚拟设备的生命周期做成可编程接口。它不是 
 
 在 macOS arm64 上，公开出口已经贯通：
 
-- 环境探测、能力查询与刷新
+- 环境探测、能力查询（含结构化原因与可执行补救 `Remedy`）与刷新
+- 策略与配置（`Policy`、`ToolPreference`、`Timeouts`、`backup_dir`）
 - SDK 包列表（已安装与远程可安装）、安装、移除与更新
 - Android CLI 预设机型
 - 从 AVD 文件读取设备列表与详情
@@ -24,7 +25,7 @@ avdkit 把 Android 虚拟设备的生命周期做成可编程接口。它不是 
 - 命名快照的列表、保存、加载、删除，以及快速启动快照失效清理
 - Swift 绑定
 
-受配置或布局限制而尚未开放的路径（例如非默认 `Policy`、Android CLI 下的独立 `ANDROID_AVD_HOME`、未支持的平台）返回 `capability_unavailable`，带结构化原因码。调用方不会看到空结果或挂起的任务。
+受配置、策略或布局限制的路径（例如关闭 `explicit_install` 或 `file_operations`、Android CLI 下的独立 `ANDROID_AVD_HOME`、未支持的平台）返回 `capability_unavailable`，带结构化原因码与补救建议。调用方不会看到空结果或挂起的任务。
 
 ## 明确不做
 

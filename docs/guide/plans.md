@@ -32,9 +32,12 @@ let mut operation = kit.execute_plan(plan);
 
 ## 预检与并发锁
 
-执行固定使用 `Kit` 持有的环境快照进行一次性预检：
+执行固定使用 `Kit` 持有的环境快照与 `Policy` 进行预检：
 
-- `create_device` 检查 Android CLI、emulator、adb 可用，AVD 根目录位于 `ANDROID_USER_HOME/avd`，相关 SDK 包与目标镜像目录存在，目标 ID 与临时档位 ID 无冲突，且目标设备未在运行。
+- 所有组合计划包含文件改写步骤，要求 `policy.file_operations` 为 `true`。
+- `create_device` 检查 Android CLI、emulator、adb 可用，AVD 根目录位于 `ANDROID_USER_HOME/avd`，相关 SDK 工具包存在，目标 ID 与临时档位 ID 无冲突，且目标设备未在运行。若目标系统镜像尚未安装：
+  - `policy.implicit_install` 为 `false`（默认）时，预检返回 `package_not_found`，并在 `Error.reasons` 中附带指向 `packages_install` 的 `LibraryOperation` 补救建议；
+  - `policy.implicit_install` 为 `true` 时，预检先按 `policy.license_acceptance` 检查 SDK 许可协议，随后在 `create` 步骤内自动下载并安装缺失镜像，并在操作结束后刷新 `Kit` 缓存的 SDK 状态。
 - `edit_device`、`move_device`、`duplicate_device` 基于 `avd_files` 实现，要求 `adb` 可用以便确认涉及的源或目标 AVD 均未在运行，并在写入前核对源文件完整性及目标名称、目标目录不冲突。
 
 运行判断与 `running()` 共用同一套发现逻辑，见[运行时](runtime.md)。Android CLI 忽略单独 `ANDROID_AVD_HOME` 的实测记录见 [findings](../findings/android-cli-environment.md)。
@@ -43,7 +46,7 @@ let mut operation = kit.execute_plan(plan);
 
 ## 文件事务与校验
 
-改写已有配置或索引前，执行器先把原始文件复制到库数据目录的操作备份目录（以全局唯一的操作 ID 隔离）。INI 修改只替换或移除目标键，保留未知行、原有顺序和值中额外的 `=`。
+改写已有配置或索引前，执行器先把原始文件复制到操作备份目录（默认为 `<data_root>/backups/<operation_id>`，可通过 `KitConfig.backup_dir` 覆盖为 `<backup_dir>/<operation_id>`）。INI 修改只替换或移除目标键，保留未知行、原有顺序和值中额外的 `=`。
 
 - `HardwareConfig` 支持覆盖内存、CPU 核数、屏幕宽高与像素密度、初始朝向、数据分区大小、SD 卡大小（`0` 表示禁用 SD 卡并移除 `sdcard.size`）、VM 堆大小、GPU 模式与设备外框。
 - 创建计划改写系统镜像，或编辑计划修改了硬件配置并最终提交事务时，会自动清理 `snapshots/default_boot`、`read-snapshot.txt` 与 `snapshot.trace`，使旧的快速启动快照失效；若编辑计划中途失败并回滚，原有快速启动快照保持不变。
@@ -54,7 +57,7 @@ let mut operation = kit.execute_plan(plan);
 
 ## 持久计划日志与崩溃恢复
 
-计划进入执行后，会在库数据目录 `plans/<operation_id>.json` 以原子替换方式维护持久计划日志（`IncompletePlan`），记录操作 ID、持有进程 PID、计划意图以及已完成的步骤列表。计划正常完成或执行完进程内回滚补偿后，该日志立即删除。
+计划进入执行后，会在库数据目录 `plans/<operation_id>.json` 以原子替换方式维护持久计划日志（`IncompletePlan`），记录操作 ID、持有进程 PID、计划意图、已完成的步骤列表以及本次操作实际使用的 `backup_root`。计划正常完成或执行完进程内回滚补偿后，该日志立即删除。
 
 如果进程因崩溃或强制终止未能完成收尾，下次构造 `Kit` 或调用 `refresh()` 时，环境探测会扫描 `plans/` 目录：凡是持有者 PID 已退出的日志都会进入 `snapshot.incomplete_plans`，并附带 `incomplete_plan` 环境诊断。日志内容保持品牌中立，改名后仍可读取。
 

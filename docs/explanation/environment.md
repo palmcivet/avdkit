@@ -1,6 +1,6 @@
 # 环境与路由
 
-环境快照把一次领域调用需要依赖的主机、路径、工具和已安装包固定下来。领域路由只根据这份快照选择实现，不在操作过程中重新读取 PATH 或切换 SDK。
+环境快照把一次领域调用需要依赖的主机、路径、工具和已安装包固定下来。领域路由只根据这份快照和 `KitConfig` 选择实现，不在操作过程中重新读取 PATH 或切换 SDK。
 
 ## 环境来源
 
@@ -32,9 +32,9 @@ SDK 根目录使用固定优先级：
 
 选中的路径和来源分别进入 `paths.sdk_root` 与 `sdk_root_source`。所有较低优先级的不同路径都保留在冲突诊断中，因此调用方能解释“为什么使用这个 SDK”，而不需要复现库内选择逻辑。
 
-Android CLI 从合并后的 PATH 查找。探测执行 `android --version`，只有命令成功且版本可解析时才将工具标记为 `available`。服务条款或首次运行提示映射为 `tool_not_ready`；其他异常输出和进程失败也不会把工具误判为可用。`android info sdk` 失败是非致命诊断，SDK 仍可从其他来源选择。
+Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当 `policy.android_cli_metrics` 为 `no_metrics` 时附带 `--no-metrics`），只有命令成功且版本可解析时才将工具标记为 `available`。服务条款或首次运行提示映射为 `tool_not_ready` 并附带执行 `<android> --version` 的 `Manual` 补救建议；缺失时附带平台对应的安装命令补救建议。`android info sdk` 失败是非致命诊断，SDK 仍可从其他来源选择。
 
-## SDK 文件扫描
+## SDK 文件扫描与无子进程刷新
 
 选定 SDK 后扫描以下位置：
 
@@ -45,9 +45,11 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`，只
 - `platforms/**/source.properties`
 - `build-tools/**/source.properties`
 
-`Pkg.Revision` 转换为统一的 `Revision`。部分官方包不写 `Pkg.Path`，此时从 `source.properties` 的 SDK 相对目录推导包 ID。已安装工具包、平台、构建工具和系统镜像进入 `installed_packages`，`Kit::list_installed()` 直接返回这份快照数据。
+`Pkg.Revision` 转换为统一的 `Revision`。部分官方包不写 `Pkg.Path`，此时从 `source.properties` 的 SDK 相对目录推导包 ID。已安装工具包、平台、构建工具和系统镜像进入 `installed_packages`，`Kit::list_installed()` 直接返回这份快照数据。缺失或元数据损坏的 SDK 工具条目自带指向 `packages_install` 的 `LibraryOperation` 补救建议。
 
-`cmdline-tools` 在当前实现中只进入环境报告，不参与领域路由，也不检查 Java。`tools/bin` 下的旧工具单独进入 `legacy_tools`，状态为 `report_only`，不会成为任何操作的实现。
+`cmdline-tools` 在当前实现中只进入环境报告，不参与领域路由，也不检查 Java。`tools/bin` 下的旧工具单独进入 `legacy_tools`，状态为 `report_only`，不会成为任何操作的实现，并附带安装 `cmdline-tools/latest` 的补救建议。
+
+当 `install`、`remove`、`update` 或启用 `implicit_install` 的 `create_device` 修改了本地 SDK 包后，`Kit` 会通过 `refresh_sdk_state` 在 blocking pool 上直接重扫 SDK 目录并重算能力矩阵，无需重新派生登录 shell 或 `android --version` 子进程。
 
 探测同时扫描库数据目录下的 `plans/*.json` 持久计划日志。若记录的持有进程已退出，该条目进入 `snapshot.incomplete_plans`，并产生 `incomplete_plan` 诊断，供调用方展示或通过 `recover_incomplete_plans()` 清理恢复。
 
@@ -61,41 +63,30 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`，只
 
 平台支持状态仍由运行时平台与架构共同决定。未实现平台可以完成环境探测并返回能力矩阵，但领域能力包含 `platform_not_supported`。
 
-## 固定领域路由
+## 领域路由与偏好覆盖
 
-`core` 中的 `Router` 是不持有状态的领域路由器。当前固定选择为：
+`core` 中的 `Router` 根据环境快照、`Policy` 和 `ToolPreference` 推导每项能力的状态。默认候选为：
 
-- 环境、能力与刷新使用平台探测
-- 设备列表和详情使用 AVD 文件
-- 预设机型使用 Android CLI
-- 已安装包使用 SDK 文件扫描
-- 运行发现使用 adb 与平台发现文件实现
-- 启动使用 emulator
-- 停止优先使用 `adb emu kill`，Android CLI 为备选
-- 包管理使用 Android CLI
-- 创建（含自定义硬件）与删除使用 Android CLI
-- 编辑、重命名/迁移、克隆与未完成计划恢复使用 AVD 文件（配合 adb 检查运行状态）
-- 快照列表使用 AVD 文件；快照保存与加载使用 `adb emu avd snapshot`；快照删除优先使用 `adb emu avd snapshot`，`adb` 不可用时回退到 AVD 文件
+- 环境、能力与刷新：`platform_probe`
+- 设备列表和详情：`avd_files`
+- 预设机型：`android_cli`
+- 已安装包：`installed_sdk_files`
+- 运行发现与开机状态：`runtime_discovery`（要求 `adb`）
+- 启动：`emulator_binary`（要求 `emulator` 与 `adb`）
+- 停止：`adb_emu_kill`（要求 `adb`），备选 `android_cli`（要求 `android`）
+- 远程包查询：`android_cli`（要求 `android`）
+- 包安装、移除与更新：`android_cli`（要求 `android` 与 `policy.explicit_install`）
+- 创建（含自定义硬件）：`android_cli`（要求 `android`、`emulator`、`adb`、标准 AVD 目录布局与 `policy.file_operations`）
+- 删除：`android_cli`（要求 `android`、`adb` 与标准 AVD 目录布局）
+- 编辑、重命名/迁移、克隆与未完成计划恢复：`avd_files`（要求 `adb` 与 `policy.file_operations`）
+- 快照列表：`avd_files`
+- 快照保存与加载：`adb_emu_snapshot`（要求 `adb`）
+- 快照删除：`adb_emu_snapshot`（要求 `adb`），备选 `avd_files`（要求 `policy.file_operations`）
 
-每条路由是按偏好排列的候选实现，每个候选声明自己的静态前提。第一个前提全部满足的候选成为能力的实现；都不满足时，能力列出所有候选中未满足前提的原因。当前前提包括：
-
-- 运行发现与开机状态：adb
-- 编辑、重命名/迁移、克隆：adb
-- 快照保存与加载：adb
-- 快照删除：adb，或备选的无工具 AVD 文件操作
-- 启动：emulator 与 adb
-- 停止：adb，或备选的 Android CLI
-- 创建：Android CLI、emulator、adb，且 AVD 目录位于 Android 用户目录下的 `avd`
-- 删除：Android CLI、adb，且满足同样的 AVD 目录布局
-
-创建能力描述的是“执行创建计划”所需的全部条件。编译计划本身是纯计算，不检查能力。Android CLI 会忽略单独设置的 `ANDROID_AVD_HOME`，AVD 目录不在用户目录下时，创建和删除报告 `not_implemented`，而不是在错误目录写入。实测见 [Android CLI 环境变量](../findings/android-cli-environment.md)。
-
-路由可以声明一个操作应使用哪个实现。实现不存在时能力返回 `not_implemented`，工具存在但未就绪时返回 `tool_not_ready`，工具不存在时返回 `tool_not_found`。
-
-能力矩阵只使用平台支持状态、工具状态与版本、路由和实现接入状态。动态条件由具体操作的预检判断。
+当 `KitConfig.tool_preference.entries` 非空时，路由器以稳定排序将出现在偏好表中的候选提前（按偏好表顺序排列），未出现在偏好表中的候选保留原有相对顺序作为回退。第一个前提全部满足的候选成为能力的实现；都不满足时，能力汇总所有候选中未满足前提的 `Reason` 及各自的 `Remedy`。
 
 ## 异步边界
 
-登录 shell 和 Android CLI 通过统一进程执行层运行，受固定命令超时和进程组清理约束。平台描述、SDK 目录扫描和 `source.properties` 读取进入 Tokio blocking pool，不占用异步 worker。
+登录 shell 和 Android CLI 通过统一进程执行层运行，受 `KitConfig.timeouts.command_seconds`（默认 30 秒）和进程组清理约束。平台描述、SDK 目录扫描和 `source.properties` 读取进入 Tokio blocking pool，不占用异步 worker。
 
 `Kit::new_async()` 和 `refresh()` 使用完整异步探测。同步的 `Kit::new()` 在独立运行时完成同一条探测路径，因此同步与异步构造不会生成语义不同的快照。
