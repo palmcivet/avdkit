@@ -13,6 +13,7 @@ mod packages;
 mod planner;
 mod routing;
 mod runtime;
+mod snapshots;
 
 use std::sync::{Arc, RwLock};
 
@@ -26,9 +27,9 @@ pub use model::{
     Host, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError, MoveDeviceDraft,
     OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan, PlanIntent, PlanKind,
     PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
-    ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, ScreenOrientation, Serial,
-    StartOptions, Timeouts, ToolNames, ToolPreference, ToolSource, ToolState, ToolStatus,
-    ValueSource, PRODUCT_NAME,
+    ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, ScreenOrientation, Serial, Snapshot,
+    SnapshotId, StartOptions, Timeouts, ToolNames, ToolPreference, ToolSource, ToolState,
+    ToolStatus, ValueSource, PRODUCT_NAME,
 };
 pub use operation::Operation;
 use routing::{Implementation, Router};
@@ -429,6 +430,72 @@ impl Kit {
                 snapshot,
                 use_adb,
                 metrics,
+                events,
+                cancellation,
+            ))
+        })
+    }
+
+    /// Lists saved snapshots for an AVD.
+    pub async fn list_snapshots(&self, id: &AvdId) -> Result<Vec<Snapshot>, Error> {
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::SnapshotsList)?;
+        debug_assert_eq!(implementation, Implementation::AvdFiles.as_str());
+        snapshots::list(&snapshot, id).await
+    }
+
+    /// Starts an operation that saves a snapshot for a running AVD.
+    pub fn save_snapshot(&self, id: AvdId, snapshot: SnapshotId) -> Operation {
+        let (env_snapshot, implementation) = match self.snapshot_for(CapabilityId::SnapshotsSave) {
+            Ok(selected) => selected,
+            Err(error) => return Operation::failed(error),
+        };
+        debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot.as_str());
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(snapshots::execute_save(
+                id,
+                snapshot,
+                env_snapshot,
+                events,
+                cancellation,
+            ))
+        })
+    }
+
+    /// Starts an operation that loads a snapshot into a running AVD.
+    pub fn load_snapshot(&self, id: AvdId, snapshot: SnapshotId) -> Operation {
+        let (env_snapshot, implementation) = match self.snapshot_for(CapabilityId::SnapshotsLoad) {
+            Ok(selected) => selected,
+            Err(error) => return Operation::failed(error),
+        };
+        debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot.as_str());
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(snapshots::execute_load(
+                id,
+                snapshot,
+                env_snapshot,
+                events,
+                cancellation,
+            ))
+        })
+    }
+
+    /// Starts an operation that deletes a snapshot from an AVD.
+    pub fn delete_snapshot(&self, id: AvdId, snapshot: SnapshotId) -> Operation {
+        let (env_snapshot, implementation) = match self.snapshot_for(CapabilityId::SnapshotsDelete)
+        {
+            Ok(selected) => selected,
+            Err(error) => return Operation::failed(error),
+        };
+        let use_adb = implementation == Implementation::AdbEmuSnapshot.as_str();
+        debug_assert!(use_adb || implementation == Implementation::AvdFiles.as_str());
+        let allow_file_operations = self.config.policy.file_operations;
+        Operation::spawn(move |_operation_id, events, cancellation| {
+            Box::pin(snapshots::execute_delete(
+                id,
+                snapshot,
+                env_snapshot,
+                use_adb,
+                allow_file_operations,
                 events,
                 cancellation,
             ))

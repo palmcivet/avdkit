@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     device::{DefaultBootMode, HardwareConfig},
-    ids::{AvdId, PackageId, ProfileId},
+    ids::{AvdId, PackageId, ProfileId, SnapshotId},
 };
 
 /// Caller intent used to compile a device-creation plan.
@@ -228,5 +228,26 @@ pub enum OperationResult {
     PlansRecovered {
         /// Operation identifiers of the recovered plans.
         operation_ids: Vec<String>,
+    },
+    /// An emulator snapshot was saved.
+    SnapshotSaved {
+        /// Target AVD identifier.
+        id: AvdId,
+        /// Saved snapshot identifier.
+        snapshot: SnapshotId,
+    },
+    /// An emulator snapshot was loaded.
+    SnapshotLoaded {
+        /// Target AVD identifier.
+        id: AvdId,
+        /// Loaded snapshot identifier.
+        snapshot: SnapshotId,
+    },
+    /// An emulator snapshot was deleted.
+    SnapshotDeleted {
+        /// Target AVD identifier.
+        id: AvdId,
+        /// Deleted snapshot identifier.
+        snapshot: SnapshotId,
     },
 }

@@ -88,6 +88,43 @@ impl fmt::Display for ProfileId {
     }
 }
 
+/// Validated identifier of an emulator snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    /// Validates and constructs a snapshot identifier.
+    pub fn new(value: impl Into<String>) -> Result<Self, ModelError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(ModelError::EmptyIdentifier);
+        }
+        if value.starts_with('.')
+            || value.starts_with('-')
+            || value.contains('/')
+            || value.contains('\\')
+            || value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | ';'))
+        {
+            return Err(ModelError::InvalidIdentifier(value));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the snapshot identifier text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 macro_rules! deserialize_validated_identifier {
     ($identifier:ty) => {
         impl<'de> Deserialize<'de> for $identifier {
@@ -105,6 +142,7 @@ macro_rules! deserialize_validated_identifier {
 deserialize_validated_identifier!(AvdId);
 deserialize_validated_identifier!(Serial);
 deserialize_validated_identifier!(ProfileId);
+deserialize_validated_identifier!(SnapshotId);
 
 /// Structured identifier of an Android SDK package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -497,9 +535,17 @@ mod tests {
         assert!(serde_json::from_str::<AvdId>(r#""../phone""#).is_err());
         assert!(serde_json::from_str::<Serial>(r#""""#).is_err());
         assert!(serde_json::from_str::<ProfileId>(r#""""#).is_err());
+        assert!(serde_json::from_str::<SnapshotId>(r#""""#).is_err());
+        assert!(serde_json::from_str::<SnapshotId>(r#""../snap""#).is_err());
+        assert!(serde_json::from_str::<SnapshotId>(r#"".hidden""#).is_err());
+        assert!(serde_json::from_str::<SnapshotId>(r#""-wipe-data""#).is_err());
+        assert!(serde_json::from_str::<SnapshotId>(r#""bad;name""#).is_err());
+        assert!(serde_json::from_str::<SnapshotId>(r#""bad name""#).is_err());
 
         let id = serde_json::from_str::<AvdId>(r#""phone""#).unwrap();
         assert_eq!(id.as_str(), "phone");
+        let snap = serde_json::from_str::<SnapshotId>(r#""default_boot""#).unwrap();
+        assert_eq!(snap.as_str(), "default_boot");
     }
 
     #[test]

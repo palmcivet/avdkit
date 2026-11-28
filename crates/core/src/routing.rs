@@ -12,6 +12,7 @@ pub(crate) enum Implementation {
     RuntimeDiscovery,
     EmulatorBinary,
     AdbEmuKill,
+    AdbEmuSnapshot,
 }
 
 impl Implementation {
@@ -24,6 +25,7 @@ impl Implementation {
             Self::RuntimeDiscovery => "runtime_discovery",
             Self::EmulatorBinary => "emulator_binary",
             Self::AdbEmuKill => "adb_emu_kill",
+            Self::AdbEmuSnapshot => "adb_emu_snapshot",
         }
     }
 }
@@ -108,6 +110,17 @@ impl Router {
                 vec![
                     candidate(Impl::AdbEmuKill, &[Req::Adb]),
                     candidate(Impl::AndroidCli, &[Req::AndroidCli]),
+                ],
+                true,
+            ),
+            Id::SnapshotsList => (vec![candidate(Impl::AvdFiles, &[])], true),
+            Id::SnapshotsSave | Id::SnapshotsLoad => {
+                (vec![candidate(Impl::AdbEmuSnapshot, &[Req::Adb])], true)
+            }
+            Id::SnapshotsDelete => (
+                vec![
+                    candidate(Impl::AdbEmuSnapshot, &[Req::Adb]),
+                    candidate(Impl::AvdFiles, &[]),
                 ],
                 true,
             ),
@@ -404,12 +417,42 @@ mod tests {
             CapabilityId::PackagesListInstalled,
             CapabilityId::DevicesList,
             CapabilityId::DevicesGet,
+            CapabilityId::SnapshotsList,
         ] {
             assert!(matches!(
                 matrix.capability(id).map(|entry| &entry.state),
                 Some(CapabilityState::Available { .. })
             ));
         }
+    }
+
+    #[test]
+    fn snapshot_mutation_capabilities_require_adb_with_offline_delete_fallback() {
+        for id in [CapabilityId::SnapshotsSave, CapabilityId::SnapshotsLoad] {
+            assert_eq!(implementations(id), [Implementation::AdbEmuSnapshot]);
+            assert!(matches!(
+                state(&snapshot(&["adb"]), id),
+                CapabilityState::Available { implementation } if implementation == "adb_emu_snapshot"
+            ));
+            assert!(matches!(
+                state(&snapshot(&[]), id),
+                CapabilityState::Unavailable { reasons }
+                    if reasons.iter().any(|reason| reason.code == ReasonCode::ToolNotFound)
+            ));
+        }
+
+        assert_eq!(
+            implementations(CapabilityId::SnapshotsDelete),
+            [Implementation::AdbEmuSnapshot, Implementation::AvdFiles]
+        );
+        assert!(matches!(
+            state(&snapshot(&["adb"]), CapabilityId::SnapshotsDelete),
+            CapabilityState::Available { implementation } if implementation == "adb_emu_snapshot"
+        ));
+        assert!(matches!(
+            state(&snapshot(&[]), CapabilityId::SnapshotsDelete),
+            CapabilityState::Available { implementation } if implementation == "avd_files"
+        ));
     }
 
     #[test]

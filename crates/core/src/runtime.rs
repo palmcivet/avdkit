@@ -80,6 +80,35 @@ struct RuntimeProbe {
     records: Vec<DiscoveryRecord>,
 }
 
+impl RuntimeProbe {
+    fn for_device(&self, id: &AvdId) -> (Vec<&DiscoveredInstance>, Vec<&DiscoveryRecord>) {
+        let instances = self
+            .instances
+            .iter()
+            .filter(|instance| &instance.id == id)
+            .collect::<Vec<_>>();
+        let unattached = self
+            .records
+            .iter()
+            .filter(|record| {
+                &record.id == id
+                    && !instances
+                        .iter()
+                        .any(|instance| instance.serial.as_str() == record.serial)
+            })
+            .collect::<Vec<_>>();
+        (instances, unattached)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunningTarget {
+    Stopped,
+    SingleConnected(Serial),
+    SingleNotConnected,
+    Multiple,
+}
+
 enum StartPhase {
     Discovery,
     Adb(Serial),
@@ -222,6 +251,26 @@ pub(crate) async fn stop_all(
     Ok(OperationResult::DevicesStopped { ids })
 }
 
+pub(crate) async fn has_live_discovery_record(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    id: &AvdId,
+) -> Result<bool, Error> {
+    Ok(discovery_records(snapshot, backend)
+        .await?
+        .iter()
+        .any(|record| &record.id == id))
+}
+
+pub(crate) async fn is_instance_ready(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    serial: &Serial,
+    cancellation: &CancellationToken,
+) -> Result<bool, Error> {
+    readiness(backend, snapshot, serial.as_str(), cancellation).await
+}
+
 pub(crate) async fn is_running(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
@@ -238,6 +287,27 @@ pub(crate) async fn is_running(
             .iter()
             .any(|instance| &instance.id == id),
     )
+}
+
+pub(crate) async fn resolve_running_target(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    id: &AvdId,
+    cancellation: &CancellationToken,
+) -> Result<RunningTarget, Error> {
+    let probe = probe_runtime(backend, snapshot, cancellation).await?;
+    let (instances, unattached) = probe.for_device(id);
+    let total = instances.len() + unattached.len();
+    Ok(match total {
+        0 => RunningTarget::Stopped,
+        1 => match instances.first() {
+            Some(instance) if instance.state == "device" => {
+                RunningTarget::SingleConnected(instance.serial.clone())
+            }
+            _ => RunningTarget::SingleNotConnected,
+        },
+        _ => RunningTarget::Multiple,
+    })
 }
 
 async fn discover(
@@ -390,21 +460,7 @@ async fn boot_status_with_backend(
     timeouts: LifecycleTimeouts,
 ) -> Result<BootStatus, Error> {
     let probe = probe_runtime(backend, snapshot, cancellation).await?;
-    let instances = probe
-        .instances
-        .iter()
-        .filter(|instance| &instance.id == id)
-        .collect::<Vec<_>>();
-    let unattached_records = probe
-        .records
-        .iter()
-        .filter(|record| {
-            &record.id == id
-                && !instances
-                    .iter()
-                    .any(|instance| instance.serial.as_str() == record.serial)
-        })
-        .collect::<Vec<_>>();
+    let (instances, unattached_records) = probe.for_device(id);
     if instances.is_empty() && unattached_records.is_empty() {
         return Ok(BootStatus::Offline);
     }
@@ -538,10 +594,21 @@ async fn start_with_backend(
     let avd_root = snapshot.paths.avd_root.clone();
     let user_root = snapshot.paths.user_root.clone();
     let id_for_check = id.clone();
+    let requested_snapshot = options.snapshot.clone();
     blocking(move || {
-        avdfs::AvdStore::new(avd_root, user_root)
-            .get(&id_for_check)
-            .map(|_| ())
+        let store = avdfs::AvdStore::new(avd_root, user_root);
+        store.get(&id_for_check)?;
+        if let Some(ref snapshot_id) = requested_snapshot {
+            if !store.has_snapshot(&id_for_check, snapshot_id)? {
+                return Err(Error::new(
+                    ErrorCode::PreconditionFailed,
+                    format!(
+                        "snapshot {snapshot_id} was not found for Android virtual device {id_for_check}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     })
     .await?;
 
@@ -669,8 +736,15 @@ fn emulator_args(id: &AvdId, options: &StartOptions, port: Option<u16>) -> Vec<S
         args.push("-port".into());
         args.push(port.to_string());
     }
+    if let Some(snapshot) = &options.snapshot {
+        args.push("-snapshot".into());
+        args.push(snapshot.as_str().to_owned());
+    }
     if options.cold {
         args.push("-no-snapshot-load".into());
+    }
+    if options.no_snapshot_save {
+        args.push("-no-snapshot-save".into());
     }
     if options.wipe_data {
         args.push("-wipe-data".into());
@@ -794,7 +868,7 @@ async fn stop_matching(
     backend: &dyn Backend,
     timeouts: LifecycleTimeouts,
 ) -> Result<Vec<AvdId>, Error> {
-    if strategy.use_adb {
+    let (ids, serials, records) = if strategy.use_adb {
         let probe = probe_runtime(backend, snapshot, cancellation).await?;
         let instances = probe
             .instances
@@ -819,21 +893,10 @@ async fn stop_matching(
             .iter()
             .map(|instance| instance.serial.as_str().to_owned())
             .collect::<Vec<_>>();
-        let pids = records.iter().map(|record| record.pid).collect::<Vec<_>>();
         send_started(events, "stop", "request emulator shutdown through adb");
         request_adb_kill(backend, snapshot, &serials, events, cancellation).await?;
         send_finished(events, "stop", "shutdown request sent");
-        wait_then_force(
-            backend,
-            snapshot,
-            &serials,
-            &pids,
-            events,
-            cancellation,
-            timeouts,
-        )
-        .await?;
-        Ok(ids)
+        (ids, serials, records)
     } else {
         let records = discovery_records(snapshot, backend)
             .await?
@@ -844,7 +907,6 @@ async fn stop_matching(
             return Ok(Vec::new());
         }
         let ids = unique_ids(records.iter().map(|record| &record.id));
-        let pids = records.iter().map(|record| record.pid).collect::<Vec<_>>();
         send_started(
             events,
             "stop",
@@ -860,17 +922,52 @@ async fn stop_matching(
         )
         .await?;
         send_finished(events, "stop", "shutdown request completed");
-        wait_then_force(
-            backend,
-            snapshot,
-            &[],
-            &pids,
-            events,
-            cancellation,
-            timeouts,
-        )
-        .await?;
-        Ok(ids)
+        (ids, Vec::new(), records)
+    };
+
+    let forced_ids = wait_then_force(
+        backend,
+        snapshot,
+        &serials,
+        &records,
+        events,
+        cancellation,
+        timeouts,
+    )
+    .await?;
+    if !forced_ids.is_empty() {
+        invalidate_quick_boot_snapshots(snapshot, &forced_ids, events).await;
+    }
+    Ok(ids)
+}
+
+async fn invalidate_quick_boot_snapshots(
+    snapshot: &EnvironmentSnapshot,
+    ids: &[AvdId],
+    events: &mpsc::UnboundedSender<Event>,
+) {
+    let avd_root = snapshot.paths.avd_root.clone();
+    let user_root = snapshot.paths.user_root.clone();
+    let ids = ids.to_vec();
+    if let Ok(warnings) = blocking(move || {
+        let store = avdfs::AvdStore::new(avd_root, user_root);
+        let mut warnings = Vec::new();
+        for id in ids {
+            match store.invalidate_quick_boot(&id) {
+                Ok(()) => {}
+                Err(error) if error.code == ErrorCode::DeviceNotFound => {}
+                Err(error) => warnings.push(format!(
+                    "failed to invalidate quick-boot snapshot for {id}: {error}"
+                )),
+            }
+        }
+        Ok(warnings)
+    })
+    .await
+    {
+        for message in warnings {
+            let _ = events.send(Event::Warning { message });
+        }
     }
 }
 
@@ -973,11 +1070,12 @@ async fn wait_then_force(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serials: &[String],
-    pids: &[u32],
+    records: &[DiscoveryRecord],
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
     timeouts: LifecycleTimeouts,
-) -> Result<(), Error> {
+) -> Result<Vec<AvdId>, Error> {
+    let pids = records.iter().map(|record| record.pid).collect::<Vec<_>>();
     send_started(
         events,
         "wait_stop",
@@ -987,7 +1085,7 @@ async fn wait_then_force(
         backend,
         snapshot,
         serials,
-        pids,
+        &pids,
         timeouts.stop,
         timeouts.poll,
         cancellation,
@@ -995,9 +1093,9 @@ async fn wait_then_force(
     .await?
     {
         send_finished(events, "wait_stop", "emulator stopped");
-        return Ok(());
+        return Ok(Vec::new());
     }
-    if pids.is_empty() {
+    if records.is_empty() {
         return Err(Error::new(
             ErrorCode::Timeout,
             "emulator remained alive after graceful stop and has no known host process ID",
@@ -1006,12 +1104,19 @@ async fn wait_then_force(
     let _ = events.send(Event::Warning {
         message: "graceful stop timed out; forcing the emulator may damage snapshots".into(),
     });
-    signal_emulators(backend, snapshot, pids, platform::ProcessSignal::Terminate)?;
+    let mut forced_ids = Vec::new();
+    signal_emulators(
+        backend,
+        snapshot,
+        records,
+        platform::ProcessSignal::Terminate,
+        &mut forced_ids,
+    )?;
     if wait_stopped(
         backend,
         snapshot,
         serials,
-        pids,
+        &pids,
         timeouts.signal,
         timeouts.poll,
         cancellation,
@@ -1019,14 +1124,20 @@ async fn wait_then_force(
     .await?
     {
         send_finished(events, "wait_stop", "emulator terminated");
-        return Ok(());
+        return Ok(unique_ids(forced_ids.iter()));
     }
-    signal_emulators(backend, snapshot, pids, platform::ProcessSignal::Kill)?;
+    signal_emulators(
+        backend,
+        snapshot,
+        records,
+        platform::ProcessSignal::Kill,
+        &mut forced_ids,
+    )?;
     if wait_stopped(
         backend,
         snapshot,
         serials,
-        pids,
+        &pids,
         timeouts.signal,
         timeouts.poll,
         cancellation,
@@ -1034,7 +1145,7 @@ async fn wait_then_force(
     .await?
     {
         send_finished(events, "wait_stop", "emulator killed");
-        Ok(())
+        Ok(unique_ids(forced_ids.iter()))
     } else {
         Err(Error::new(
             ErrorCode::Timeout,
@@ -1046,12 +1157,14 @@ async fn wait_then_force(
 fn signal_emulators(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
-    pids: &[u32],
+    records: &[DiscoveryRecord],
     signal: platform::ProcessSignal,
+    forced_ids: &mut Vec<AvdId>,
 ) -> Result<(), Error> {
-    for pid in pids {
-        if is_emulator_process(backend, snapshot, *pid)? {
-            backend.signal(*pid, signal)?;
+    for record in records {
+        if is_emulator_process(backend, snapshot, record.pid)? {
+            backend.signal(record.pid, signal)?;
+            forced_ids.push(record.id.clone());
         }
     }
     Ok(())
@@ -1675,10 +1788,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_escalates_to_kill_and_warns() {
+    async fn stop_escalates_to_kill_warns_and_invalidates_quick_boot_snapshot() {
         let root = temp_root("stop");
         let id = test_id("stop");
         let snapshot = snapshot(&root);
+        configured_avd(&snapshot, &id);
+        let default_boot = snapshot
+            .paths
+            .avd_root
+            .join(format!("{id}.avd/snapshots/default_boot"));
+        fs::create_dir_all(&default_boot).unwrap();
+        fs::write(default_boot.join("snapshot.pb"), "state").unwrap();
         fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
         fs::write(
             snapshot.paths.runtime_root.join("pid_4242.ini"),
@@ -1712,6 +1832,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(stopped, vec![id]);
+        assert!(!default_boot.exists());
         assert_eq!(
             backend.state.lock().unwrap().signals,
             [
@@ -1906,6 +2027,13 @@ mod tests {
         let id = test_id("multi_instance");
         let snapshot = snapshot(&root);
         configured_avd(&snapshot, &id);
+        fs::create_dir_all(
+            snapshot
+                .paths
+                .avd_root
+                .join(format!("{id}.avd/snapshots/ci_ready")),
+        )
+        .unwrap();
         fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
         fs::write(
             snapshot.paths.runtime_root.join("pid_4242.ini"),
@@ -1923,11 +2051,33 @@ mod tests {
                 ..FakeState::default()
             },
         );
+
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let missing_snapshot_err = start_with_backend(
+            id.clone(),
+            StartOptions {
+                snapshot: Some(model::SnapshotId::new("nonexistent").unwrap()),
+                multi_instance: true,
+                ..StartOptions::default()
+            },
+            snapshot.clone(),
+            events,
+            CancellationToken::new(),
+            backend.clone(),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_snapshot_err.code, ErrorCode::PreconditionFailed);
+        assert_eq!(backend.state.lock().unwrap().spawn_count, 1);
+
         let (events, _receiver) = mpsc::unbounded_channel();
         let result = start_with_backend(
             id.clone(),
             StartOptions {
-                cold: true,
+                cold: false,
+                no_snapshot_save: true,
+                snapshot: Some(model::SnapshotId::new("ci_ready").unwrap()),
                 wipe_data: false,
                 headless: true,
                 multi_instance: true,
@@ -1950,7 +2100,9 @@ mod tests {
         let state = backend.state.lock().unwrap();
         assert_eq!(state.spawn_count, 2);
         let args = &state.spawned_args[0];
-        assert!(args.contains(&"-no-snapshot-load".to_owned()));
+        assert!(args.contains(&"-snapshot".to_owned()));
+        assert!(args.contains(&"ci_ready".to_owned()));
+        assert!(args.contains(&"-no-snapshot-save".to_owned()));
         assert!(!args.contains(&"-wipe-data".to_owned()));
         assert!(args.contains(&"-no-window".to_owned()));
         assert!(args.contains(&"-read-only".to_owned()));
@@ -2122,6 +2274,130 @@ mod tests {
         .await
         .unwrap();
         assert!(empty.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_all_only_invalidates_quick_boot_for_forced_instances() {
+        struct MixedStopBackend {
+            hung_pid: u32,
+            graceful_alive: Mutex<bool>,
+            hung_alive: Mutex<bool>,
+        }
+
+        impl Backend for MixedStopBackend {
+            fn execute<'a>(
+                &'a self,
+                invocation: drivers::Invocation,
+                _cancellation: &'a CancellationToken,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, Result<process::Output, Error>> {
+                Box::pin(async move {
+                    let args = invocation.args;
+                    if args == ["devices", "-l"] {
+                        let mut out = String::from("List of devices attached\n");
+                        if *self.graceful_alive.lock().unwrap() {
+                            out.push_str("emulator-5554 device transport_id:1\n");
+                        }
+                        if *self.hung_alive.lock().unwrap() {
+                            out.push_str("emulator-5556 device transport_id:2\n");
+                        }
+                        return Ok(output(out));
+                    }
+                    if args == ["-s", "emulator-5554", "emu", "kill"] {
+                        *self.graceful_alive.lock().unwrap() = false;
+                        return Ok(output("OK\n"));
+                    }
+                    if args == ["-s", "emulator-5556", "emu", "kill"] {
+                        return Ok(output("OK\n"));
+                    }
+                    Ok(output(""))
+                })
+            }
+
+            fn spawn_detached(
+                &self,
+                _spec: CommandSpec,
+                _stdout_path: &Path,
+                _stderr_path: &Path,
+                _cancellation: &CancellationToken,
+            ) -> Result<Box<dyn ChildProcess>, Error> {
+                unreachable!()
+            }
+
+            fn process_executable(&self, pid: u32) -> Result<Option<PathBuf>, Error> {
+                let alive = if pid == self.hung_pid {
+                    *self.hung_alive.lock().unwrap()
+                } else {
+                    *self.graceful_alive.lock().unwrap()
+                };
+                Ok(alive.then(|| {
+                    PathBuf::from("/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64")
+                }))
+            }
+
+            fn signal(&self, pid: u32, _signal: platform::ProcessSignal) -> Result<(), Error> {
+                assert_eq!(
+                    pid, self.hung_pid,
+                    "graceful instance must not be signalled"
+                );
+                *self.hung_alive.lock().unwrap() = false;
+                Ok(())
+            }
+        }
+
+        let root = temp_root("stop-all-selective");
+        let graceful_id = test_id("graceful");
+        let hung_id = test_id("hung");
+        let snapshot = snapshot(&root);
+        configured_avd(&snapshot, &graceful_id);
+        configured_avd(&snapshot, &hung_id);
+        let graceful_snap = snapshot
+            .paths
+            .avd_root
+            .join(format!("{graceful_id}.avd/snapshots/default_boot"));
+        let hung_snap = snapshot
+            .paths
+            .avd_root
+            .join(format!("{hung_id}.avd/snapshots/default_boot"));
+        fs::create_dir_all(&graceful_snap).unwrap();
+        fs::create_dir_all(&hung_snap).unwrap();
+        fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
+        fs::write(
+            snapshot.paths.runtime_root.join("pid_6001.ini"),
+            format!("avd.id={graceful_id}\nport.serial=5554\n"),
+        )
+        .unwrap();
+        fs::write(
+            snapshot.paths.runtime_root.join("pid_6002.ini"),
+            format!("avd.id={hung_id}\nport.serial=5556\n"),
+        )
+        .unwrap();
+
+        let backend = MixedStopBackend {
+            hung_pid: 6002,
+            graceful_alive: Mutex::new(true),
+            hung_alive: Mutex::new(true),
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let stopped = stop_matching(
+            None,
+            &snapshot,
+            StopStrategy {
+                use_adb: true,
+                metrics: AndroidCliMetrics::Inherit,
+            },
+            &events,
+            &CancellationToken::new(),
+            &backend,
+            fast_timeouts(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stopped, vec![graceful_id, hung_id]);
+        assert!(graceful_snap.is_dir());
+        assert!(!hung_snap.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

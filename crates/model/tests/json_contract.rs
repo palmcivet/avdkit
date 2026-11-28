@@ -1,7 +1,8 @@
 use avdkit_model::{
-    Capability, CapabilityId, CapabilityMatrix, CapabilityState, Compensation, Diagnostic, Error,
-    ErrorCode, HardwareConfig, PackageId, PackageKind, Plan, PlanIntent, PlanKind, PlanStep,
-    PlanStepKind, ProfileId, Reason,
+    AvdId, Capability, CapabilityId, CapabilityMatrix, CapabilityState, Compensation, Diagnostic,
+    Error, ErrorCode, Field, HardwareConfig, OperationResult, PackageId, PackageKind, Plan,
+    PlanIntent, PlanKind, PlanStep, PlanStepKind, ProfileId, Reason, Snapshot, SnapshotId,
+    StartOptions,
 };
 use serde::Serialize;
 use thiserror as _;
@@ -102,4 +103,52 @@ fn error_matches_golden_contract() {
     }));
 
     assert_golden(&error, include_str!("golden/error.json"));
+}
+
+#[test]
+fn snapshot_models_and_results_match_json_contract() {
+    let snapshot = Snapshot {
+        id: SnapshotId::new("ci_ready").unwrap(),
+        size_bytes: Field::present(1048576),
+    };
+    assert_eq!(
+        serde_json::to_value(&snapshot).unwrap(),
+        serde_json::json!({
+            "id": "ci_ready",
+            "size_bytes": {
+                "state": "present",
+                "value": 1048576
+            }
+        })
+    );
+
+    let start_options = StartOptions {
+        no_snapshot_save: true,
+        snapshot: Some(SnapshotId::new("ci_ready").unwrap()),
+        ..StartOptions::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&start_options).unwrap(),
+        serde_json::json!({
+            "cold": false,
+            "no_snapshot_save": true,
+            "snapshot": "ci_ready",
+            "wipe_data": false,
+            "headless": false,
+            "multi_instance": false
+        })
+    );
+
+    let saved = OperationResult::SnapshotSaved {
+        id: AvdId::new("phone_one").unwrap(),
+        snapshot: SnapshotId::new("ci_ready").unwrap(),
+    };
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::json!({
+            "kind": "snapshot_saved",
+            "id": "phone_one",
+            "snapshot": "ci_ready"
+        })
+    );
 }

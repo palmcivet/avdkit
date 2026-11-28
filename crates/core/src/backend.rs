@@ -9,6 +9,7 @@ use model::{EnvironmentSnapshot, Error, ErrorCode, ToolState};
 use process::{CancellationToken, CommandSpec, Runner};
 
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const PACKAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

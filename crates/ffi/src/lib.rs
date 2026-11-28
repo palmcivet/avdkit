@@ -87,6 +87,12 @@ pub struct U32Field {
     pub value: Option<u32>,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct U64Field {
+    pub state: FieldState,
+    pub value: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
 pub enum Platform {
     MacOs,
@@ -322,6 +328,12 @@ pub struct RunningInstance {
     pub pid: U32Field,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Snapshot {
+    pub id: String,
+    pub size_bytes: U64Field,
+}
+
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
 pub enum BootStatus {
     Offline,
@@ -418,6 +430,10 @@ pub struct DuplicateDeviceDraft {
 pub struct StartOptions {
     #[uniffi(default = false)]
     pub cold: bool,
+    #[uniffi(default = false)]
+    pub no_snapshot_save: bool,
+    #[uniffi(default = None)]
+    pub snapshot: Option<String>,
     #[uniffi(default = false)]
     pub wipe_data: bool,
     #[uniffi(default = false)]
@@ -531,6 +547,9 @@ pub enum OperationResult {
     DevicesStopped { ids: Vec<String> },
     PlanCompleted { plan_id: String },
     PlansRecovered { operation_ids: Vec<String> },
+    SnapshotSaved { id: String, snapshot: String },
+    SnapshotLoaded { id: String, snapshot: String },
+    SnapshotDeleted { id: String, snapshot: String },
     Unknown { json: String },
 }
 
@@ -745,7 +764,8 @@ impl Kit {
         options: StartOptions,
     ) -> Result<Arc<Operation>, BindingError> {
         let id = core::AvdId::new(id).map_err(core::Error::from)?;
-        Ok(Operation::new(self.inner.start(id, options.into())))
+        let options = options.try_into()?;
+        Ok(Operation::new(self.inner.start(id, options)))
     }
 
     pub async fn stop(&self, id: String) -> Result<Arc<Operation>, BindingError> {
@@ -755,6 +775,45 @@ impl Kit {
 
     pub async fn stop_all(&self) -> Result<Arc<Operation>, BindingError> {
         Ok(Operation::new(self.inner.stop_all()))
+    }
+
+    pub async fn list_snapshots(&self, id: String) -> Result<Vec<Snapshot>, BindingError> {
+        let id = core::AvdId::new(id).map_err(core::Error::from)?;
+        self.inner
+            .list_snapshots(&id)
+            .await
+            .map(|values| values.into_iter().map(Snapshot::from).collect())
+            .map_err(BindingError::from)
+    }
+
+    pub async fn save_snapshot(
+        &self,
+        id: String,
+        snapshot: String,
+    ) -> Result<Arc<Operation>, BindingError> {
+        let id = core::AvdId::new(id).map_err(core::Error::from)?;
+        let snapshot = core::SnapshotId::new(snapshot).map_err(core::Error::from)?;
+        Ok(Operation::new(self.inner.save_snapshot(id, snapshot)))
+    }
+
+    pub async fn load_snapshot(
+        &self,
+        id: String,
+        snapshot: String,
+    ) -> Result<Arc<Operation>, BindingError> {
+        let id = core::AvdId::new(id).map_err(core::Error::from)?;
+        let snapshot = core::SnapshotId::new(snapshot).map_err(core::Error::from)?;
+        Ok(Operation::new(self.inner.load_snapshot(id, snapshot)))
+    }
+
+    pub async fn delete_snapshot(
+        &self,
+        id: String,
+        snapshot: String,
+    ) -> Result<Arc<Operation>, BindingError> {
+        let id = core::AvdId::new(id).map_err(core::Error::from)?;
+        let snapshot = core::SnapshotId::new(snapshot).map_err(core::Error::from)?;
+        Ok(Operation::new(self.inner.delete_snapshot(id, snapshot)))
     }
 }
 
@@ -841,55 +900,30 @@ impl From<core::Error> for ErrorRecord {
     }
 }
 
-fn string_field<T: ToString>(value: core::Field<T>) -> StringField {
+fn map_field<T, U>(
+    value: core::Field<T>,
+    transform: impl FnOnce(T) -> U,
+) -> (FieldState, Option<U>) {
     match value {
-        core::Field::Present { value } => StringField {
-            state: FieldState::Present,
-            value: Some(value.to_string()),
-        },
-        core::Field::Unavailable => StringField {
-            state: FieldState::Unavailable,
-            value: None,
-        },
-        core::Field::Inapplicable => StringField {
-            state: FieldState::Inapplicable,
-            value: None,
-        },
+        core::Field::Present { value } => (FieldState::Present, Some(transform(value))),
+        core::Field::Unavailable => (FieldState::Unavailable, None),
+        core::Field::Inapplicable => (FieldState::Inapplicable, None),
     }
+}
+
+fn string_field<T: ToString>(value: core::Field<T>) -> StringField {
+    let (state, value) = map_field(value, |item| item.to_string());
+    StringField { state, value }
 }
 
 fn u32_field(value: core::Field<u32>) -> U32Field {
-    match value {
-        core::Field::Present { value } => U32Field {
-            state: FieldState::Present,
-            value: Some(value),
-        },
-        core::Field::Unavailable => U32Field {
-            state: FieldState::Unavailable,
-            value: None,
-        },
-        core::Field::Inapplicable => U32Field {
-            state: FieldState::Inapplicable,
-            value: None,
-        },
-    }
+    let (state, value) = map_field(value, |item| item);
+    U32Field { state, value }
 }
 
-fn revision_field(value: core::Field<core::Revision>) -> StringField {
-    match value {
-        core::Field::Present { value } => StringField {
-            state: FieldState::Present,
-            value: Some(value.to_string()),
-        },
-        core::Field::Unavailable => StringField {
-            state: FieldState::Unavailable,
-            value: None,
-        },
-        core::Field::Inapplicable => StringField {
-            state: FieldState::Inapplicable,
-            value: None,
-        },
-    }
+fn u64_field(value: core::Field<u64>) -> U64Field {
+    let (state, value) = map_field(value, |item| item);
+    U64Field { state, value }
 }
 
 impl From<core::Platform> for Platform {
@@ -1126,7 +1160,7 @@ impl From<core::Package> for Package {
     fn from(value: core::Package) -> Self {
         Self {
             id: value.id.into(),
-            revision: revision_field(value.revision),
+            revision: string_field(value.revision),
             installed: value.installed,
         }
     }
@@ -1161,7 +1195,7 @@ impl From<core::ToolStatus> for ToolStatus {
         Self {
             name: value.name,
             path: value.path.map(|path| path.to_string_lossy().into_owned()),
-            version: revision_field(value.version),
+            version: string_field(value.version),
             state: value.state.into(),
             source: value.source.map(ToolSource::from),
             package: value.package.map(Package::from),
@@ -1235,23 +1269,14 @@ impl From<core::EnvironmentReport> for EnvironmentReport {
 
 impl From<core::Device> for Device {
     fn from(value: core::Device) -> Self {
+        let (image_state, image_value) = map_field(value.image, |id| id.render_semicolon());
         Self {
             id: value.id.to_string(),
             display_name: string_field(value.display_name),
             profile: string_field(value.profile),
-            image: match value.image {
-                core::Field::Present { value } => StringField {
-                    state: FieldState::Present,
-                    value: Some(value.render_semicolon()),
-                },
-                core::Field::Unavailable => StringField {
-                    state: FieldState::Unavailable,
-                    value: None,
-                },
-                core::Field::Inapplicable => StringField {
-                    state: FieldState::Inapplicable,
-                    value: None,
-                },
+            image: StringField {
+                state: image_state,
+                value: image_value,
             },
             target: string_field(value.target),
         }
@@ -1273,6 +1298,15 @@ impl From<core::RunningInstance> for RunningInstance {
             id: value.id.to_string(),
             serial: string_field(value.serial),
             pid: u32_field(value.pid),
+        }
+    }
+}
+
+impl From<core::Snapshot> for Snapshot {
+    fn from(value: core::Snapshot) -> Self {
+        Self {
+            id: value.id.to_string(),
+            size_bytes: u64_field(value.size_bytes),
         }
     }
 }
@@ -1395,6 +1429,8 @@ impl From<core::StartOptions> for StartOptions {
     fn from(value: core::StartOptions) -> Self {
         Self {
             cold: value.cold,
+            no_snapshot_save: value.no_snapshot_save,
+            snapshot: value.snapshot.map(|id| id.to_string()),
             wipe_data: value.wipe_data,
             headless: value.headless,
             multi_instance: value.multi_instance,
@@ -1402,14 +1438,22 @@ impl From<core::StartOptions> for StartOptions {
     }
 }
 
-impl From<StartOptions> for core::StartOptions {
-    fn from(value: StartOptions) -> Self {
-        Self {
+impl TryFrom<StartOptions> for core::StartOptions {
+    type Error = BindingError;
+
+    fn try_from(value: StartOptions) -> Result<Self, Self::Error> {
+        Ok(Self {
             cold: value.cold,
+            no_snapshot_save: value.no_snapshot_save,
+            snapshot: value
+                .snapshot
+                .map(core::SnapshotId::new)
+                .transpose()
+                .map_err(core::Error::from)?,
             wipe_data: value.wipe_data,
             headless: value.headless,
             multi_instance: value.multi_instance,
-        }
+        })
     }
 }
 
@@ -1528,6 +1572,18 @@ impl From<core::OperationResult> for OperationResult {
             core::OperationResult::PlansRecovered { operation_ids } => {
                 Self::PlansRecovered { operation_ids }
             }
+            core::OperationResult::SnapshotSaved { id, snapshot } => Self::SnapshotSaved {
+                id: id.to_string(),
+                snapshot: snapshot.to_string(),
+            },
+            core::OperationResult::SnapshotLoaded { id, snapshot } => Self::SnapshotLoaded {
+                id: id.to_string(),
+                snapshot: snapshot.to_string(),
+            },
+            core::OperationResult::SnapshotDeleted { id, snapshot } => Self::SnapshotDeleted {
+                id: id.to_string(),
+                snapshot: snapshot.to_string(),
+            },
             _ => Self::Unknown {
                 json: serde_json::to_string(&value).expect("public results must serialize"),
             },
@@ -1684,9 +1740,10 @@ mod tests {
     fn default_start_options_and_operation_results_round_trip() {
         let options = default_start_options();
         assert_eq!(options, StartOptions::from(core::StartOptions::default()));
-        assert!(core::StartOptions::from(options).is_default());
+        assert!(core::StartOptions::try_from(options).unwrap().is_default());
 
         let sample_id = core::AvdId::new("avdkit_test_ffi").unwrap();
+        let sample_snap = core::SnapshotId::new("ci_ready").unwrap();
         let sample_pkg = core::PackageId::parse("emulator").unwrap();
         let results = [
             core::OperationResult::PackageInstalled {
@@ -1710,13 +1767,25 @@ mod tests {
                 id: sample_id.clone(),
             },
             core::OperationResult::DevicesStopped {
-                ids: vec![sample_id],
+                ids: vec![sample_id.clone()],
             },
             core::OperationResult::PlanCompleted {
                 plan_id: "create:avdkit_test_ffi".into(),
             },
             core::OperationResult::PlansRecovered {
                 operation_ids: Vec::new(),
+            },
+            core::OperationResult::SnapshotSaved {
+                id: sample_id.clone(),
+                snapshot: sample_snap.clone(),
+            },
+            core::OperationResult::SnapshotLoaded {
+                id: sample_id.clone(),
+                snapshot: sample_snap.clone(),
+            },
+            core::OperationResult::SnapshotDeleted {
+                id: sample_id,
+                snapshot: sample_snap,
             },
         ];
         for result in results {

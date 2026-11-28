@@ -11,15 +11,15 @@ use std::{
 
 use model::{
     AvdId, CompensationResult, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft,
-    EnvironmentSnapshot, Error, ErrorCode, Event, IncompletePlan, LogStream, MoveDeviceDraft,
-    OperationResult, PackageKind, PlanIntent, PlanKind, PlanStep, PRODUCT_NAME,
+    EnvironmentSnapshot, Error, ErrorCode, Event, IncompletePlan, MoveDeviceDraft, OperationResult,
+    PackageKind, PlanIntent, PlanKind, PlanStep, PRODUCT_NAME,
 };
 use process::CancellationToken;
 use tokio::sync::mpsc;
 
 use crate::{
     backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT},
-    operation::{check_cancelled, failed_step as failed, finish_step, start_step},
+    operation::{check_cancelled, emit_output, failed_step as failed, finish_step, start_step},
 };
 
 /// Callback invoked for each `PlanStepKind::CallerCustom` step during plan execution.
@@ -1593,21 +1593,6 @@ fn require_package(
             ErrorCode::PreconditionFailed,
             format!("required SDK package {name} is not installed"),
         ))
-    }
-}
-
-fn emit_output(events: &mpsc::UnboundedSender<Event>, output: &process::Output) {
-    for line in output.stdout.lines() {
-        let _ = events.send(Event::Log {
-            stream: LogStream::Stdout,
-            line: line.into(),
-        });
-    }
-    for line in output.stderr.lines() {
-        let _ = events.send(Event::Log {
-            stream: LogStream::Stderr,
-            line: line.into(),
-        });
     }
 }
 

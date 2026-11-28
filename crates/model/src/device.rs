@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     field::Field,
-    ids::{AvdId, PackageId, ProfileId, Revision, Serial},
+    ids::{AvdId, PackageId, ProfileId, Revision, Serial, SnapshotId},
 };
 
 /// Configuration metadata for one Android virtual device.
@@ -255,11 +255,25 @@ impl DefaultBootMode {
     }
 }
 
+/// Metadata for one saved emulator snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Stable snapshot identifier.
+    pub id: SnapshotId,
+    /// Total disk size of the snapshot directory in bytes.
+    pub size_bytes: Field<u64>,
+}
+
 /// Options that alter emulator startup behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct StartOptions {
     /// Disable loading a saved quick-boot state.
     pub cold: bool,
+    /// Disable saving quick-boot state on exit.
+    pub no_snapshot_save: bool,
+    /// Specific named snapshot to load at startup.
+    pub snapshot: Option<SnapshotId>,
     /// Reset writable device data before startup.
     pub wipe_data: bool,
     /// Start without a graphical window.
@@ -281,6 +295,12 @@ impl StartOptions {
             return Err(Error::new(
                 ErrorCode::InvalidInput,
                 "wipe_data cannot be combined with multi_instance",
+            ));
+        }
+        if self.cold && self.snapshot.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidInput,
+                "cold cannot be combined with snapshot",
             ));
         }
         Ok(())
@@ -326,6 +346,8 @@ mod tests {
         assert!(StartOptions::default().validate().is_ok());
         assert!(StartOptions {
             cold: true,
+            no_snapshot_save: true,
+            snapshot: None,
             headless: true,
             multi_instance: true,
             wipe_data: false,
@@ -341,5 +363,28 @@ mod tests {
         .validate()
         .unwrap_err();
         assert_eq!(error.code, crate::error::ErrorCode::InvalidInput);
+
+        let snapshot_conflict = StartOptions {
+            cold: true,
+            snapshot: Some(SnapshotId::new("clean_boot").unwrap()),
+            ..StartOptions::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(
+            snapshot_conflict.code,
+            crate::error::ErrorCode::InvalidInput
+        );
+
+        let partial: StartOptions =
+            serde_json::from_str(r#"{"snapshot":"ci_ready","no_snapshot_save":true}"#).unwrap();
+        assert_eq!(
+            partial,
+            StartOptions {
+                snapshot: Some(SnapshotId::new("ci_ready").unwrap()),
+                no_snapshot_save: true,
+                ..StartOptions::default()
+            }
+        );
     }
 }

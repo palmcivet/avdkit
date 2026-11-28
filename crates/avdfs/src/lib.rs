@@ -10,8 +10,11 @@ use std::{
 };
 
 use model::{
-    AvdId, DefaultBootMode, Error, ErrorCode, HardwareConfig, PackageId, PackageKind, ProfileId,
+    AvdId, DefaultBootMode, Error, ErrorCode, Field, HardwareConfig, PackageId, PackageKind,
+    ProfileId, Snapshot, SnapshotId,
 };
+
+pub const DEFAULT_BOOT_SNAPSHOT: &str = "default_boot";
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(1);
 
@@ -173,6 +176,88 @@ impl AvdStore {
         path_exists(&index).and_then(|index_exists| {
             path_exists(&directory).map(|directory_exists| index_exists || directory_exists)
         })
+    }
+
+    pub fn list_snapshots(&self, id: &AvdId) -> Result<Vec<Snapshot>, Error> {
+        let metadata = self.get(id)?;
+        let snapshots_root = metadata.directory.join("snapshots");
+        let entries = match fs::read_dir(&snapshots_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io_error("read AVD snapshots directory", &snapshots_root, error)),
+        };
+
+        let mut snapshots = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                io_error("read AVD snapshots directory entry", &snapshots_root, error)
+            })?;
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("inspect AVD snapshot entry", &path, error)),
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(snapshot_id) = SnapshotId::new(name) else {
+                continue;
+            };
+            let Some(size) = directory_size(&path)? else {
+                continue;
+            };
+            snapshots.push(Snapshot {
+                id: snapshot_id,
+                size_bytes: Field::present(size),
+            });
+        }
+        snapshots.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+        Ok(snapshots)
+    }
+
+    pub fn has_snapshot(&self, id: &AvdId, snapshot: &SnapshotId) -> Result<bool, Error> {
+        let metadata = self.get(id)?;
+        Ok(metadata
+            .directory
+            .join("snapshots")
+            .join(snapshot.as_str())
+            .is_dir())
+    }
+
+    pub fn delete_snapshot(&self, id: &AvdId, snapshot: &SnapshotId) -> Result<(), Error> {
+        let metadata = self.get(id)?;
+        let snapshot_dir = metadata.directory.join("snapshots").join(snapshot.as_str());
+        if !snapshot_dir.is_dir() {
+            return Err(Error::new(
+                ErrorCode::PreconditionFailed,
+                format!("snapshot {snapshot} was not found for Android virtual device {id}"),
+            ));
+        }
+        if snapshot.as_str() == DEFAULT_BOOT_SNAPSHOT {
+            invalidate_quick_boot_dir(&metadata.directory)
+        } else {
+            fs::remove_dir_all(&snapshot_dir)
+                .map_err(|error| io_error("remove AVD snapshot directory", &snapshot_dir, error))
+        }
+    }
+
+    pub fn remove_empty_snapshot_dir(
+        &self,
+        id: &AvdId,
+        snapshot: &SnapshotId,
+    ) -> Result<(), Error> {
+        let metadata = self.get(id)?;
+        let _ = fs::remove_dir(metadata.directory.join("snapshots").join(snapshot.as_str()));
+        Ok(())
+    }
+
+    pub fn invalidate_quick_boot(&self, id: &AvdId) -> Result<(), Error> {
+        let metadata = self.get(id)?;
+        invalidate_quick_boot_dir(&metadata.directory)
     }
 
     fn read_index(&self, id: AvdId, index_path: &Path) -> Result<AvdMetadata, Error> {
@@ -366,7 +451,8 @@ impl CreateTransaction {
         let index_path = self.target_index();
         let mut index = read_ini(&index_path, "read AVD index for target rewrite")?;
         index.set("target", &target);
-        atomic_write(&index_path, &index.render())
+        atomic_write(&index_path, &index.render())?;
+        invalidate_quick_boot_dir(&self.target_directory)
     }
 
     pub fn set_display_name(&mut self, display_name: &str) -> Result<(), Error> {
@@ -499,8 +585,10 @@ pub fn apply_default_boot(config: &mut IniDocument, mode: DefaultBootMode) {
 
 #[derive(Debug)]
 pub struct EditTransaction {
+    avd_directory: PathBuf,
     config_path: PathBuf,
     backup_root: PathBuf,
+    hardware_changed: bool,
 }
 
 impl EditTransaction {
@@ -514,7 +602,8 @@ impl EditTransaction {
         let user_root = user_root.into();
         let backup_root = backup_root.into();
         let metadata = AvdStore::new(&root, &user_root).get(&id)?;
-        let config_path = metadata.directory.join("config.ini");
+        let avd_directory = metadata.directory;
+        let config_path = avd_directory.join("config.ini");
         if !config_path.is_file() {
             return Err(Error::new(
                 ErrorCode::PreconditionFailed,
@@ -522,7 +611,11 @@ impl EditTransaction {
             ));
         }
         fs::create_dir_all(&backup_root).map_err(|error| {
-            io_error("create edit transaction backup directory", &backup_root, error)
+            io_error(
+                "create edit transaction backup directory",
+                &backup_root,
+                error,
+            )
         })?;
         if let Err(error) = fs::copy(&config_path, backup_root.join("config.ini"))
             .map_err(|error| io_error("back up AVD config", &config_path, error))
@@ -531,8 +624,10 @@ impl EditTransaction {
             return Err(error);
         }
         Ok(Self {
+            avd_directory,
             config_path,
             backup_root,
+            hardware_changed: false,
         })
     }
 
@@ -545,7 +640,11 @@ impl EditTransaction {
     pub fn set_hardware(&mut self, hardware: &HardwareConfig) -> Result<(), Error> {
         let mut config = read_ini(&self.config_path, "read AVD config for hardware edit")?;
         apply_hardware(&mut config, hardware);
-        atomic_write(&self.config_path, &config.render())
+        atomic_write(&self.config_path, &config.render())?;
+        if !hardware.is_default() {
+            self.hardware_changed = true;
+        }
+        Ok(())
     }
 
     pub fn set_default_boot(&mut self, mode: DefaultBootMode) -> Result<(), Error> {
@@ -562,7 +661,9 @@ impl EditTransaction {
                     failures.push(error.message);
                 }
             }
-            Err(error) => failures.push(io_error("read AVD config backup", &self.backup_root, error).message),
+            Err(error) => {
+                failures.push(io_error("read AVD config backup", &self.backup_root, error).message)
+            }
         }
         if let Err(error) = remove_path_if_present(&self.backup_root) {
             failures.push(error.message);
@@ -575,6 +676,9 @@ impl EditTransaction {
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
+        if self.hardware_changed {
+            invalidate_quick_boot_dir(&self.avd_directory)?;
+        }
         remove_path_if_present(&self.backup_root)
     }
 }
@@ -1114,6 +1218,47 @@ pub fn recover_interrupted_move(
     remove_path_if_present(backup_root)
 }
 
+pub fn invalidate_quick_boot_dir(avd_directory: &Path) -> Result<(), Error> {
+    remove_path_if_present(&avd_directory.join("snapshots").join(DEFAULT_BOOT_SNAPSHOT))?;
+    remove_path_if_present(&avd_directory.join("read-snapshot.txt"))?;
+    remove_path_if_present(&avd_directory.join("snapshot.trace"))
+}
+
+fn directory_size(directory: &Path) -> Result<Option<u64>, Error> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("read snapshot directory", directory, error)),
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("read snapshot directory entry", directory, error)),
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("inspect snapshot entry", &path, error)),
+        };
+        if file_type.is_dir() {
+            if let Some(nested) = directory_size(&path)? {
+                total = total.saturating_add(nested);
+            }
+        } else if file_type.is_file() {
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("read snapshot file metadata", &path, error)),
+            };
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(Some(total))
+}
+
 fn read_ini(path: &Path, action: &str) -> Result<IniDocument, Error> {
     fs::read_to_string(path)
         .map(|contents| IniDocument::parse(&contents))
@@ -1562,6 +1707,71 @@ mod tests {
             rewritten.get("sdcard.path"),
             Some(target_dir.join("sdcard.img").to_string_lossy().as_ref())
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lists_deletes_and_invalidates_snapshots_on_disk() {
+        let root = temp_root();
+        let id = AvdId::new(test_id("snap_device")).unwrap();
+        let dir = root.join(format!("{id}.avd"));
+        fs::create_dir_all(dir.join("snapshots/default_boot")).unwrap();
+        fs::create_dir_all(dir.join("snapshots/ci_ready/nested")).unwrap();
+        fs::write(
+            root.join(format!("{id}.ini")),
+            format!("path={}\ntarget=android-36\n", dir.display()),
+        )
+        .unwrap();
+        fs::write(dir.join("config.ini"), format!("AvdId={id}\n")).unwrap();
+        fs::write(dir.join("snapshots/default_boot/snapshot.pb"), "12345").unwrap();
+        fs::write(dir.join("snapshots/ci_ready/snapshot.pb"), "1234").unwrap();
+        fs::write(dir.join("snapshots/ci_ready/nested/ram.bin"), "123456").unwrap();
+        fs::write(dir.join("snapshots/.hidden_file"), "ignore").unwrap();
+        fs::write(dir.join("read-snapshot.txt"), "trace").unwrap();
+        fs::write(dir.join("snapshot.trace"), "trace").unwrap();
+
+        let store = AvdStore::new(&root, &root);
+        let list = store.list_snapshots(&id).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id.as_str(), "ci_ready");
+        assert_eq!(list[0].size_bytes.as_value(), Some(&10));
+        assert_eq!(list[1].id.as_str(), "default_boot");
+        assert_eq!(list[1].size_bytes.as_value(), Some(&5));
+
+        let ci_ready = SnapshotId::new("ci_ready").unwrap();
+        assert!(store.has_snapshot(&id, &ci_ready).unwrap());
+        store.delete_snapshot(&id, &ci_ready).unwrap();
+        assert!(!store.has_snapshot(&id, &ci_ready).unwrap());
+        assert_eq!(
+            store.delete_snapshot(&id, &ci_ready).unwrap_err().code,
+            ErrorCode::PreconditionFailed
+        );
+
+        // Editing hardware invalidates default_boot on commit, while compensate preserves it
+        let mut rolled_back_edit =
+            EditTransaction::begin(&root, &root, root.join("backup-rollback"), id.clone()).unwrap();
+        rolled_back_edit
+            .set_hardware(&HardwareConfig {
+                ram_mib: Some(4096),
+                ..HardwareConfig::default()
+            })
+            .unwrap();
+        rolled_back_edit.compensate().unwrap();
+        assert!(dir.join("snapshots/default_boot").is_dir());
+
+        let mut committed_edit =
+            EditTransaction::begin(&root, &root, root.join("backup-commit"), id.clone()).unwrap();
+        committed_edit
+            .set_hardware(&HardwareConfig {
+                ram_mib: Some(4096),
+                ..HardwareConfig::default()
+            })
+            .unwrap();
+        committed_edit.commit().unwrap();
+        assert!(store.list_snapshots(&id).unwrap().is_empty());
+        assert!(!dir.join("read-snapshot.txt").exists());
+        assert!(!dir.join("snapshot.trace").exists());
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -4,7 +4,7 @@ use std::sync::{
 };
 use std::{future::Future, pin::Pin, time::SystemTime};
 
-use model::{Error, ErrorCode, Event, OperationResult};
+use model::{Error, ErrorCode, Event, LogStream, OperationResult};
 use process::CancellationToken;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -166,5 +166,20 @@ pub(crate) fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Er
         Err(Error::new(ErrorCode::Cancelled, "operation cancelled"))
     } else {
         Ok(())
+    }
+}
+
+pub(crate) fn emit_output(events: &mpsc::UnboundedSender<Event>, output: &process::Output) {
+    for line in output.stdout.lines() {
+        let _ = events.send(Event::Log {
+            stream: LogStream::Stdout,
+            line: line.into(),
+        });
+    }
+    for line in output.stderr.lines() {
+        let _ = events.send(Event::Log {
+            stream: LogStream::Stderr,
+            line: line.into(),
+        });
     }
 }

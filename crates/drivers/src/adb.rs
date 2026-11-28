@@ -73,6 +73,49 @@ pub fn emu_kill_succeeded(output: &Output) -> bool {
         })
 }
 
+pub fn parse_snapshot_command(output: &Output, action: &str) -> Result<(), Error> {
+    let normalized = NormalizedOutput::from(output);
+    if let Some(failure) = normalized
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("ko:"))
+    {
+        let lowercase = failure.to_ascii_lowercase();
+        let code = if lowercase.contains("internal error") || lowercase.contains("i/o error") {
+            ErrorCode::Internal
+        } else {
+            ErrorCode::PreconditionFailed
+        };
+        return Err(error_with_diagnostic(
+            output,
+            code,
+            &format!("adb emulator snapshot {action} failed: {failure}"),
+        ));
+    }
+    if normalized.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        (lower.contains("device '") && lower.contains("' not found"))
+            || lower.contains("device offline")
+            || lower.contains("device not found")
+    }) {
+        return Err(error_with_diagnostic(
+            output,
+            ErrorCode::PreconditionFailed,
+            &format!("adb emulator disconnected while attempting to {action} snapshot"),
+        ));
+    }
+    if output.status == Some(0)
+        && normalized.stdout.iter().any(|line| {
+            line.eq_ignore_ascii_case("ok") || line.to_ascii_lowercase().starts_with("ok:")
+        })
+    {
+        return Ok(());
+    }
+    Err(unrecognized(
+        output,
+        &format!("adb failed to {action} emulator snapshot"),
+    ))
+}
+
 fn parse_device(output: &Output, line: &str) -> Result<Device, Error> {
     let mut columns = line.split_whitespace();
     let serial = columns
@@ -93,7 +136,11 @@ fn parse_device(output: &Output, line: &str) -> Result<Device, Error> {
 }
 
 fn unrecognized(output: &Output, message: &str) -> Error {
-    let mut error = Error::new(ErrorCode::ToolOutputUnrecognized, message);
+    error_with_diagnostic(output, ErrorCode::ToolOutputUnrecognized, message)
+}
+
+fn error_with_diagnostic(output: &Output, code: ErrorCode, message: &str) -> Error {
+    let mut error = Error::new(code, message);
     error.diagnostic = Some(Box::new(Diagnostic {
         command: None,
         stdout: Some(output.stdout.clone()),
@@ -178,5 +225,46 @@ mod tests {
         };
         assert!(boot_completed(&boot));
         assert!(package_manager_ready(&packages));
+    }
+
+    #[test]
+    fn parses_snapshot_command_outputs_and_errors() {
+        let ok = Output {
+            status: Some(0),
+            stdout: "OK\n".into(),
+            stderr: String::new(),
+        };
+        assert!(parse_snapshot_command(&ok, "save").is_ok());
+
+        let ko = Output {
+            status: Some(0),
+            stdout: "KO: snapshot 'missing' doesn't exist\n".into(),
+            stderr: String::new(),
+        };
+        let err = parse_snapshot_command(&ko, "load").unwrap_err();
+        assert_eq!(err.code, ErrorCode::PreconditionFailed);
+        assert!(err.diagnostic.is_some());
+
+        let disconnected = Output {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: "adb: device 'emulator-5554' not found\n".into(),
+        };
+        assert_eq!(
+            parse_snapshot_command(&disconnected, "save")
+                .unwrap_err()
+                .code,
+            ErrorCode::PreconditionFailed
+        );
+
+        let unknown = Output {
+            status: Some(1),
+            stdout: "unexpected\n".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            parse_snapshot_command(&unknown, "delete").unwrap_err().code,
+            ErrorCode::ToolOutputUnrecognized
+        );
     }
 }

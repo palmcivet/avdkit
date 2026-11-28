@@ -37,7 +37,7 @@ pub use config::{
 };
 pub use device::{
     BootStatus, DefaultBootMode, Device, GpuMode, HardwareConfig, Package, PackageFilter, Profile,
-    RunningInstance, ScreenOrientation, StartOptions,
+    RunningInstance, ScreenOrientation, Snapshot, StartOptions,
 };
 pub use environment::{
     CapabilityMatrix, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
@@ -47,7 +47,7 @@ pub use error::{CompensationResult, Diagnostic, Error, ErrorCode, ModelError};
 pub use event::{Event, LogStream};
 pub use field::Field;
 pub use host::{CpuArchitecture, Host, Platform, PlatformPaths, ToolNames};
-pub use ids::{AvdId, PackageId, PackageKind, ProfileId, Revision, Serial};
+pub use ids::{AvdId, PackageId, PackageKind, ProfileId, Revision, Serial, SnapshotId};
 pub use plan::{
     Compensation, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft, IncompletePlan,
     MoveDeviceDraft, OperationResult, Plan, PlanIntent, PlanKind, PlanStep, PlanStepKind,
