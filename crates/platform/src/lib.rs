@@ -61,6 +61,19 @@ pub fn android_cli_install_command(platform: Platform) -> Option<&'static str> {
     }
 }
 
+/// Returns the platform-specific executable name for Java.
+pub fn java_executable_name() -> &'static str {
+    "java"
+}
+
+/// Returns a platform-specific manual shell command to install a compatible JDK, when known.
+pub fn java_install_command(platform: Platform) -> Option<&'static str> {
+    match platform {
+        Platform::MacOs => Some("brew install --cask temurin"),
+        _ => None,
+    }
+}
+
 pub fn describe() -> Description {
     let environment = process_environment();
     let mut description = describe_with_environment(&environment);

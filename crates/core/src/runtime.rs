@@ -369,7 +369,7 @@ async fn adb_devices(
     cancellation: &CancellationToken,
 ) -> Result<Vec<drivers::adb::Device>, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(snapshot);
     let output = backend
         .execute(
             drivers::Invocation::adb(adb, ["devices".into(), "-l".into()])
@@ -436,7 +436,7 @@ async fn resolve_name(
     cancellation: &CancellationToken,
 ) -> Result<Option<AvdId>, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(snapshot);
     let property = backend
         .execute(
             drivers::Invocation::adb(
@@ -556,7 +556,7 @@ async fn readiness(
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(snapshot);
     let boot = backend
         .execute(
             drivers::Invocation::adb(
@@ -679,7 +679,7 @@ async fn start_with_backend(
     let allocated_port = reserved_port.as_ref().map(|reserved| reserved.0);
 
     let emulator = tool_path(&snapshot, &snapshot.tool_names.emulator)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(&snapshot);
     let log_folder =
         allocated_port.map_or_else(|| id.as_str().to_owned(), |port| format!("{id}-{port}"));
     let log_directory = snapshot.paths.data_root.join("logs").join(log_folder);
@@ -1078,7 +1078,7 @@ async fn request_adb_kill(
         return Ok(());
     }
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(snapshot);
     for serial in serials {
         let output = backend
             .execute(
@@ -1119,7 +1119,7 @@ async fn request_android_cli_stop(
     stop_timeout: Duration,
 ) -> Result<(), Error> {
     let android = tool_path(snapshot, &snapshot.tool_names.android)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(snapshot);
     for id in ids {
         let output = backend
             .execute(

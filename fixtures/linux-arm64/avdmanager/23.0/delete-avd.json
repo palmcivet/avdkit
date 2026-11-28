@@ -1,0 +1,10 @@
+{
+  "command": ["avdmanager", "delete", "avd", "-n", "avdkit_test_fixture"],
+  "status": 0,
+  "stdout": "\nAVD 'avdkit_test_fixture' deleted.",
+  "stderr": "",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "AVD identifier replaced with avdkit_test_fixture"
+  ]
+}

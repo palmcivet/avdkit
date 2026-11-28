@@ -9,6 +9,8 @@ pub(crate) use model::ImplementationId as Implementation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Requirement {
     AndroidCli,
+    SdkManager,
+    AvdManager,
     Emulator,
     Adb,
     /// The Android CLI ignores a separate `ANDROID_AVD_HOME`, so AVDs it
@@ -73,29 +75,50 @@ impl Router {
                 (vec![candidate(Impl::PlatformProbe, &[])], true)
             }
             Id::PackagesListInstalled => (vec![candidate(Impl::InstalledSdkFiles, &[])], true),
-            Id::PackagesListAvailable => {
-                (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true)
-            }
+            Id::PackagesListAvailable => (
+                vec![
+                    candidate(Impl::AndroidCli, &[Req::AndroidCli]),
+                    candidate(Impl::SdkManager, &[Req::SdkManager]),
+                ],
+                true,
+            ),
             Id::PackagesInstall | Id::PackagesRemove | Id::PackagesUpdate => (
-                vec![candidate(
-                    Impl::AndroidCli,
-                    &[Req::AndroidCli, Req::ExplicitInstall],
-                )],
+                vec![
+                    candidate(Impl::AndroidCli, &[Req::AndroidCli, Req::ExplicitInstall]),
+                    candidate(Impl::SdkManager, &[Req::SdkManager, Req::ExplicitInstall]),
+                ],
                 true,
             ),
             Id::DevicesList | Id::DevicesGet => (vec![candidate(Impl::AvdFiles, &[])], true),
-            Id::DevicesProfiles => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
+            Id::DevicesProfiles => (
+                vec![
+                    candidate(Impl::AvdManager, &[Req::AvdManager]),
+                    candidate(Impl::AndroidCli, &[Req::AndroidCli]),
+                ],
+                true,
+            ),
             Id::DevicesPlanCreate | Id::DevicesPlanCreateCustomHardware => (
-                vec![candidate(
-                    Impl::AndroidCli,
-                    &[
-                        Req::AndroidCli,
-                        Req::Emulator,
-                        Req::Adb,
-                        Req::AndroidCliAvdLayout,
-                        Req::FileOperations,
-                    ],
-                )],
+                vec![
+                    candidate(
+                        Impl::AvdManager,
+                        &[
+                            Req::AvdManager,
+                            Req::Emulator,
+                            Req::Adb,
+                            Req::FileOperations,
+                        ],
+                    ),
+                    candidate(
+                        Impl::AndroidCli,
+                        &[
+                            Req::AndroidCli,
+                            Req::Emulator,
+                            Req::Adb,
+                            Req::AndroidCliAvdLayout,
+                            Req::FileOperations,
+                        ],
+                    ),
+                ],
                 true,
             ),
             Id::DevicesPlanEdit | Id::DevicesPlanMove | Id::DevicesPlanDuplicate => (
@@ -103,10 +126,13 @@ impl Router {
                 true,
             ),
             Id::DevicesDelete => (
-                vec![candidate(
-                    Impl::AndroidCli,
-                    &[Req::AndroidCli, Req::Adb, Req::AndroidCliAvdLayout],
-                )],
+                vec![
+                    candidate(Impl::AvdManager, &[Req::AvdManager, Req::Adb]),
+                    candidate(
+                        Impl::AndroidCli,
+                        &[Req::AndroidCli, Req::Adb, Req::AndroidCliAvdLayout],
+                    ),
+                ],
                 true,
             ),
             Id::RuntimeRunning | Id::RuntimeBootStatus => {
@@ -246,6 +272,8 @@ fn unmet_reasons(
 ) -> Vec<Reason> {
     let name = match requirement {
         Requirement::AndroidCli => &snapshot.tool_names.android,
+        Requirement::SdkManager => &snapshot.tool_names.sdkmanager,
+        Requirement::AvdManager => &snapshot.tool_names.avdmanager,
         Requirement::Emulator => &snapshot.tool_names.emulator,
         Requirement::Adb => &snapshot.tool_names.adb,
         Requirement::AndroidCliAvdLayout => {
@@ -428,7 +456,7 @@ mod tests {
         );
         assert_eq!(
             implementations(CapabilityId::DevicesProfiles),
-            [Implementation::AndroidCli]
+            [Implementation::AvdManager, Implementation::AndroidCli]
         );
         assert_eq!(
             implementations(CapabilityId::RuntimeStop),
@@ -444,11 +472,11 @@ mod tests {
         );
         assert_eq!(
             implementations(CapabilityId::DevicesPlanCreate),
-            [Implementation::AndroidCli]
+            [Implementation::AvdManager, Implementation::AndroidCli]
         );
         assert_eq!(
             implementations(CapabilityId::DevicesPlanCreateCustomHardware),
-            [Implementation::AndroidCli]
+            [Implementation::AvdManager, Implementation::AndroidCli]
         );
         for id in [
             CapabilityId::DevicesPlanEdit,
@@ -463,7 +491,7 @@ mod tests {
         }
         assert_eq!(
             implementations(CapabilityId::DevicesDelete),
-            [Implementation::AndroidCli]
+            [Implementation::AvdManager, Implementation::AndroidCli]
         );
         assert_eq!(
             implementations(CapabilityId::PackagesListInstalled),
@@ -475,10 +503,17 @@ mod tests {
             CapabilityId::PackagesRemove,
             CapabilityId::PackagesUpdate,
         ] {
-            assert_eq!(implementations(id), [Implementation::AndroidCli]);
+            assert_eq!(
+                implementations(id),
+                [Implementation::AndroidCli, Implementation::SdkManager]
+            );
             assert!(matches!(
                 state(&snapshot(&["android"]), id),
                 CapabilityState::Available { implementation } if implementation == "android_cli"
+            ));
+            assert!(matches!(
+                state(&snapshot(&["sdkmanager"]), id),
+                CapabilityState::Available { implementation } if implementation == "sdkmanager"
             ));
             assert!(matches!(
                 state(&snapshot(&[]), id),
@@ -493,8 +528,7 @@ mod tests {
         assert!(matches!(
             state(&snapshot(&["android"]), CapabilityId::DevicesPlanCreate),
             CapabilityState::Unavailable { reasons }
-                if reasons.len() == 2
-                    && reasons.iter().all(|reason| reason.code == ReasonCode::ToolNotFound)
+                if reasons.iter().all(|reason| reason.code == ReasonCode::ToolNotFound)
         ));
         assert!(matches!(
             state(
@@ -502,6 +536,13 @@ mod tests {
                 CapabilityId::DevicesPlanCreate
             ),
             CapabilityState::Available { implementation } if implementation == "android_cli"
+        ));
+        assert!(matches!(
+            state(
+                &snapshot(&["avdmanager", "emulator", "adb"]),
+                CapabilityId::DevicesPlanCreate
+            ),
+            CapabilityState::Available { implementation } if implementation == "avdmanager"
         ));
     }
 
@@ -614,13 +655,22 @@ mod tests {
 
     #[test]
     fn android_cli_writes_reject_an_avd_root_it_ignores() {
-        let mut snapshot = snapshot(&["android", "emulator", "adb"]);
-        snapshot.paths.avd_root = PathBuf::from("/separate-avd");
+        let mut android_only = snapshot(&["android", "emulator", "adb"]);
+        android_only.paths.avd_root = PathBuf::from("/separate-avd");
         for id in [CapabilityId::DevicesPlanCreate, CapabilityId::DevicesDelete] {
             assert!(matches!(
-                state(&snapshot, id),
+                state(&android_only, id),
                 CapabilityState::Unavailable { reasons }
-                    if reasons.len() == 1 && reasons[0].code == ReasonCode::NotImplemented
+                    if reasons.iter().any(|reason| reason.code == ReasonCode::NotImplemented)
+            ));
+        }
+
+        let mut with_avdmanager = snapshot(&["avdmanager", "emulator", "adb"]);
+        with_avdmanager.paths.avd_root = PathBuf::from("/separate-avd");
+        for id in [CapabilityId::DevicesPlanCreate, CapabilityId::DevicesDelete] {
+            assert!(matches!(
+                state(&with_avdmanager, id),
+                CapabilityState::Available { implementation } if implementation == "avdmanager"
             ));
         }
     }
@@ -703,7 +753,7 @@ mod tests {
         else {
             panic!("expected unavailable");
         };
-        assert_eq!(reasons.len(), 3);
+        assert_eq!(reasons.len(), 4);
         assert!(reasons.iter().all(|reason| !reason.remedies.is_empty()));
         assert!(reasons.iter().any(|reason| {
             reason

@@ -1,0 +1,11 @@
+{
+  "command": ["avdmanager", "create", "avd", "-n", "avdkit_test_fixture", "-k", "system-images;android-36;google_apis;arm64-v8a", "-d", "medium_phone", "-p", "<AVD_HOME>/avdkit_test_fixture.avd"],
+  "status": 1,
+  "stdout": "Loading local repository...                                                     \r[=========                              ] 25% Loading local repository...       \r",
+  "stderr": "Error: Android Virtual Device 'avdkit_test_fixture' already exists.\nUse --force if you want to replace it.\nnull\n",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "AVD directory replaced with <AVD_HOME>",
+    "AVD identifier replaced with avdkit_test_fixture"
+  ]
+}

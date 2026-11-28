@@ -23,6 +23,10 @@ fn integration_enabled() -> bool {
     env::var(format!("{}INTEGRATION", environment_prefix())).as_deref() == Ok("1")
 }
 
+fn cmdline_integration_enabled() -> bool {
+    env::var(format!("{}CMDLINE_INTEGRATION", environment_prefix())).as_deref() == Ok("1")
+}
+
 struct IsolatedAndroidHome {
     root: PathBuf,
     id: AvdId,
@@ -266,4 +270,211 @@ async fn create_start_stop_delete_lifecycle() {
         ErrorCode::DeviceNotFound
     );
     drop(isolated);
+}
+
+#[tokio::test]
+async fn cmdline_tools_container_integration() {
+    if !cmdline_integration_enabled() {
+        return;
+    }
+
+    let container =
+        env::var("AVDKIT_TEST_CONTAINER").unwrap_or_else(|_| "avdkit-test-cmdline".to_owned());
+    let root = env::temp_dir().join(format!(
+        "{}cmdline_integration_{}",
+        test_avd_prefix(),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let sdk_dir = root.join("sdk");
+    let java_home = root.join("java");
+    let user_home = root.join("user");
+    let custom_avd_home = root.join("custom-avd-home");
+    fs::create_dir_all(sdk_dir.join("cmdline-tools/23.0/bin")).unwrap();
+    fs::create_dir_all(sdk_dir.join("emulator")).unwrap();
+    fs::create_dir_all(sdk_dir.join("platform-tools")).unwrap();
+    fs::create_dir_all(sdk_dir.join("system-images/android-36/google_apis/arm64-v8a")).unwrap();
+    fs::create_dir_all(java_home.join("bin")).unwrap();
+    fs::create_dir_all(&user_home).unwrap();
+    fs::create_dir_all(&custom_avd_home).unwrap();
+
+    fs::write(
+        sdk_dir.join("cmdline-tools/23.0/source.properties"),
+        "Pkg.Path=cmdline-tools;23.0\nPkg.Revision=23.0\n",
+    )
+    .unwrap();
+    fs::write(
+        sdk_dir.join("emulator/source.properties"),
+        "Pkg.Path=emulator\nPkg.Revision=37.1.11\n",
+    )
+    .unwrap();
+    fs::write(
+        sdk_dir.join("platform-tools/source.properties"),
+        "Pkg.Path=platform-tools\nPkg.Revision=37.0.1\n",
+    )
+    .unwrap();
+    fs::write(
+        sdk_dir.join("system-images/android-36/google_apis/arm64-v8a/source.properties"),
+        "Pkg.Revision=7\nSystemImage.Abi=arm64-v8a\n",
+    )
+    .unwrap();
+
+    let write_exec = |path: &Path, script: &str| {
+        fs::write(path, script).unwrap();
+        let status = Command::new("chmod")
+            .args(["+x"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+
+    let original_home = env::var("HOME").expect("HOME is required");
+    write_exec(
+        &java_home.join("bin/java"),
+        &format!(
+            "#!/bin/sh\nHOME='{}' exec podman exec -i {container} /opt/java/openjdk/bin/java \"$@\"\n",
+            original_home
+        ),
+    );
+    write_exec(
+        &sdk_dir.join("cmdline-tools/23.0/bin/avdmanager"),
+        &format!(
+            "#!/bin/sh\nHOME='{}' exec podman exec -i -e ANDROID_HOME=/opt/sdk -e ANDROID_SDK_ROOT=/opt/sdk -e ANDROID_USER_HOME=\"$ANDROID_USER_HOME\" -e ANDROID_AVD_HOME=\"$ANDROID_AVD_HOME\" -e JAVA_HOME=/opt/java/openjdk {container} /opt/sdk/cmdline-tools/23.0/bin/avdmanager \"$@\"\n",
+            original_home
+        ),
+    );
+    write_exec(
+        &sdk_dir.join("cmdline-tools/23.0/bin/sdkmanager"),
+        &format!(
+            "#!/bin/sh\nHOME='{}' exec podman exec -i -e ANDROID_HOME=/opt/sdk -e ANDROID_SDK_ROOT=/opt/sdk -e JAVA_HOME=/opt/java/openjdk {container} /opt/sdk/cmdline-tools/20.0/bin/sdkmanager \"$@\"\n",
+            original_home
+        ),
+    );
+    write_exec(
+        &sdk_dir.join("platform-tools/adb"),
+        "#!/bin/sh\necho 'List of devices attached'\necho ''\n",
+    );
+    write_exec(&sdk_dir.join("emulator/emulator"), "#!/bin/sh\nexit 0\n");
+
+    let prev_home = env::var("HOME").ok();
+    let prev_user = env::var("ANDROID_USER_HOME").ok();
+    let prev_avd = env::var("ANDROID_AVD_HOME").ok();
+    let prev_java = env::var("JAVA_HOME").ok();
+    env::set_var("HOME", root.join("home"));
+    env::set_var("ANDROID_USER_HOME", &user_home);
+    env::set_var("ANDROID_AVD_HOME", &custom_avd_home);
+    env::set_var("JAVA_HOME", &java_home);
+
+    let kit = Kit::new_async(KitConfig {
+        sdk_root: Some(sdk_dir.clone()),
+        ..KitConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let report = kit.environment().await.unwrap();
+    assert_eq!(
+        report
+            .snapshot
+            .environment
+            .iter()
+            .find(|entry| entry.name == "JAVA_HOME")
+            .map(|entry| entry.value.as_str()),
+        Some(java_home.to_string_lossy().as_ref())
+    );
+    for id in [
+        avdkit::CapabilityId::DevicesProfiles,
+        avdkit::CapabilityId::DevicesPlanCreate,
+        avdkit::CapabilityId::DevicesDelete,
+    ] {
+        assert!(matches!(
+            &report.capabilities.capability(id).unwrap().state,
+            avdkit::CapabilityState::Available { implementation } if implementation == "avdmanager"
+        ));
+    }
+
+    // 1. Full device catalog with display names via avdmanager
+    let profiles = kit.profiles().await.unwrap();
+    assert!(profiles.len() > 20);
+    let medium_phone = profiles
+        .iter()
+        .find(|profile| profile.id.as_str() == "medium_phone")
+        .unwrap();
+    assert_eq!(
+        medium_phone.display_name.as_value().map(String::as_str),
+        Some("Medium Phone")
+    );
+
+    // 2. Direct creation at custom path (-p) in separate ANDROID_AVD_HOME, even when medium_phone exists
+    let existing_profile_dir = custom_avd_home.join("medium_phone.avd");
+    fs::create_dir_all(&existing_profile_dir).unwrap();
+    fs::write(
+        custom_avd_home.join("medium_phone.ini"),
+        format!(
+            "path={}\ntarget=android-36\n",
+            existing_profile_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        existing_profile_dir.join("config.ini"),
+        "AvdId=medium_phone\n",
+    )
+    .unwrap();
+
+    let target_id = AvdId::new(format!(
+        "{}container_{}",
+        test_avd_prefix(),
+        std::process::id()
+    ))
+    .unwrap();
+    let image = model::PackageId::parse("system-images;android-36;google_apis;arm64-v8a").unwrap();
+
+    let plan = kit
+        .plan_create(CreateDeviceDraft {
+            id: target_id.clone(),
+            profile: ProfileId::new("medium_phone").unwrap(),
+            image: image.clone(),
+            display_name: Some("Container Test Device".into()),
+            hardware: HardwareConfig {
+                ram_mib: Some(4096),
+                ..HardwareConfig::default()
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        finish(kit.execute_plan(plan)).await.unwrap(),
+        OperationResult::PlanCompleted { .. }
+    ));
+
+    let created_device = kit.get_device(&target_id).await.unwrap();
+    assert_eq!(created_device.id, target_id);
+    assert_eq!(
+        created_device.display_name.as_value().map(String::as_str),
+        Some("Container Test Device")
+    );
+    assert_eq!(
+        created_device.profile.as_value().map(ProfileId::as_str),
+        Some("medium_phone")
+    );
+    assert!(existing_profile_dir.join("config.ini").is_file());
+
+    // 3. Delete created AVD via avdmanager
+    assert_eq!(
+        finish(kit.delete_device(target_id.clone())).await.unwrap(),
+        OperationResult::DeviceDeleted {
+            id: target_id.clone()
+        }
+    );
+    assert_eq!(
+        kit.get_device(&target_id).await.unwrap_err().code,
+        ErrorCode::DeviceNotFound
+    );
+
+    IsolatedAndroidHome::restore("HOME", &prev_home);
+    IsolatedAndroidHome::restore("ANDROID_USER_HOME", &prev_user);
+    IsolatedAndroidHome::restore("ANDROID_AVD_HOME", &prev_avd);
+    IsolatedAndroidHome::restore("JAVA_HOME", &prev_java);
+    let _ = fs::remove_dir_all(&root);
 }

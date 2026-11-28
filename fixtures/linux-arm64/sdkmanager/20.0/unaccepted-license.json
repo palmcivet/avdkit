@@ -1,0 +1,11 @@
+{
+  "command": ["sdkmanager", "--sdk_root=<SDK>", "--install", "platforms;android-35"],
+  "status": 0,
+  "stdout": "Loading package information...                                                  \r---------------------------------------\nAccept? (y/N): Skipping following packages as the license is not accepted:\nAndroid SDK Platform 35\nThe following packages can not be installed since their licenses or those of the packages they depend on were not accepted:\n  platforms;android-35\n[=======================================] 100% Computing updates...             \r\n",
+  "stderr": "",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "SDK root replaced with <SDK>",
+    "license body and intermediate progress frames trimmed"
+  ]
+}

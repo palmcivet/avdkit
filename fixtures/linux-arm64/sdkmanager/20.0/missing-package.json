@@ -1,0 +1,12 @@
+{
+  "command": ["sdkmanager", "--sdk_root=<SDK>", "--install", "<MISSING_PACKAGE>"],
+  "status": 1,
+  "stdout": "Loading package information...                                                  \rLoading local repository...                                                     \r[===                                    ] 10% Computing updates...              \r",
+  "stderr": "Warning: This version only understands SDK XML versions up to 3 but an SDK XML file of version 4 was encountered. This can happen if you use versions of Android Studio and the command-line tools that were released at different times.\nWarning: Failed to find package '<MISSING_PACKAGE>'\n",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "SDK root replaced with <SDK>",
+    "package path replaced with <MISSING_PACKAGE>",
+    "intermediate progress frames trimmed"
+  ]
+}

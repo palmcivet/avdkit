@@ -1,0 +1,10 @@
+{
+  "command": ["sdkmanager", "--sdk_root=<SDK>", "--version"],
+  "status": 0,
+  "stdout": "20.0\n",
+  "stderr": "Warning: This version only understands SDK XML versions up to 3 but an SDK XML file of version 4 was encountered. This can happen if you use versions of Android Studio and the command-line tools that were released at different times.\n",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "SDK root replaced with <SDK>"
+  ]
+}

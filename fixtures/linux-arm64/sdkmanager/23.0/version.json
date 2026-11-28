@@ -1,0 +1,10 @@
+{
+  "command": ["sdkmanager", "--sdk_root=<SDK>", "--version"],
+  "status": 0,
+  "stdout": "1.0.15985488 (Android CLI)\n",
+  "stderr": "WARNING: The SDK Manager CLI tool (sdkmanager) is deprecated. Android CLI will be used instead.\nThe 'android' binary can also be found in the cmdline-tools directory, and 'android sdk' is the replacement for 'sdkmanager'.\nTo learn more about the Android CLI and how to use it, see the documentation (https://d.android.com/tools/agents/android-cli)\n\n",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "SDK root replaced with <SDK>"
+  ]
+}

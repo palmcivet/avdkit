@@ -18,12 +18,21 @@ const RELEVANT_ENVIRONMENT: &[&str] = &[
     "PATH",
     "HOME",
     "XDG_DATA_HOME",
+    "JAVA_HOME",
     "ANDROID_SDK_ROOT",
     "ANDROID_HOME",
     "ANDROID_USER_HOME",
     "ANDROID_AVD_HOME",
     "SHELL",
 ];
+
+const MIN_CMDLINE_TOOLS_JAVA_MAJOR: u32 = 17;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JavaAvailability {
+    Available,
+    Unavailable { message: String },
+}
 
 #[derive(Debug)]
 struct SdkSelection {
@@ -60,9 +69,11 @@ pub async fn probe_with_options(
     };
     let (login_environment, mut diagnostics) =
         read_login_shell_environment(&runner, &process_environment).await;
-    let (merged_environment, values, merge_diagnostics) =
+    let (merged_environment, mut values, merge_diagnostics) =
         merge_environment(&process_environment, &login_environment);
     diagnostics.extend(merge_diagnostics);
+    let java_availability =
+        probe_java(&runner, &merged_environment, &mut values, &mut diagnostics).await;
 
     let description_environment = merged_environment.clone();
     let mut description = tokio::task::spawn_blocking(move || {
@@ -173,7 +184,8 @@ pub async fn probe_with_options(
         )
     });
     let (scan, incomplete_plans) = tokio::task::spawn_blocking(move || {
-        let mut scan = scan_sdk(&sdk_root, &tool_names, host_platform);
+        let mut scan =
+            scan_sdk_with_java(&sdk_root, &tool_names, host_platform, &java_availability);
         let incomplete_plans = scan_incomplete_plans(&data_root, &mut scan.diagnostics);
         (scan, incomplete_plans)
     })
@@ -295,7 +307,7 @@ fn merge_environment(
                 source: ValueSource::LoginShell,
             });
         }
-        if name.starts_with("ANDROID_")
+        if (name.starts_with("ANDROID_") || *name == "JAVA_HOME")
             && process.get(*name).is_some()
             && login.get(*name).is_some()
             && process.get(*name) != login.get(*name)
@@ -405,6 +417,216 @@ fn locate_in_path(name: &str, path: Option<&str>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+async fn probe_java(
+    runner: &Runner,
+    merged_environment: &BTreeMap<String, String>,
+    values: &mut Vec<EnvironmentValue>,
+    diagnostics: &mut Vec<EnvironmentDiagnostic>,
+) -> JavaAvailability {
+    let java_exe = platform::java_executable_name();
+    if let Some(configured_home) = merged_environment.get("JAVA_HOME") {
+        let source = value_source(values, "JAVA_HOME");
+        let java_bin = Path::new(configured_home).join("bin").join(java_exe);
+        if !java_bin.is_file() {
+            values.retain(|entry| entry.name != "JAVA_HOME");
+            let message = format!(
+                "JAVA_HOME ({configured_home}) does not contain a valid {java_exe} executable"
+            );
+            diagnostics.push(EnvironmentDiagnostic {
+                code: EnvironmentDiagnosticCode::ProbeFailed,
+                message: message.clone(),
+                values: vec![EnvironmentValue {
+                    name: "JAVA_HOME".into(),
+                    value: configured_home.clone(),
+                    source,
+                }],
+            });
+            return JavaAvailability::Unavailable { message };
+        }
+        return match run_java_probe(runner, &java_bin, merged_environment).await {
+            Ok((major, version_text, _)) if major >= MIN_CMDLINE_TOOLS_JAVA_MAJOR => {
+                let _ = version_text;
+                JavaAvailability::Available
+            }
+            Ok((_, version_text, _)) => {
+                values.retain(|entry| entry.name != "JAVA_HOME");
+                let message = format!(
+                    "cmdline-tools requires Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later, but JAVA_HOME has Java {version_text}"
+                );
+                diagnostics.push(EnvironmentDiagnostic {
+                    code: EnvironmentDiagnosticCode::ProbeFailed,
+                    message: message.clone(),
+                    values: vec![EnvironmentValue {
+                        name: "JAVA_HOME".into(),
+                        value: configured_home.clone(),
+                        source,
+                    }],
+                });
+                JavaAvailability::Unavailable { message }
+            }
+            Err(reason) => {
+                values.retain(|entry| entry.name != "JAVA_HOME");
+                let message = format!("JAVA_HOME ({configured_home}) probe failed: {reason}");
+                diagnostics.push(EnvironmentDiagnostic {
+                    code: EnvironmentDiagnosticCode::ProbeFailed,
+                    message: message.clone(),
+                    values: vec![EnvironmentValue {
+                        name: "JAVA_HOME".into(),
+                        value: configured_home.clone(),
+                        source,
+                    }],
+                });
+                JavaAvailability::Unavailable { message }
+            }
+        };
+    }
+
+    let Some(java_bin) =
+        locate_in_path(java_exe, merged_environment.get("PATH").map(String::as_str))
+    else {
+        return JavaAvailability::Unavailable {
+            message: format!(
+                "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{java_exe}` on PATH) was not found"
+            ),
+        };
+    };
+
+    match run_java_probe(runner, &java_bin, merged_environment).await {
+        Ok((major, _, reported_home)) if major >= MIN_CMDLINE_TOOLS_JAVA_MAJOR => {
+            if let Some(resolved_home) = reported_home.or_else(|| {
+                java_bin
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            }) {
+                values.push(EnvironmentValue {
+                    name: "JAVA_HOME".into(),
+                    value: resolved_home.to_string_lossy().into_owned(),
+                    source: ValueSource::PlatformDefault,
+                });
+            }
+            JavaAvailability::Available
+        }
+        Ok((_, version_text, _)) => JavaAvailability::Unavailable {
+            message: format!(
+                "cmdline-tools requires Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later, but found Java {version_text}"
+            ),
+        },
+        Err(_) => JavaAvailability::Unavailable {
+            message: format!(
+                "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{java_exe}` on PATH) is not available"
+            ),
+        },
+    }
+}
+
+async fn run_java_probe(
+    runner: &Runner,
+    java_bin: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<(u32, String, Option<PathBuf>), String> {
+    let output = runner
+        .run(CommandSpec {
+            program: java_bin.to_path_buf(),
+            args: vec!["-XshowSettings:properties".into(), "-version".into()],
+            environment: environment.clone(),
+            ..CommandSpec::default()
+        })
+        .await
+        .map_err(|error| error.message)?;
+    parse_java_probe(&output)
+}
+
+fn parse_java_probe(output: &process::Output) -> Result<(u32, String, Option<PathBuf>), String> {
+    if output.status != Some(0) {
+        return Err("java exited with a non-zero status".into());
+    }
+    let mut java_home = None;
+    let mut spec_version = None;
+    let mut full_version = None;
+    let mut banner_version = None;
+
+    for line in output.stderr.lines().chain(output.stdout.lines()) {
+        let trimmed = line.trim();
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "java.home" if !value.is_empty() => {
+                    java_home = Some(PathBuf::from(value));
+                }
+                "java.specification.version" if !value.is_empty() => {
+                    spec_version = Some(value.to_owned());
+                }
+                "java.version" if !value.is_empty() => {
+                    full_version = Some(value.to_owned());
+                }
+                _ => {}
+            }
+        } else if banner_version.is_none() && trimmed.contains("version \"") {
+            if let Some(after) = trimmed.split_once("version \"").map(|(_, after)| after) {
+                if let Some((ver, _)) = after.split_once('"') {
+                    banner_version = Some(ver.to_owned());
+                }
+            }
+        }
+    }
+
+    let version_text = full_version
+        .or(spec_version.clone())
+        .or(banner_version)
+        .ok_or_else(|| "could not parse Java version".to_owned())?;
+    let major = spec_version
+        .as_deref()
+        .and_then(parse_java_major)
+        .or_else(|| parse_java_major(&version_text))
+        .ok_or_else(|| format!("invalid Java version {version_text}"))?;
+    Ok((major, version_text, java_home))
+}
+
+fn parse_java_major(version: &str) -> Option<u32> {
+    let trimmed = version.trim();
+    let major_token = if let Some(rest) = trimmed.strip_prefix("1.") {
+        rest.split(['.', '_', '-', '+']).next()?
+    } else {
+        trimmed.split(['.', '_', '-', '+']).next()?
+    };
+    major_token.parse::<u32>().ok()
+}
+
+fn java_availability_from_snapshot(snapshot: &EnvironmentSnapshot) -> JavaAvailability {
+    if snapshot
+        .environment
+        .iter()
+        .any(|entry| entry.name == "JAVA_HOME")
+    {
+        return JavaAvailability::Available;
+    }
+    for name in [
+        &snapshot.tool_names.sdkmanager,
+        &snapshot.tool_names.avdmanager,
+    ] {
+        if let Some(tool) = snapshot.tools.iter().find(|tool| &tool.name == name) {
+            if tool.state == ToolState::Available {
+                return JavaAvailability::Available;
+            }
+            if let Some(reason) = tool.reasons.iter().find(|reason| {
+                reason.message.contains("Java") || reason.message.contains("JAVA_HOME")
+            }) {
+                return JavaAvailability::Unavailable {
+                    message: reason.message.clone(),
+                };
+            }
+        }
+    }
+    JavaAvailability::Unavailable {
+        message: format!(
+            "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{}` on PATH) is not available",
+            platform::java_executable_name()
+        ),
+    }
+}
+
 fn unavailable_android_tool(
     path: PathBuf,
     error: Error,
@@ -490,10 +712,12 @@ fn missing_tool(
 
 /// Rescans SDK tools and installed packages on disk without spawning subprocesses.
 pub fn refresh_sdk_state(snapshot: &mut EnvironmentSnapshot) {
-    let scan = scan_sdk(
+    let java_availability = java_availability_from_snapshot(snapshot);
+    let scan = scan_sdk_with_java(
         &snapshot.paths.sdk_root,
         &snapshot.tool_names,
         snapshot.host.platform,
+        &java_availability,
     );
     snapshot
         .tools
@@ -513,7 +737,17 @@ pub fn has_installed_package_on_disk(sdk_root: &Path, package_id: &PackageId) ->
         .is_some_and(|package| package.installed && &package.id == package_id)
 }
 
+#[cfg(test)]
 fn scan_sdk(sdk_root: &Path, names: &model::ToolNames, host_platform: Platform) -> SdkScan {
+    scan_sdk_with_java(sdk_root, names, host_platform, &JavaAvailability::Available)
+}
+
+fn scan_sdk_with_java(
+    sdk_root: &Path,
+    names: &model::ToolNames,
+    host_platform: Platform,
+    java: &JavaAvailability,
+) -> SdkScan {
     let mut scan = SdkScan::default();
     let emulator_package = read_package(
         &sdk_root.join("emulator/source.properties"),
@@ -558,7 +792,7 @@ fn scan_sdk(sdk_root: &Path, names: &model::ToolNames, host_platform: Platform) 
         scan.tools.push(candidate.map_or_else(
             || missing_tool(name.clone(), host_platform, sdk_root, names),
             |(path, package)| {
-                sdk_tool(
+                let mut status = sdk_tool(
                     name.clone(),
                     path,
                     Some(package),
@@ -566,7 +800,18 @@ fn scan_sdk(sdk_root: &Path, names: &model::ToolNames, host_platform: Platform) 
                     sdk_root,
                     names,
                     &mut scan.diagnostics,
-                )
+                );
+                if status.state == ToolState::Available {
+                    if let JavaAvailability::Unavailable { message } = java {
+                        status.state = ToolState::Unavailable;
+                        status.reasons = vec![Reason::with_remedies(
+                            ReasonCode::ToolNotReady,
+                            message.clone(),
+                            crate::java_remedies(host_platform),
+                        )];
+                    }
+                }
+                status
             },
         ));
     }
@@ -1084,6 +1329,63 @@ mod tests {
             .iter()
             .any(|package| package.id.kind == PackageKind::SystemImage));
 
+        let scan_without_java = scan_sdk_with_java(
+            &root,
+            &model::ToolNames {
+                android: "android".into(),
+                adb: "adb".into(),
+                emulator: "emulator".into(),
+                sdkmanager: "sdkmanager".into(),
+                avdmanager: "avdmanager".into(),
+            },
+            Platform::MacOs,
+            &JavaAvailability::Unavailable {
+                message: "Java 17 or later was not found".into(),
+            },
+        );
+        for name in ["emulator", "adb"] {
+            assert_eq!(
+                scan_without_java
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .unwrap()
+                    .state,
+                ToolState::Available
+            );
+        }
+        for name in ["sdkmanager", "avdmanager"] {
+            let status = scan_without_java
+                .tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap();
+            assert_eq!(status.state, ToolState::Unavailable);
+            assert_eq!(status.reasons[0].code, ReasonCode::ToolNotReady);
+            assert!(!status.reasons[0].remedies.is_empty());
+        }
+
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_java_properties_and_version_banners() {
+        let jdk17 = process::Output {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: "Property settings:\n    java.home = /opt/java/openjdk\n    java.specification.version = 17\n    java.version = 17.0.16\n\nopenjdk version \"17.0.16\" 2025-07-15\n".into(),
+        };
+        let (major, version, home) = parse_java_probe(&jdk17).unwrap();
+        assert_eq!(major, 17);
+        assert_eq!(version, "17.0.16");
+        assert_eq!(home, Some(PathBuf::from("/opt/java/openjdk")));
+
+        let jdk8 = process::Output {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: "java version \"1.8.0_392\"\n".into(),
+        };
+        let (major8, _, _) = parse_java_probe(&jdk8).unwrap();
+        assert_eq!(major8, 8);
     }
 }

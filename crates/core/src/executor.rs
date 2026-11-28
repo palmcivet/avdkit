@@ -11,10 +11,10 @@ use std::{
 };
 
 use model::{
-    AvdId, CompensationResult, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft,
-    EnvironmentSnapshot, Error, ErrorCode, Event, IncompletePlan, MoveDeviceDraft, OperationResult,
-    PackageId, PackageKind, PlanIntent, PlanKind, PlanStep, Policy, Reason, ReasonCode,
-    PRODUCT_NAME,
+    AvdId, CapabilityId, CapabilityState, CompensationResult, CreateDeviceDraft,
+    DuplicateDeviceDraft, EditDeviceDraft, EnvironmentSnapshot, Error, ErrorCode, Event,
+    ImplementationId, IncompletePlan, MoveDeviceDraft, OperationResult, PackageId, PackageKind,
+    PlanIntent, PlanKind, PlanStep, Policy, Reason, ReasonCode, ToolPreference, PRODUCT_NAME,
 };
 use process::CancellationToken;
 use tokio::sync::mpsc;
@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT, PACKAGE_TIMEOUT},
     operation::{check_cancelled, emit_output, failed_step as failed, finish_step, start_step},
+    routing::Router,
     runtime::ADB_QUERY_TIMEOUT,
 };
 
@@ -37,6 +38,7 @@ pub(crate) struct CustomStepContext {
 #[derive(Clone)]
 pub(crate) struct ExecutionOptions {
     pub(crate) policy: Policy,
+    pub(crate) tool_preference: ToolPreference,
     pub(crate) command_timeout: Duration,
     pub(crate) adb_query_timeout: Duration,
     pub(crate) package_timeout: Duration,
@@ -47,10 +49,50 @@ impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
             policy: Policy::default(),
+            tool_preference: ToolPreference::default(),
             command_timeout: COMMAND_TIMEOUT,
             adb_query_timeout: ADB_QUERY_TIMEOUT,
             package_timeout: PACKAGE_TIMEOUT,
             backup_dir: None,
+        }
+    }
+}
+
+fn select_avd_tool(
+    snapshot: &EnvironmentSnapshot,
+    policy: &Policy,
+    preference: &ToolPreference,
+    capability: CapabilityId,
+) -> bool {
+    let matrix = Router::with_config(policy, preference).matrix(snapshot);
+    let selected_impl = matrix
+        .capability(capability)
+        .and_then(|cap| match &cap.state {
+            CapabilityState::Available { implementation } => {
+                ImplementationId::from_name(implementation)
+            }
+            CapabilityState::Unavailable { .. } => None,
+        });
+    match selected_impl {
+        Some(ImplementationId::AvdManager) => true,
+        Some(ImplementationId::AndroidCli) => false,
+        _ => {
+            for preferred in &preference.entries {
+                match ImplementationId::from_name(preferred) {
+                    Some(ImplementationId::AvdManager)
+                        if tool_path(snapshot, &snapshot.tool_names.avdmanager).is_ok() =>
+                    {
+                        return true;
+                    }
+                    Some(ImplementationId::AndroidCli)
+                        if tool_path(snapshot, &snapshot.tool_names.android).is_ok() =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            tool_path(snapshot, &snapshot.tool_names.avdmanager).is_ok()
         }
     }
 }
@@ -405,7 +447,15 @@ async fn execute_delete_with_backend(
 ) -> Result<OperationResult, Error> {
     let _process_lock = ProcessWriteLock::acquire(vec![id.to_string()])?;
     check_cancelled(&cancellation)?;
-    require_android_cli_avd_layout(&snapshot)?;
+    let use_avdmanager = select_avd_tool(
+        &snapshot,
+        &options.policy,
+        &options.tool_preference,
+        CapabilityId::DevicesDelete,
+    );
+    if !use_avdmanager {
+        require_android_cli_avd_layout(&snapshot)?;
+    }
     let existing_directory = blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
@@ -431,30 +481,46 @@ async fn execute_delete_with_backend(
     check_cancelled(&cancellation)?;
 
     start_step(&events, "delete", "delete the Android virtual device");
-    let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
-    let output = backend
-        .execute(
-            drivers::Invocation::android(
-                android,
-                &snapshot.paths.sdk_root,
-                options.policy.android_cli_metrics,
-                [
-                    "emulator".into(),
-                    "remove".into(),
-                    "--force".into(),
-                    id.as_str().into(),
-                ],
-            )
-            .with_environment(&environment),
-            &cancellation,
-            options.command_timeout,
+    let environment = drivers::ToolEnvironment::from(&snapshot);
+    let invocation = if use_avdmanager {
+        let avdmanager = tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
+        drivers::Invocation::avdmanager(
+            avdmanager,
+            [
+                "delete".into(),
+                "avd".into(),
+                "-n".into(),
+                id.as_str().into(),
+            ],
         )
+        .with_environment(&environment)
+    } else {
+        let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
+        drivers::Invocation::android(
+            android,
+            &snapshot.paths.sdk_root,
+            options.policy.android_cli_metrics,
+            [
+                "emulator".into(),
+                "remove".into(),
+                "--force".into(),
+                id.as_str().into(),
+            ],
+        )
+        .with_environment(&environment)
+    };
+    let output = backend
+        .execute(invocation, &cancellation, options.command_timeout)
         .await
         .map_err(|error| failed(error, "delete"))?;
     emit_output(&events, &output);
-    drivers::android::require_success(&output, "Android CLI failed to delete the AVD")
-        .map_err(|error| failed(error, "delete"))?;
+    if use_avdmanager {
+        drivers::avdmanager::require_success(&output, "avdmanager failed to delete the AVD")
+            .map_err(|error| failed(error, "delete"))?;
+    } else {
+        drivers::android::require_success(&output, "Android CLI failed to delete the AVD")
+            .map_err(|error| failed(error, "delete"))?;
+    }
 
     let remains = blocking({
         let root = snapshot.paths.avd_root.clone();
@@ -527,13 +593,20 @@ async fn execute_create_with_context(
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
     require_file_operations(&options.policy, "plan execution")?;
-    let keys = lock_keys(&draft);
+    let use_avdmanager = select_avd_tool(
+        &snapshot,
+        &options.policy,
+        &options.tool_preference,
+        CapabilityId::DevicesPlanCreate,
+    );
+    let keys = lock_keys_for_create(&draft, use_avdmanager);
     let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
     let missing_packages = preflight(
         backend.as_ref(),
         &draft,
         &snapshot,
         &options.policy,
+        use_avdmanager,
         options.adb_query_timeout,
         &cancellation,
     )
@@ -548,9 +621,9 @@ async fn execute_create_with_context(
     blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
-        let source = draft.profile.clone();
+        let source = (!use_avdmanager).then(|| draft.profile.clone());
         let target = draft.id.clone();
-        move || check_name_conflicts(&root, &user_root, &source, &target)
+        move || check_name_conflicts(&root, &user_root, source.as_ref(), &target)
     })
     .await?;
 
@@ -568,19 +641,41 @@ async fn execute_create_with_context(
     )
     .await?;
 
-    let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
-    let invocation = drivers::Invocation::android(
-        android,
-        &snapshot.paths.sdk_root,
-        options.policy.android_cli_metrics,
-        [
-            "emulator".into(),
-            "create".into(),
-            draft.profile.as_str().into(),
-        ],
-    )
-    .with_environment(&environment);
+    let environment = drivers::ToolEnvironment::from(&snapshot);
+    let invocation = if use_avdmanager {
+        let avdmanager = tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
+        let target_dir = snapshot.paths.avd_root.join(format!("{}.avd", draft.id));
+        drivers::Invocation::avdmanager(
+            avdmanager,
+            [
+                "create".into(),
+                "avd".into(),
+                "-n".into(),
+                draft.id.as_str().into(),
+                "-k".into(),
+                draft.image.render_semicolon(),
+                "-d".into(),
+                draft.profile.as_str().into(),
+                "-p".into(),
+                target_dir.to_string_lossy().into_owned(),
+            ],
+        )
+        .with_environment(&environment)
+        .with_stdin("no\n")
+    } else {
+        let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
+        drivers::Invocation::android(
+            android,
+            &snapshot.paths.sdk_root,
+            options.policy.android_cli_metrics,
+            [
+                "emulator".into(),
+                "create".into(),
+                draft.profile.as_str().into(),
+            ],
+        )
+        .with_environment(&environment)
+    };
 
     let mut created = false;
     let mut implicitly_installed = Vec::new();
@@ -592,6 +687,7 @@ async fn execute_create_with_context(
                 missing_package,
                 &snapshot,
                 &options.policy,
+                &options.tool_preference,
                 options.package_timeout,
                 &events,
                 &cancellation,
@@ -612,8 +708,13 @@ async fn execute_create_with_context(
             }
         };
         emit_output(&events, &output);
-        drivers::android::require_success(&output, "Android CLI failed to create an AVD")
-            .map_err(|error| failed(error, "create"))?;
+        if use_avdmanager {
+            drivers::avdmanager::require_success(&output, "avdmanager failed to create an AVD")
+                .map_err(|error| failed(error, "create"))?;
+        } else {
+            drivers::android::require_success(&output, "Android CLI failed to create an AVD")
+                .map_err(|error| failed(error, "create"))?;
+        }
         created = true;
         journal.record_step("create").await?;
         finish_step(&events, "create", "temporary profile created");
@@ -623,7 +724,11 @@ async fn execute_create_with_context(
         let created_transaction = blocking({
             let root = snapshot.paths.avd_root.clone();
             let user_root = snapshot.paths.user_root.clone();
-            let source = model::AvdId::new(draft.profile.as_str()).map_err(Error::from)?;
+            let source = if use_avdmanager {
+                draft.id.clone()
+            } else {
+                model::AvdId::new(draft.profile.as_str()).map_err(Error::from)?
+            };
             let target = draft.id.clone();
             move || avdfs::CreateTransaction::begin(root, user_root, backup_root, source, target)
         })
@@ -721,6 +826,7 @@ async fn execute_create_with_context(
                     &transaction,
                     &snapshot.paths.avd_root,
                     &draft,
+                    use_avdmanager,
                     &mut error,
                 )
                 .await;
@@ -1579,12 +1685,17 @@ async fn preflight(
     draft: &CreateDeviceDraft,
     snapshot: &EnvironmentSnapshot,
     policy: &Policy,
+    use_avdmanager: bool,
     adb_query_timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<PackageId>, Error> {
     validate_image(&draft.image)?;
-    require_android_cli_avd_layout(snapshot)?;
-    tool_path(snapshot, &snapshot.tool_names.android)?;
+    if use_avdmanager {
+        tool_path(snapshot, &snapshot.tool_names.avdmanager)?;
+    } else {
+        require_android_cli_avd_layout(snapshot)?;
+        tool_path(snapshot, &snapshot.tool_names.android)?;
+    }
     tool_path(snapshot, &snapshot.tool_names.emulator)?;
     tool_path(snapshot, &snapshot.tool_names.adb)?;
 
@@ -1654,9 +1765,9 @@ async fn preflight(
     blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
-        let source = draft.profile.clone();
+        let source = (!use_avdmanager).then(|| draft.profile.clone());
         let target = draft.id.clone();
-        move || check_name_conflicts(&root, &user_root, &source, &target)
+        move || check_name_conflicts(&root, &user_root, source.as_ref(), &target)
     })
     .await?;
 
@@ -1760,6 +1871,7 @@ async fn compensate(
     transaction: &Arc<Mutex<Option<avdfs::CreateTransaction>>>,
     avd_root: &Path,
     draft: &CreateDeviceDraft,
+    use_avdmanager: bool,
     error: &mut Error,
 ) {
     let description = "remove the newly created AVD and restore file backups";
@@ -1772,7 +1884,11 @@ async fn compensate(
     } else {
         blocking({
             let root = avd_root.to_path_buf();
-            let source = model::AvdId::new(draft.profile.as_str()).map_err(Error::from);
+            let source = if use_avdmanager {
+                Ok(draft.id.clone())
+            } else {
+                model::AvdId::new(draft.profile.as_str()).map_err(Error::from)
+            };
             move || source.and_then(|id| avdfs::remove_created_artifacts(&root, &id))
         })
         .await
@@ -1796,18 +1912,24 @@ async fn compensate(
 fn check_name_conflicts(
     root: &Path,
     user_root: &Path,
-    profile: &model::ProfileId,
+    profile: Option<&model::ProfileId>,
     target: &model::AvdId,
 ) -> Result<(), Error> {
     let store = avdfs::AvdStore::new(root, user_root);
-    let profile_id = model::AvdId::new(profile.as_str()).map_err(Error::from)?;
-    for id in [&profile_id, target] {
-        if store.contains_paths(id)? {
+    if let Some(profile) = profile {
+        let profile_id = model::AvdId::new(profile.as_str()).map_err(Error::from)?;
+        if store.contains_paths(&profile_id)? {
             return Err(Error::new(
                 ErrorCode::NameConflict,
-                format!("Android virtual device {id} already exists"),
+                format!("Android virtual device {profile_id} already exists"),
             ));
         }
+    }
+    if store.contains_paths(target)? {
+        return Err(Error::new(
+            ErrorCode::NameConflict,
+            format!("Android virtual device {target} already exists"),
+        ));
     }
     Ok(())
 }
@@ -1922,6 +2044,14 @@ fn lock_keys(draft: &CreateDeviceDraft) -> Vec<String> {
     keys.sort();
     keys.dedup();
     keys
+}
+
+fn lock_keys_for_create(draft: &CreateDeviceDraft, use_avdmanager: bool) -> Vec<String> {
+    if use_avdmanager {
+        vec![draft.id.to_string()]
+    } else {
+        lock_keys(draft)
+    }
 }
 
 pub(crate) struct ProcessWriteLock {
@@ -2146,6 +2276,58 @@ mod tests {
                         Ok(process::Output {
                             status: Some(0),
                             stdout: "created\n".into(),
+                            stderr: String::new(),
+                        })
+                    }
+                    drivers::Tool::AvdManager => {
+                        assert_eq!(
+                            invocation.environment.get("JAVA_HOME").map(String::as_str),
+                            Some("/opt/java/openjdk")
+                        );
+                        let root = PathBuf::from(&invocation.environment["ANDROID_AVD_HOME"]);
+                        if invocation.args.first().map(String::as_str) == Some("delete") {
+                            let id = model::AvdId::new(invocation.args.last().unwrap()).unwrap();
+                            avdfs::remove_created_artifacts(&root, &id).unwrap();
+                            return Ok(process::Output {
+                                status: Some(0),
+                                stdout: format!("\nAVD '{id}' deleted."),
+                                stderr: String::new(),
+                            });
+                        }
+                        let name = invocation
+                            .args
+                            .windows(2)
+                            .find_map(|pair| (pair[0] == "-n").then(|| pair[1].as_str()))
+                            .unwrap();
+                        let profile = invocation
+                            .args
+                            .windows(2)
+                            .find_map(|pair| (pair[0] == "-d").then(|| pair[1].as_str()))
+                            .unwrap();
+                        let directory = invocation
+                            .args
+                            .windows(2)
+                            .find_map(|pair| (pair[0] == "-p").then(|| PathBuf::from(&pair[1])))
+                            .unwrap();
+                        fs::create_dir_all(&directory).unwrap();
+                        fs::write(
+                            root.join(format!("{name}.ini")),
+                            format!(
+                                "avd.ini.encoding=UTF-8\npath={}\ntarget=android-36\n",
+                                directory.display()
+                            ),
+                        )
+                        .unwrap();
+                        if !self.malformed_create {
+                            fs::write(
+                                directory.join("config.ini"),
+                                format!("avd.id=<build>\nhw.device.name={profile}\nunknown=a=b\n"),
+                            )
+                            .unwrap();
+                        }
+                        Ok(process::Output {
+                            status: Some(0),
+                            stdout: "Auto-selecting single ABI arm64-v8a\n".into(),
                             stderr: String::new(),
                         })
                     }
@@ -2975,6 +3157,104 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(recover_err.code, ErrorCode::PreconditionFailed);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn avdmanager_creates_and_deletes_directly_in_separate_avd_home_without_profile_conflict()
+    {
+        let root = temp_root("avdmanager-create");
+        let create_draft = draft("direct");
+        let mut snapshot = snapshot(&root, &create_draft.image);
+        snapshot.paths.avd_root = root.join("separate-avd-home");
+        snapshot.environment.push(model::EnvironmentValue {
+            name: "JAVA_HOME".into(),
+            value: "/opt/java/openjdk".into(),
+            source: ValueSource::ProcessEnvironment,
+        });
+        snapshot.tools.push(ToolStatus {
+            name: "avdmanager".into(),
+            path: Some(PathBuf::from("/sdk/cmdline-tools/23.0/bin/avdmanager")),
+            version: Field::Unavailable,
+            state: ToolState::Available,
+            source: Some(ToolSource::SdkPackage),
+            package: None,
+            reasons: Vec::new(),
+            diagnostic: None,
+        });
+
+        // Pre-populate an AVD whose ID equals draft.profile to verify avdmanager does not collide with it
+        let existing_profile_dir = snapshot
+            .paths
+            .avd_root
+            .join(format!("{}.avd", create_draft.profile));
+        fs::create_dir_all(&existing_profile_dir).unwrap();
+        fs::write(
+            snapshot
+                .paths
+                .avd_root
+                .join(format!("{}.ini", create_draft.profile)),
+            format!(
+                "path={}\ntarget=android-36\n",
+                existing_profile_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::write(existing_profile_dir.join("config.ini"), "AvdId=existing\n").unwrap();
+
+        let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+            malformed_create: false,
+        });
+        let (events, _rx) = mpsc::unbounded_channel();
+        let created = execute_create_with_backend(
+            "op-avdmanager-create".into(),
+            create_draft.clone(),
+            snapshot.clone(),
+            AndroidCliMetrics::Inherit,
+            events,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created,
+            OperationResult::PlanCompleted {
+                plan_id: format!("create:{}", create_draft.id)
+            }
+        );
+
+        let store = avdfs::AvdStore::new(&snapshot.paths.avd_root, &snapshot.paths.user_root);
+        let metadata = store.get(&create_draft.id).unwrap();
+        assert_eq!(
+            metadata.directory,
+            snapshot
+                .paths
+                .avd_root
+                .join(format!("{}.avd", create_draft.id))
+        );
+        // Existing profile-named AVD remains intact
+        assert!(existing_profile_dir.join("config.ini").is_file());
+
+        let (events, _rx) = mpsc::unbounded_channel();
+        let deleted = execute_delete_with_backend(
+            create_draft.id.clone(),
+            snapshot.clone(),
+            ExecutionOptions::default(),
+            events,
+            CancellationToken::new(),
+            backend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            deleted,
+            OperationResult::DeviceDeleted {
+                id: create_draft.id.clone()
+            }
+        );
+        assert!(!store.contains_paths(&create_draft.id).unwrap());
 
         fs::remove_dir_all(root).unwrap();
     }

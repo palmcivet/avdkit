@@ -2,14 +2,16 @@
 
 pub mod adb;
 pub mod android;
+pub mod avdmanager;
 pub mod emulator;
 #[cfg(test)]
 mod fixture;
 mod output;
+pub mod sdkmanager;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use model::{AndroidCliMetrics, Error, PlatformPaths};
+use model::{AndroidCliMetrics, EnvironmentSnapshot, Error, PlatformPaths};
 use process::{CancellationToken, CommandSpec, Output, Runner};
 
 pub use output::NormalizedOutput;
@@ -29,6 +31,7 @@ pub struct Invocation {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub environment: BTreeMap<String, String>,
+    pub stdin: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +49,22 @@ impl From<&PlatformPaths> for ToolEnvironment {
             user_root: paths.user_root.clone(),
             avd_root: paths.avd_root.clone(),
             java_home: None,
+        }
+    }
+}
+
+impl From<&EnvironmentSnapshot> for ToolEnvironment {
+    fn from(snapshot: &EnvironmentSnapshot) -> Self {
+        let java_home = snapshot
+            .environment
+            .iter()
+            .find(|entry| entry.name == "JAVA_HOME")
+            .map(|entry| PathBuf::from(&entry.value));
+        Self {
+            sdk_root: snapshot.paths.sdk_root.clone(),
+            user_root: snapshot.paths.user_root.clone(),
+            avd_root: snapshot.paths.avd_root.clone(),
+            java_home,
         }
     }
 }
@@ -92,6 +111,7 @@ impl Invocation {
             executable,
             args: command_args,
             environment: BTreeMap::new(),
+            stdin: None,
         }
     }
 
@@ -111,6 +131,33 @@ impl Invocation {
             executable,
             args: command_args,
             environment: BTreeMap::new(),
+            stdin: None,
+        }
+    }
+
+    pub fn sdkmanager(
+        executable: PathBuf,
+        sdk_root: &std::path::Path,
+        args: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut command_args = vec![format!("--sdk_root={}", sdk_root.to_string_lossy())];
+        command_args.extend(args);
+        Self {
+            tool: Tool::SdkManager,
+            executable,
+            args: command_args,
+            environment: BTreeMap::new(),
+            stdin: None,
+        }
+    }
+
+    pub fn avdmanager(executable: PathBuf, args: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            tool: Tool::AvdManager,
+            executable,
+            args: args.into_iter().collect(),
+            environment: BTreeMap::new(),
+            stdin: None,
         }
     }
 
@@ -120,6 +167,7 @@ impl Invocation {
             executable,
             args: args.into_iter().collect(),
             environment: BTreeMap::new(),
+            stdin: None,
         }
     }
 
@@ -129,6 +177,7 @@ impl Invocation {
             executable,
             args: args.into_iter().collect(),
             environment: BTreeMap::new(),
+            stdin: None,
         }
     }
 
@@ -142,11 +191,17 @@ impl Invocation {
         self
     }
 
+    pub fn with_stdin(mut self, stdin: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(stdin.into());
+        self
+    }
+
     pub fn command(self) -> CommandSpec {
         CommandSpec {
             program: self.executable,
             args: self.args,
             environment: self.environment,
+            stdin: self.stdin,
             ..CommandSpec::default()
         }
     }

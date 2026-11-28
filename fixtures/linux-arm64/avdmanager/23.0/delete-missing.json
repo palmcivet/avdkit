@@ -1,0 +1,10 @@
+{
+  "command": ["avdmanager", "delete", "avd", "-n", "avdkit_test_fixture"],
+  "status": 1,
+  "stdout": "",
+  "stderr": "Error: There is no Android Virtual Device named 'avdkit_test_fixture'.\nnull\n",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "AVD identifier replaced with avdkit_test_fixture"
+  ]
+}

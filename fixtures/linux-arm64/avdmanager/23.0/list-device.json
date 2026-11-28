@@ -1,0 +1,10 @@
+{
+  "command": ["avdmanager", "list", "device"],
+  "status": 0,
+  "stdout": "Available devices definitions:\nid: 0 or \"ai_glasses_displayless\"\n    Name: Audio Glasses\n    OEM : Google\n    Tag : ai-glasses\n---------\nid: 1 or \"automotive_1024p_landscape\"\n    Name: Automotive (1024p landscape)\n    OEM : Google\n    Tag : android-automotive-playstore\n---------\nid: 12 or \"Galaxy Nexus\"\n    Name: Galaxy Nexus\n    OEM : Google\n---------\nid: 13 or \"desktop_large\"\n    Name: Large Desktop\n    OEM : Google\n    Tag : android-desktop\n---------\nid: 15 or \"medium_phone\"\n    Name: Medium Phone\n    OEM : Generic\n---------\nid: 16 or \"medium_tablet\"\n    Name: Medium Tablet\n    OEM : Generic\n---------\nid: 53 or \"pixel_9\"\n    Name: Pixel 9\n    OEM : Google\n---------\nid: 69 or \"wearos_large_round\"\n    Name: Wear OS Large Round\n    OEM : Google\n    Tag : android-wear\n",
+  "stderr": "",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "device catalog trimmed to representative form factors"
+  ]
+}

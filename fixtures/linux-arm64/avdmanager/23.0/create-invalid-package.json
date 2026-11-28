@@ -1,0 +1,12 @@
+{
+  "command": ["avdmanager", "create", "avd", "-n", "avdkit_test_fixture", "-k", "<MISSING_PACKAGE>", "-d", "medium_phone", "-p", "<AVD_HOME>/avdkit_test_fixture.avd"],
+  "status": 1,
+  "stdout": "Loading local repository...                                                     \r[=========                              ] 25% Loading local repository...       \r",
+  "stderr": "Error: Package path is not valid. Valid system image paths are:\nsystem-images;android-36;google_apis;arm64-v8a\nnull\n",
+  "captured_at": "2026-11-28",
+  "redactions": [
+    "AVD directory replaced with <AVD_HOME>",
+    "AVD identifier replaced with avdkit_test_fixture",
+    "package path replaced with <MISSING_PACKAGE>"
+  ]
+}

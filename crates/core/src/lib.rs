@@ -123,10 +123,14 @@ impl Kit {
     /// Lists SDK packages available for installation in the remote repository.
     pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::PackagesListAvailable)?;
-        debug_assert_eq!(implementation, Implementation::AndroidCli.as_str());
+        debug_assert!(
+            implementation == Implementation::AndroidCli.as_str()
+                || implementation == Implementation::SdkManager.as_str()
+        );
         packages::list_available(
             &snapshot,
-            self.config.policy.android_cli_metrics,
+            &self.config.policy,
+            &self.config.tool_preference,
             self.command_timeout(),
             &filter,
         )
@@ -143,6 +147,7 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
+        let preference = self.config.tool_preference.clone();
         let package_timeout = self.package_timeout();
         let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -151,6 +156,7 @@ impl Kit {
                     package,
                     snapshot,
                     policy,
+                    preference,
                     package_timeout,
                     events,
                     cancellation,
@@ -172,6 +178,7 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
+        let preference = self.config.tool_preference.clone();
         let package_timeout = self.package_timeout();
         let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -180,6 +187,7 @@ impl Kit {
                     package,
                     snapshot,
                     policy,
+                    preference,
                     package_timeout,
                     events,
                     cancellation,
@@ -203,6 +211,7 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
+        let preference = self.config.tool_preference.clone();
         let package_timeout = self.package_timeout();
         let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -211,6 +220,7 @@ impl Kit {
                     package,
                     snapshot,
                     policy,
+                    preference,
                     package_timeout,
                     events,
                     cancellation,
@@ -249,12 +259,23 @@ impl Kit {
         .map_err(blocking_task_error)?
     }
 
-    /// Queries the Android CLI for its preset device profiles.
+    /// Queries the selected tool (`avdmanager` or Android CLI) for available device profiles.
     pub async fn profiles(&self) -> Result<Vec<Profile>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesProfiles)?;
+        let environment = drivers::ToolEnvironment::from(&snapshot);
+        let runner = process::Runner {
+            default_timeout: self.command_timeout(),
+        };
+        if implementation == Implementation::AvdManager.as_str() {
+            let executable = backend::tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
+            let invocation =
+                drivers::Invocation::avdmanager(executable, ["list".into(), "device".into()])
+                    .with_environment(&environment);
+            let output = drivers::execute(&runner, invocation).await?;
+            return drivers::avdmanager::parse_devices(&output);
+        }
         debug_assert_eq!(implementation, Implementation::AndroidCli.as_str());
         let executable = backend::tool_path(&snapshot, &snapshot.tool_names.android)?;
-        let environment = drivers::ToolEnvironment::from(&snapshot.paths);
         let invocation = drivers::Invocation::android(
             executable,
             &snapshot.paths.sdk_root,
@@ -262,9 +283,6 @@ impl Kit {
             ["emulator".into(), "create".into(), "--list-profiles".into()],
         )
         .with_environment(&environment);
-        let runner = process::Runner {
-            default_timeout: self.command_timeout(),
-        };
         let output = drivers::execute(&runner, invocation).await?;
         Ok(profiles_from_ids(drivers::android::parse_profiles(
             &output,
@@ -630,6 +648,7 @@ impl Kit {
     fn execution_options(&self) -> executor::ExecutionOptions {
         executor::ExecutionOptions {
             policy: self.config.policy.clone(),
+            tool_preference: self.config.tool_preference.clone(),
             command_timeout: self.command_timeout(),
             adb_query_timeout: self.adb_query_timeout(),
             package_timeout: self.package_timeout(),

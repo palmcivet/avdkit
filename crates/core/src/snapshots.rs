@@ -431,7 +431,7 @@ async fn run_adb_snapshot(
     cancellation: &CancellationToken,
 ) -> Result<(), Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let environment = drivers::ToolEnvironment::from(snapshot);
     let args = [
         "-s".to_owned(),
         serial.as_str().to_owned(),

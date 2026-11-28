@@ -154,6 +154,14 @@ pub fn sdk_package_remedy(
     )
 }
 
+/// Builds structured remedies for a missing or unready Java runtime required by `cmdline-tools`.
+pub fn java_remedies(host_platform: Platform) -> Vec<Remedy> {
+    vec![Remedy::manual(
+        "install Java 17 or later and ensure JAVA_HOME or `java` is on PATH",
+        platform::java_install_command(host_platform).map(str::to_owned),
+    )]
+}
+
 /// Builds structured remedies for a missing or unready tool.
 pub fn tool_remedies(
     name: &str,
