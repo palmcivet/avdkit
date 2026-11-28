@@ -38,7 +38,7 @@ golden 文件会捕获字段改名、标签方式、字段顺序和结构层级�
 环境探测和 AVD 文件扫描都包含同步文件系统调用。异步入口不直接在 Tokio worker 上执行这些调用：
 
 - `Kit::new_async()` 和 `Kit::refresh()` 通过异步进程层执行 shell 与工具探针，并用 blocking pool 完成平台和 SDK 文件探测
-- `Kit::list_devices()` 和 `Kit::get_device()` 使用 blocking pool 扫描和读取 AVD 文件
+- `Kit::list_devices()`、`Kit::get_device()` 和 `Kit::list_snapshots()` 使用 blocking pool 扫描和读取 AVD 文件
 - blocking 任务无法完成时统一映射为 `internal`
 
 同步的 `Kit::new()` 仍可供没有异步运行时的调用方使用，并明确在当前线程完成探测。异步调用方使用 `Kit::new_async()`。

@@ -110,9 +110,10 @@ model     → 无 workspace 依赖
 - SDK 包列表（已安装与远程可安装）、安装、移除与更新
 - Android CLI 预设机型查询
 - AVD 文件设备列表与详情
-- 创建计划编译与执行
+- 创建、编辑、迁移、克隆计划的编译与执行（含自定义步骤与中断恢复）
 - AVD 删除
 - 运行实例、开机状态、启动与停止
+- AVD 快照列表、保存、加载、删除与快速启动快照失效清理
 - Swift UniFFI 绑定和仅含 macOS arm64 切片的 XCFramework
 
-其他公开入口返回结构化的 `capability_unavailable`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。
+未满足静态前提或尚未开放的配置路径返回结构化的 `capability_unavailable`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。

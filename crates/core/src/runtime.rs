@@ -2027,11 +2027,17 @@ mod tests {
         let id = test_id("multi_instance");
         let snapshot = snapshot(&root);
         configured_avd(&snapshot, &id);
+        let ci_ready_dir = snapshot
+            .paths
+            .avd_root
+            .join(format!("{id}.avd/snapshots/ci_ready"));
+        fs::create_dir_all(&ci_ready_dir).unwrap();
+        fs::write(ci_ready_dir.join("snapshot.pb"), "manifest").unwrap();
         fs::create_dir_all(
             snapshot
                 .paths
                 .avd_root
-                .join(format!("{id}.avd/snapshots/ci_ready")),
+                .join(format!("{id}.avd/snapshots/empty_incomplete")),
         )
         .unwrap();
         fs::create_dir_all(&snapshot.paths.runtime_root).unwrap();
@@ -2056,7 +2062,7 @@ mod tests {
         let missing_snapshot_err = start_with_backend(
             id.clone(),
             StartOptions {
-                snapshot: Some(model::SnapshotId::new("nonexistent").unwrap()),
+                snapshot: Some(model::SnapshotId::new("empty_incomplete").unwrap()),
                 multi_instance: true,
                 ..StartOptions::default()
             },

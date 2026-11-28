@@ -64,7 +64,7 @@ Android CLI 1.0.x 已实测在 AVD 不存在、AVD 名称冲突和 SDK 包不存
 
 ### adb
 
-已实现 `adb devices -l` 以及运行时探针：保留 serial 与原始状态，将 `product:`、`model:`、`transport_id:` 等列保存为键值字段，解析 `getprop` 或 emulator console 返回的 AVD ID，判断 `sys.boot_completed` 与 `pm path android`，验证 `adb emu kill` 的确认输出。
+已实现 `adb devices -l`、运行时探针以及模拟器控制台快照命令：保留 serial 与原始状态，将 `product:`、`model:`、`transport_id:` 等列保存为键值字段，解析 `getprop` 或 emulator console 返回的 AVD ID，判断 `sys.boot_completed` 与 `pm path android`，验证 `adb emu kill` 的确认输出，并解析 `adb -s <serial> emu avd snapshot save|load|del <id>` 的 `OK` / `KO:` 输出（将 `internal error`、`i/o error` 映射为 `internal`，其余 `KO:` 与命令执行中途设备断连映射为 `precondition_failed`）。
 
 驱动不会丢弃离线设备。哪些状态应进入公共运行实例，由 `core` 决定。
 

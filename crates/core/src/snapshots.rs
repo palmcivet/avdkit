@@ -174,7 +174,7 @@ async fn execute_online_with_backend(
         step,
         format!("{} {snapshot_id} for {id}", verb.action_phrase()),
     );
-    run_adb_snapshot(
+    if let Err(error) = run_adb_snapshot(
         backend.as_ref(),
         &snapshot,
         &serial,
@@ -184,7 +184,20 @@ async fn execute_online_with_backend(
         &cancellation,
     )
     .await
-    .map_err(|error| failed(error, step))?;
+    {
+        if verb == SnapshotVerb::Save {
+            let avd_root = snapshot.paths.avd_root.clone();
+            let user_root = snapshot.paths.user_root.clone();
+            let id = id.clone();
+            let snapshot_id = snapshot_id.clone();
+            let _ = blocking(move || {
+                avdfs::AvdStore::new(avd_root, user_root)
+                    .remove_empty_snapshot_dir(&id, &snapshot_id)
+            })
+            .await;
+        }
+        return Err(failed(error, step));
+    }
     finish_step(
         &events,
         step,
@@ -857,19 +870,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(multi_err.code, ErrorCode::PreconditionFailed);
 
-        // Single running instance returning KO includes rendered adb command in diagnostic
+        // Single running instance returning KO includes rendered adb command in diagnostic,
+        // and failed save removes any empty snapshot directory created before failure
         fs::remove_dir_all(&env_snapshot.paths.runtime_root).unwrap();
         configure_avd(&env_snapshot, &id, &[5554]);
+        let empty_snap_dir = avd_dir.join("snapshots/snap_one");
+        fs::create_dir_all(&empty_snap_dir).unwrap();
         let ko_backend = Arc::new(FakeSnapshotBackend {
             avd_dir,
             running_serials: vec![("emulator-5554".into(), "device".into())],
             boot_ready: true,
-            fail_ko: Some("snapshot 'snap_one' doesn't exist".into()),
+            fail_ko: Some("failed to save snapshot 'snap_one'".into()),
             commands: Mutex::new(Vec::new()),
         });
         let (events, _rx) = mpsc::unbounded_channel();
         let ko_err = execute_online_with_backend(
-            SnapshotVerb::Load,
+            SnapshotVerb::Save,
             id,
             snap,
             env_snapshot,
@@ -880,13 +896,14 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(ko_err.code, ErrorCode::PreconditionFailed);
-        assert_eq!(ko_err.failed_step.as_deref(), Some("load_snapshot"));
+        assert_eq!(ko_err.failed_step.as_deref(), Some("save_snapshot"));
+        assert!(!empty_snap_dir.exists());
         assert_eq!(
             ko_err
                 .diagnostic
                 .as_ref()
                 .and_then(|d| d.command.as_deref()),
-            Some("adb -s emulator-5554 emu avd snapshot load snap_one")
+            Some("adb -s emulator-5554 emu avd snapshot save snap_one")
         );
 
         fs::remove_dir_all(root).unwrap();

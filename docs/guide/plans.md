@@ -46,6 +46,7 @@ let mut operation = kit.execute_plan(plan);
 改写已有配置或索引前，执行器先把原始文件复制到库数据目录的操作备份目录（以全局唯一的操作 ID 隔离）。INI 修改只替换或移除目标键，保留未知行、原有顺序和值中额外的 `=`。
 
 - `HardwareConfig` 支持覆盖内存、CPU 核数、屏幕宽高与像素密度、初始朝向、数据分区大小、SD 卡大小（`0` 表示禁用 SD 卡并移除 `sdcard.size`）、VM 堆大小、GPU 模式与设备外框。
+- 创建计划改写系统镜像，或编辑计划修改了硬件配置并最终提交事务时，会自动清理 `snapshots/default_boot`、`read-snapshot.txt` 与 `snapshot.trace`，使旧的快速启动快照失效；若编辑计划中途失败并回滚，原有快速启动快照保持不变。
 - 迁移与克隆除了更新索引的 `path` / `path.rel` 和 `config.ini` 的 `AvdId`，还会同步改写指向源目录内部的 `sdcard.path`、`data.path`、`skin.path`。目录复制保留符号链接，克隆跳过快照与 `.lock` 等运行时产物并在文件间响应取消。
 - 文件更新统一采用同目录临时文件写入、`sync_all` 后原子重命名。跨文件系统迁移在完整复制后才拆除源目录，并在提交事务前通过 `AvdStore` 重新读取设备核对结果；收尾校验与提交全部成功后才发出最后一步的 `StepFinished` 事件。
 

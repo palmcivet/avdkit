@@ -15,6 +15,7 @@ use model::{
 };
 
 pub const DEFAULT_BOOT_SNAPSHOT: &str = "default_boot";
+const SNAPSHOT_MANIFEST: &str = "snapshot.pb";
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(1);
 
@@ -207,6 +208,9 @@ impl AvdStore {
             let Ok(snapshot_id) = SnapshotId::new(name) else {
                 continue;
             };
+            if !path.join(SNAPSHOT_MANIFEST).is_file() {
+                continue;
+            }
             let Some(size) = directory_size(&path)? else {
                 continue;
             };
@@ -225,7 +229,8 @@ impl AvdStore {
             .directory
             .join("snapshots")
             .join(snapshot.as_str())
-            .is_dir())
+            .join(SNAPSHOT_MANIFEST)
+            .is_file())
     }
 
     pub fn delete_snapshot(&self, id: &AvdId, snapshot: &SnapshotId) -> Result<(), Error> {
@@ -1718,6 +1723,7 @@ mod tests {
         let dir = root.join(format!("{id}.avd"));
         fs::create_dir_all(dir.join("snapshots/default_boot")).unwrap();
         fs::create_dir_all(dir.join("snapshots/ci_ready/nested")).unwrap();
+        fs::create_dir_all(dir.join("snapshots/incomplete")).unwrap();
         fs::write(
             root.join(format!("{id}.ini")),
             format!("path={}\ntarget=android-36\n", dir.display()),
@@ -1727,6 +1733,7 @@ mod tests {
         fs::write(dir.join("snapshots/default_boot/snapshot.pb"), "12345").unwrap();
         fs::write(dir.join("snapshots/ci_ready/snapshot.pb"), "1234").unwrap();
         fs::write(dir.join("snapshots/ci_ready/nested/ram.bin"), "123456").unwrap();
+        fs::write(dir.join("snapshots/incomplete/ram.bin"), "partial").unwrap();
         fs::write(dir.join("snapshots/.hidden_file"), "ignore").unwrap();
         fs::write(dir.join("read-snapshot.txt"), "trace").unwrap();
         fs::write(dir.join("snapshot.trace"), "trace").unwrap();
@@ -1738,6 +1745,13 @@ mod tests {
         assert_eq!(list[0].size_bytes.as_value(), Some(&10));
         assert_eq!(list[1].id.as_str(), "default_boot");
         assert_eq!(list[1].size_bytes.as_value(), Some(&5));
+
+        // Incomplete snapshot directory (missing snapshot.pb) is not reported as usable,
+        // yet can still be deleted offline to reclaim disk space
+        let incomplete = SnapshotId::new("incomplete").unwrap();
+        assert!(!store.has_snapshot(&id, &incomplete).unwrap());
+        store.delete_snapshot(&id, &incomplete).unwrap();
+        assert!(!dir.join("snapshots/incomplete").exists());
 
         let ci_ready = SnapshotId::new("ci_ready").unwrap();
         assert!(store.has_snapshot(&id, &ci_ready).unwrap());

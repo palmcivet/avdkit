@@ -5,13 +5,19 @@
 当前实现的运行时闭环只覆盖 macOS arm64。其他平台可以完成环境探测，但相关能力包含 `platform_not_supported`。
 
 ```rust
-use avdkit::StartOptions;
+use avdkit::{SnapshotId, StartOptions};
 
 let instances = kit.running().await?;
 let status = kit.boot_status(&id).await?;
 let start = kit.start(id.clone(), StartOptions::default());
-let stop = kit.stop(id);
+let stop = kit.stop(id.clone());
 let stop_all = kit.stop_all();
+
+let snapshots = kit.list_snapshots(&id).await?;
+let snap = SnapshotId::new("ci_ready")?;
+let save = kit.save_snapshot(id.clone(), snap.clone());
+let load = kit.load_snapshot(id.clone(), snap.clone());
+let delete = kit.delete_snapshot(id, snap);
 ```
 
 ## 运行实例发现
@@ -47,12 +53,18 @@ emulator 崩溃后，发现文件可能残留，文件名中的 PID 之后可能
 
 默认启动直接执行 `emulator -avd <id>`（能力 `runtime_start`）；传入非默认 `StartOptions` 时检查 `runtime_start_custom` 并追加对应参数：
 
+- `snapshot: Some(id)`：预检确认 `<avd>.avd/snapshots/<id>/snapshot.pb` 清单文件存在后传入 `-snapshot <id>`；快照不存在或未完整落盘时在启动前返回 `precondition_failed`
 - `cold: true`：传入 `-no-snapshot-load`
+- `no_snapshot_save: true`：传入 `-no-snapshot-save`
 - `wipe_data: true`：传入 `-wipe-data`
 - `headless: true`：传入 `-no-window`
 - `multi_instance: true`：在 `5554..=5584` 偶数端口范围内跳过已发现实例与同进程并发预留端口，并通过本地回环绑定验证 `(port, port + 1)` 端口对空闲后传入 `-port <port> -read-only`
 
-`wipe_data` 与 `multi_instance` 互斥：`-read-only` 以只读共享底层数据镜像为前提，不能同时重置数据分区，组合传入会在预检阶段返回 `invalid_input`。
+选项组合在启动前执行静态校验：
+
+- `wipe_data` 与 `multi_instance` 互斥：`-read-only` 以只读共享底层数据镜像为前提，不能同时重置数据分区，组合传入返回 `invalid_input`
+- `cold` 与 `snapshot` 互斥：不能同时禁用快照加载又指定要加载的命名快照，组合传入返回 `invalid_input`
+- `wipe_data` 与 `snapshot` 互斥：不能同时重置用户数据分区又从已保存快照恢复状态，组合传入返回 `invalid_input`
 
 平台层让 emulator 成为新会话首进程，因此启动它的调用进程、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
 
@@ -62,7 +74,7 @@ stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD 
 2. adb 中对应的 serial，预设超时 60 秒
 3. 两项开机条件，预设总超时 300 秒
 
-使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
+使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`no_snapshot_save`、`snapshot`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
 
 本次启动的 emulator 在等待期间提前退出时，返回 `launch_failed`，日志和退出状态进入 `Diagnostic`。超时或取消会强制清理本次启动的进程组；已在运行的实例不属于本次操作，不会被清理。
 
@@ -75,10 +87,48 @@ stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD 
 1. 发送 `Warning`，说明强制停止可能损坏快照
 2. 向模拟器进程组发送 SIGTERM，再等待五秒
 3. 仍未退出则发送 SIGKILL，再等待五秒
+4. 进程退出后，仅对实际收到强制信号的 AVD 清理 `default_boot` 快速启动快照（删除 `snapshots/default_boot`、`read-snapshot.txt` 与 `snapshot.trace`），防止下次启动恢复损坏的状态
 
 adb 不可用但 Android CLI 可用时，固定路由回退到 `android emulator stop <id>`，仍用存活发现文件中的 PID 确认退出并在需要时升级信号。已经停止的目标按幂等成功处理。
 
-`stop_all()`（能力 `runtime_stop_all`）使用同一停止与信号升级策略停止当前发现的全部运行实例，完成后返回 `OperationResult::DevicesStopped { ids }`；无运行实例时幂等返回空列表。
+`stop_all()`（能力 `runtime_stop_all`）使用同一停止与信号升级策略停止当前发现的全部运行实例，完成后返回 `OperationResult::DevicesStopped { ids }`；其中优雅退出的实例保留各自的 `default_boot` 快照，只有被信号强制终止的实例才会失效其快速启动快照。无运行实例时幂等返回空列表。
+
+## 快照管理
+
+`SnapshotId` 在构造和反序列化时执行校验：不能为空，不能以 `.` 或 `-` 开头，不能包含 `/`、`\`、空白字符、控制字符、引号（`'`、`"`）或 `;`。
+
+### 列表
+
+`list_snapshots(&id)`（能力 `snapshots_list`，实现名 `avd_files`）直接扫描 `<avd>.avd/snapshots/` 下的子目录，不要求模拟器正在运行，也不依赖外部工具：
+
+- 目标 AVD 索引不存在时返回 `device_not_found`
+- `snapshots/` 目录不存在时返回空列表
+- 仅将包含 `snapshot.pb` 清单文件的子目录视为有效快照，忽略非目录项、非法快照名、未完整落盘的残缺目录以及扫描期间被并发删除的条目
+- 递归累加每个快照目录内普通文件的字节数，填入 `Snapshot.size_bytes`（`Field<u64>`），并按快照 ID 排序返回
+
+### 保存与加载
+
+`save_snapshot(id, snapshot)`（能力 `snapshots_save`）和 `load_snapshot(id, snapshot)`（能力 `snapshots_load`）通过 `adb_emu_snapshot` 实现，返回 `Operation`：
+
+1. 获取目标 AVD 的进程内写锁与目录锁，并确认设备索引存在
+2. 探测目标 AVD 的运行实例：未运行、在 adb 中尚未进入 `device` 状态，或存在多个并行实例时返回 `precondition_failed`
+3. `save_snapshot` 额外要求该实例已满足开机就绪条件（`sys.boot_completed == 1` 且 `pm path android` 成功），避免保存半开机状态；`load_snapshot` 只要求实例已在 adb 连接，允许在开机过程中直接恢复到目标快照
+4. 执行 `adb -s <serial> emu avd snapshot save|load <snapshot>`（预设超时 5 分钟），将输出转发为 `Event::Log`，完成后返回 `OperationResult::SnapshotSaved` 或 `SnapshotLoaded`；若保存中途失败，顺手清理可能已创建的同名空目录
+
+### 删除
+
+`delete_snapshot(id, snapshot)`（能力 `snapshots_delete`）优先路由到 `adb_emu_snapshot`，`adb` 不可用时回退到 `avd_files`：
+
+- **单实例在线（`adb_emu_snapshot`）**：通过 `adb -s <serial> emu avd snapshot del <snapshot>` 删除，并在命令成功后清理可能残留的同名空目录，不触碰运行中实例正在使用的 `read-snapshot.txt`；若目标存在多个运行实例或实例尚未在 adb 连接，返回 `precondition_failed`。
+- **设备离线**：检查 `policy.file_operations`，在进程写锁与目录锁保护下直接删除 `<avd>.avd/snapshots/<snapshot>` 目录（不要求 `snapshot.pb` 存在，以便清理中断或损坏残留的半成品快照目录；目录本身不存在时返回 `precondition_failed`）；删除 `default_boot` 时一并清理 `read-snapshot.txt` 与 `snapshot.trace`。若无 `adb` 但存活发现文件表明该 AVD 仍在运行，返回 `device_running`。
+
+### 快速启动快照失效
+
+以下场景会自动清理 `<avd>.avd/snapshots/default_boot`、`read-snapshot.txt` 与 `snapshot.trace`，确保下次默认启动自动退回冷启动，而不是恢复不兼容或已损坏的映像：
+
+- 停止操作超时并升级到 `SIGTERM` / `SIGKILL` 强制终止进程后
+- 创建计划改写系统镜像（`CreateTransaction::set_image`）后
+- 编辑计划修改硬件配置并提交事务（`EditTransaction::commit`）后；若编辑计划在后续步骤失败并触发回滚补偿，原有的 `default_boot` 快照保持不变
 
 ## 取消与平台边界
 

@@ -16,7 +16,7 @@
 
 补救（`Remedy`）可以指向另一次库操作，或给出调用方需在库外完成的步骤。`RemedyKind` 为 `library_operation` 或 `manual`。
 
-区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`snapshots_list` 在任何环境都是 `not_implemented`。
+区分「缺工具」和「未实现」：`devices_profiles` 在没有 Android CLI 时是 `tool_not_found`；`devices_plan_create` 在 `ANDROID_AVD_HOME` 独立于 `ANDROID_USER_HOME/avd` 时是 `not_implemented`。
 
 ## 当前能力
 
@@ -43,12 +43,12 @@
 | `runtime_running` | adb 与发现文件 |
 | `runtime_boot_status` | 开机探测（区分 `offline`、`booting`、`ready`、`stuck`） |
 | `runtime_start` | 预设参数启动 emulator，实现名 `emulator_binary` |
-| `runtime_start_custom` | 自定义选项（`cold`、`wipe_data`、`headless`、`multi_instance`）启动 emulator，实现名 `emulator_binary` |
+| `runtime_start_custom` | 自定义选项（`cold`、`no_snapshot_save`、`snapshot`、`wipe_data`、`headless`、`multi_instance`）启动 emulator，实现名 `emulator_binary` |
 | `runtime_stop` | 停止单个 AVD 的运行实例，优先 `adb_emu_kill`，备选 `android_cli` |
 | `runtime_stop_all` | 停止全部运行实例，优先 `adb_emu_kill`，备选 `android_cli` |
-
-下列入口已出现在公开枚举中，调用返回 `capability_unavailable`，原因是 `not_implemented`：
-
-- `snapshots_list`、`snapshots_save`、`snapshots_load`、`snapshots_delete`
+| `snapshots_list` | 扫描 AVD `snapshots/` 目录并统计体积，实现名 `avd_files` |
+| `snapshots_save` | 对已开机就绪的单实例保存命名快照，实现名 `adb_emu_snapshot` |
+| `snapshots_load` | 对已连接 adb 的单实例加载命名快照，实现名 `adb_emu_snapshot` |
+| `snapshots_delete` | 删除命名快照，优先 `adb_emu_snapshot`（在线调用 `adb emu`，离线删目录），无 `adb` 时备选 `avd_files` |
 
 创建与删除还要求 AVD 目录位于 `ANDROID_USER_HOME/avd`。单独设置的 `ANDROID_AVD_HOME` 会被 Android CLI 忽略，因此其他布局报告 `not_implemented`，而不是写到错误目录。见[环境与路由](../explanation/environment.md)。

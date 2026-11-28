@@ -75,11 +75,14 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`，只
 - 包管理使用 Android CLI
 - 创建（含自定义硬件）与删除使用 Android CLI
 - 编辑、重命名/迁移、克隆与未完成计划恢复使用 AVD 文件（配合 adb 检查运行状态）
+- 快照列表使用 AVD 文件；快照保存与加载使用 `adb emu avd snapshot`；快照删除优先使用 `adb emu avd snapshot`，`adb` 不可用时回退到 AVD 文件
 
 每条路由是按偏好排列的候选实现，每个候选声明自己的静态前提。第一个前提全部满足的候选成为能力的实现；都不满足时，能力列出所有候选中未满足前提的原因。当前前提包括：
 
 - 运行发现与开机状态：adb
 - 编辑、重命名/迁移、克隆：adb
+- 快照保存与加载：adb
+- 快照删除：adb，或备选的无工具 AVD 文件操作
 - 启动：emulator 与 adb
 - 停止：adb，或备选的 Android CLI
 - 创建：Android CLI、emulator、adb，且 AVD 目录位于 Android 用户目录下的 `avd`

@@ -303,6 +303,12 @@ impl StartOptions {
                 "cold cannot be combined with snapshot",
             ));
         }
+        if self.wipe_data && self.snapshot.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidInput,
+                "wipe_data cannot be combined with snapshot",
+            ));
+        }
         Ok(())
     }
 }
@@ -373,6 +379,18 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             snapshot_conflict.code,
+            crate::error::ErrorCode::InvalidInput
+        );
+
+        let wipe_snapshot_conflict = StartOptions {
+            wipe_data: true,
+            snapshot: Some(SnapshotId::new("clean_boot").unwrap()),
+            ..StartOptions::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(
+            wipe_snapshot_conflict.code,
             crate::error::ErrorCode::InvalidInput
         );
 
