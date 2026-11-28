@@ -72,8 +72,6 @@ pub async fn probe_with_options(
     let (merged_environment, mut values, merge_diagnostics) =
         merge_environment(&process_environment, &login_environment);
     diagnostics.extend(merge_diagnostics);
-    let java_availability =
-        probe_java(&runner, &merged_environment, &mut values, &mut diagnostics).await;
 
     let description_environment = merged_environment.clone();
     let mut description = tokio::task::spawn_blocking(move || {
@@ -86,80 +84,19 @@ pub async fn probe_with_options(
             format!("platform environment probe failed: {error}"),
         )
     })?;
-    let android_path = locate_in_path(
-        &description.tools.android,
-        merged_environment.get("PATH").map(String::as_str),
-    );
-    let mut android_status = None;
-    let mut android_sdk_root = None;
 
-    if let Some(path) = android_path {
-        let version_output = drivers::execute(
-            &runner,
-            drivers::Invocation::android_discovery_with_metrics(
-                path.clone(),
-                metrics,
-                ["--version".into()],
-            )
-            .with_variables(merged_environment.clone()),
-        )
-        .await;
-        match version_output {
-            Ok(output) => match drivers::android::parse_version(&output) {
-                Ok(version) => {
-                    android_status = Some(ToolStatus {
-                        name: description.tools.android.clone(),
-                        path: Some(path.clone()),
-                        version: Field::present(version),
-                        state: ToolState::Available,
-                        source: Some(ToolSource::SearchPath),
-                        package: None,
-                        reasons: Vec::new(),
-                        diagnostic: None,
-                    });
-                    match drivers::execute(
-                        &runner,
-                        drivers::Invocation::android_discovery_with_metrics(
-                            path,
-                            metrics,
-                            ["info".into(), "sdk".into()],
-                        )
-                        .with_variables(merged_environment.clone()),
-                    )
-                    .await
-                    {
-                        Ok(output) => match drivers::android::parse_sdk_root(&output) {
-                            Ok(path) => android_sdk_root = Some(path),
-                            Err(error) => diagnostics.push(error_diagnostic(
-                                "Android CLI could not report its SDK root",
-                                error,
-                            )),
-                        },
-                        Err(error) => diagnostics
-                            .push(error_diagnostic("Android CLI SDK root probe failed", error)),
-                    }
-                }
-                Err(error) => {
-                    android_status = Some(unavailable_android_tool(
-                        path,
-                        error,
-                        description.host.platform,
-                        &description.paths.sdk_root,
-                        &description.tools,
-                    ))
-                }
-            },
-            Err(error) => {
-                android_status = Some(unavailable_android_tool(
-                    path,
-                    error,
-                    description.host.platform,
-                    &description.paths.sdk_root,
-                    &description.tools,
-                ))
-            }
-        }
+    let (
+        (java_availability, inferred_java_home, java_diagnostics),
+        (android_status, android_sdk_root, android_diagnostics),
+    ) = tokio::join!(
+        probe_java(&runner, &merged_environment, &values),
+        probe_android(&runner, &merged_environment, &description, metrics),
+    );
+    if let Some(java_value) = inferred_java_home {
+        values.push(java_value);
     }
+    diagnostics.extend(java_diagnostics);
+    diagnostics.extend(android_diagnostics);
 
     let selection = select_sdk_root(
         sdk_root,
@@ -417,22 +354,117 @@ fn locate_in_path(name: &str, path: Option<&str>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+async fn probe_android(
+    runner: &Runner,
+    merged_environment: &BTreeMap<String, String>,
+    description: &platform::Description,
+    metrics: AndroidCliMetrics,
+) -> (
+    Option<ToolStatus>,
+    Option<PathBuf>,
+    Vec<EnvironmentDiagnostic>,
+) {
+    let mut diagnostics = Vec::new();
+    let Some(path) = locate_in_path(
+        &description.tools.android,
+        merged_environment.get("PATH").map(String::as_str),
+    ) else {
+        return (None, None, diagnostics);
+    };
+
+    let version_output = drivers::execute(
+        runner,
+        drivers::Invocation::android_discovery_with_metrics(
+            path.clone(),
+            metrics,
+            ["--version".into()],
+        )
+        .with_variables(merged_environment.clone()),
+    )
+    .await;
+
+    match version_output {
+        Ok(output) => match drivers::android::parse_version(&output) {
+            Ok(version) => {
+                let status = ToolStatus {
+                    name: description.tools.android.clone(),
+                    path: Some(path.clone()),
+                    version: Field::present(version),
+                    state: ToolState::Available,
+                    source: Some(ToolSource::SearchPath),
+                    package: None,
+                    reasons: Vec::new(),
+                    diagnostic: None,
+                };
+                let sdk_root = match drivers::execute(
+                    runner,
+                    drivers::Invocation::android_discovery_with_metrics(
+                        path,
+                        metrics,
+                        ["info".into(), "sdk".into()],
+                    )
+                    .with_variables(merged_environment.clone()),
+                )
+                .await
+                {
+                    Ok(output) => match drivers::android::parse_sdk_root(&output) {
+                        Ok(path) => Some(path),
+                        Err(error) => {
+                            diagnostics.push(error_diagnostic(
+                                "Android CLI could not report its SDK root",
+                                error,
+                            ));
+                            None
+                        }
+                    },
+                    Err(error) => {
+                        diagnostics
+                            .push(error_diagnostic("Android CLI SDK root probe failed", error));
+                        None
+                    }
+                };
+                (Some(status), sdk_root, diagnostics)
+            }
+            Err(error) => (
+                Some(unavailable_android_tool(
+                    path,
+                    error,
+                    description.host.platform,
+                    &description.paths.sdk_root,
+                    &description.tools,
+                )),
+                None,
+                diagnostics,
+            ),
+        },
+        Err(error) => (
+            Some(unavailable_android_tool(
+                path,
+                error,
+                description.host.platform,
+                &description.paths.sdk_root,
+                &description.tools,
+            )),
+            None,
+            diagnostics,
+        ),
+    }
+}
+
 async fn probe_java(
     runner: &Runner,
     merged_environment: &BTreeMap<String, String>,
-    values: &mut Vec<EnvironmentValue>,
-    diagnostics: &mut Vec<EnvironmentDiagnostic>,
-) -> JavaAvailability {
+    values: &[EnvironmentValue],
+) -> (
+    JavaAvailability,
+    Option<EnvironmentValue>,
+    Vec<EnvironmentDiagnostic>,
+) {
     let java_exe = platform::java_executable_name();
     if let Some(configured_home) = merged_environment.get("JAVA_HOME") {
         let source = value_source(values, "JAVA_HOME");
-        let java_bin = Path::new(configured_home).join("bin").join(java_exe);
-        if !java_bin.is_file() {
-            values.retain(|entry| entry.name != "JAVA_HOME");
-            let message = format!(
-                "JAVA_HOME ({configured_home}) does not contain a valid {java_exe} executable"
-            );
-            diagnostics.push(EnvironmentDiagnostic {
+        let fail = |message: String| {
+            let diagnostic = EnvironmentDiagnostic {
                 code: EnvironmentDiagnosticCode::ProbeFailed,
                 message: message.clone(),
                 values: vec![EnvironmentValue {
@@ -440,83 +472,67 @@ async fn probe_java(
                     value: configured_home.clone(),
                     source,
                 }],
-            });
-            return JavaAvailability::Unavailable { message };
+            };
+            (
+                JavaAvailability::Unavailable { message },
+                None,
+                vec![diagnostic],
+            )
+        };
+
+        let home_path = Path::new(configured_home);
+        let java_bin = home_path.join("bin").join(java_exe);
+        if !home_path.is_absolute() || !java_bin.is_file() {
+            return fail(format!(
+                "JAVA_HOME ({configured_home}) does not contain a valid {java_exe} executable"
+            ));
         }
         return match run_java_probe(runner, &java_bin, merged_environment).await {
-            Ok((major, version_text, _)) if major >= MIN_CMDLINE_TOOLS_JAVA_MAJOR => {
-                let _ = version_text;
-                JavaAvailability::Available
+            Ok((major, _, _)) if major >= MIN_CMDLINE_TOOLS_JAVA_MAJOR => {
+                (JavaAvailability::Available, None, Vec::new())
             }
-            Ok((_, version_text, _)) => {
-                values.retain(|entry| entry.name != "JAVA_HOME");
-                let message = format!(
-                    "cmdline-tools requires Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later, but JAVA_HOME has Java {version_text}"
-                );
-                diagnostics.push(EnvironmentDiagnostic {
-                    code: EnvironmentDiagnosticCode::ProbeFailed,
-                    message: message.clone(),
-                    values: vec![EnvironmentValue {
-                        name: "JAVA_HOME".into(),
-                        value: configured_home.clone(),
-                        source,
-                    }],
-                });
-                JavaAvailability::Unavailable { message }
-            }
-            Err(reason) => {
-                values.retain(|entry| entry.name != "JAVA_HOME");
-                let message = format!("JAVA_HOME ({configured_home}) probe failed: {reason}");
-                diagnostics.push(EnvironmentDiagnostic {
-                    code: EnvironmentDiagnosticCode::ProbeFailed,
-                    message: message.clone(),
-                    values: vec![EnvironmentValue {
-                        name: "JAVA_HOME".into(),
-                        value: configured_home.clone(),
-                        source,
-                    }],
-                });
-                JavaAvailability::Unavailable { message }
-            }
+            Ok((_, version_text, _)) => fail(format!(
+                "cmdline-tools requires Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later, but JAVA_HOME has Java {version_text}"
+            )),
+            Err(reason) => fail(format!("JAVA_HOME ({configured_home}) probe failed: {reason}")),
         };
     }
 
+    let unavailable =
+        |message: String| (JavaAvailability::Unavailable { message }, None, Vec::new());
     let Some(java_bin) =
         locate_in_path(java_exe, merged_environment.get("PATH").map(String::as_str))
     else {
-        return JavaAvailability::Unavailable {
-            message: format!(
-                "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{java_exe}` on PATH) was not found"
-            ),
-        };
+        return unavailable(format!(
+            "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{java_exe}` on PATH) was not found"
+        ));
     };
 
     match run_java_probe(runner, &java_bin, merged_environment).await {
         Ok((major, _, reported_home)) if major >= MIN_CMDLINE_TOOLS_JAVA_MAJOR => {
-            if let Some(resolved_home) = reported_home.or_else(|| {
+            let resolved_home = reported_home.or_else(|| {
                 java_bin
                     .parent()
                     .and_then(Path::parent)
+                    .filter(|candidate| {
+                        *candidate != Path::new("/usr")
+                            && candidate.join("bin").join(java_exe).is_file()
+                    })
                     .map(Path::to_path_buf)
-            }) {
-                values.push(EnvironmentValue {
-                    name: "JAVA_HOME".into(),
-                    value: resolved_home.to_string_lossy().into_owned(),
-                    source: ValueSource::PlatformDefault,
-                });
-            }
-            JavaAvailability::Available
+            });
+            let inferred = resolved_home.map(|home| EnvironmentValue {
+                name: "JAVA_HOME".into(),
+                value: home.to_string_lossy().into_owned(),
+                source: ValueSource::PlatformDefault,
+            });
+            (JavaAvailability::Available, inferred, Vec::new())
         }
-        Ok((_, version_text, _)) => JavaAvailability::Unavailable {
-            message: format!(
-                "cmdline-tools requires Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later, but found Java {version_text}"
-            ),
-        },
-        Err(_) => JavaAvailability::Unavailable {
-            message: format!(
-                "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{java_exe}` on PATH) is not available"
-            ),
-        },
+        Ok((_, version_text, _)) => unavailable(format!(
+            "cmdline-tools requires Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later, but found Java {version_text}"
+        )),
+        Err(_) => unavailable(format!(
+            "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{java_exe}` on PATH) was not found"
+        )),
     }
 }
 
@@ -595,12 +611,13 @@ fn parse_java_major(version: &str) -> Option<u32> {
 }
 
 fn java_availability_from_snapshot(snapshot: &EnvironmentSnapshot) -> JavaAvailability {
-    if snapshot
-        .environment
-        .iter()
-        .any(|entry| entry.name == "JAVA_HOME")
-    {
-        return JavaAvailability::Available;
+    if let Some(diag) = snapshot.diagnostics.iter().find(|diag| {
+        diag.code == EnvironmentDiagnosticCode::ProbeFailed
+            && diag.values.iter().any(|val| val.name == "JAVA_HOME")
+    }) {
+        return JavaAvailability::Unavailable {
+            message: diag.message.clone(),
+        };
     }
     for name in [
         &snapshot.tool_names.sdkmanager,
@@ -611,13 +628,21 @@ fn java_availability_from_snapshot(snapshot: &EnvironmentSnapshot) -> JavaAvaila
                 return JavaAvailability::Available;
             }
             if let Some(reason) = tool.reasons.iter().find(|reason| {
-                reason.message.contains("Java") || reason.message.contains("JAVA_HOME")
+                reason.code == ReasonCode::ToolNotReady
+                    && (reason.message.contains("Java") || reason.message.contains("JAVA_HOME"))
             }) {
                 return JavaAvailability::Unavailable {
                     message: reason.message.clone(),
                 };
             }
         }
+    }
+    if snapshot
+        .environment
+        .iter()
+        .any(|entry| entry.name == "JAVA_HOME")
+    {
+        return JavaAvailability::Available;
     }
     JavaAvailability::Unavailable {
         message: format!(
@@ -1387,5 +1412,73 @@ mod tests {
         };
         let (major8, _, _) = parse_java_probe(&jdk8).unwrap();
         assert_eq!(major8, 8);
+    }
+
+    #[test]
+    fn preserves_java_probe_failure_diagnostics_across_sdk_refresh() {
+        let root = temp_root();
+        let mut snapshot = EnvironmentSnapshot {
+            host: model::Host {
+                platform: Platform::MacOs,
+                architecture: model::CpuArchitecture::Arm64,
+                android_abi: Field::present("arm64-v8a".into()),
+                supported: true,
+            },
+            paths: model::PlatformPaths {
+                sdk_root: root.clone(),
+                user_root: root.join("user"),
+                avd_root: root.join("user/avd"),
+                runtime_root: root.join("runtime"),
+                data_root: root.join("data"),
+            },
+            sdk_root_source: ValueSource::CallerOverride,
+            environment: vec![EnvironmentValue {
+                name: "JAVA_HOME".into(),
+                value: "/broken/java".into(),
+                source: ValueSource::ProcessEnvironment,
+            }],
+            tool_names: model::ToolNames {
+                android: "android".into(),
+                adb: "adb".into(),
+                emulator: "emulator".into(),
+                sdkmanager: "sdkmanager".into(),
+                avdmanager: "avdmanager".into(),
+            },
+            tools: Vec::new(),
+            legacy_tools: Vec::new(),
+            installed_packages: Vec::new(),
+            incomplete_plans: Vec::new(),
+            diagnostics: vec![EnvironmentDiagnostic {
+                code: EnvironmentDiagnosticCode::ProbeFailed,
+                message: "cmdline-tools requires Java 17 or later, but JAVA_HOME has Java 1.8.0"
+                    .into(),
+                values: vec![EnvironmentValue {
+                    name: "JAVA_HOME".into(),
+                    value: "/broken/java".into(),
+                    source: ValueSource::ProcessEnvironment,
+                }],
+            }],
+        };
+
+        assert_eq!(drivers::ToolEnvironment::from(&snapshot).java_home, None);
+
+        fs::create_dir_all(root.join("cmdline-tools/23.0/bin")).unwrap();
+        fs::write(root.join("cmdline-tools/23.0/bin/sdkmanager"), "").unwrap();
+        fs::write(
+            root.join("cmdline-tools/23.0/source.properties"),
+            "Pkg.Path=cmdline-tools;23.0\nPkg.Revision=23.0\n",
+        )
+        .unwrap();
+
+        refresh_sdk_state(&mut snapshot);
+        let sdkmanager = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.name == "sdkmanager")
+            .unwrap();
+        assert_eq!(sdkmanager.state, ToolState::Unavailable);
+        assert!(sdkmanager.reasons[0].message.contains("Java 1.8.0"));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

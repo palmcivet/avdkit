@@ -16,7 +16,7 @@ avdkit 在调用官方工具之前先回答三个问题：当前主机有哪些�
   → 执行
 ```
 
-**能力**来自环境快照与配置路由，描述静态前提：平台是否受支持、所需工具是否存在、调用方策略是否开放对应权限、对应实现是否已经接入。例如 `devices_profiles` 需要 macOS arm64 和 Android CLI；工具缺失时原因是 `tool_not_found`，并附带结构化 `Remedy`。
+**能力**来自环境快照与配置路由，描述静态前提：平台是否受支持、所需工具（及 Java 运行时等前置依赖）是否就绪、调用方策略是否开放对应权限、对应实现是否已经接入。例如 `devices_profiles` 需要 macOS arm64，并优先使用 `avdmanager`（回退 `android_cli`）；候选工具缺失或未就绪时原因为 `tool_not_found` 或 `tool_not_ready`，并附带结构化 `Remedy`。
 
 **策略**来自 `KitConfig.policy`，控制库可以代表调用方产生哪些副作用（隐式安装、显式包管理、许可自动接受、AVD 文件改写、指标开关）。策略允许并不等于能力可用：把 `explicit_install` 设为允许，不会凭空安装缺失的工具；把 `explicit_install` 或 `file_operations` 设为禁止，则会在能力矩阵与执行入口同时关闭对应操作。
 
@@ -114,11 +114,11 @@ let result = operation.result().await?;
 
 `next_event()` 与 `result()` 使用共享引用，便于 UniFFI 对象安全地跨 Swift Task 使用；最终结果仍只能取得一次。返回 `Operation` 的方法必须在当前 Tokio 运行时内调用，否则操作立即以 `internal` 结束。丢弃 `Operation` 不会取消后台任务，需要停止时显式调用 `cancel()`。能力检查或参数校验在启动前失败的操作不产生事件，事件流直接结束，最终结果是该错误。
 
-启动会在新会话中运行 emulator，等待发现、adb 和开机就绪；目标已在运行时不重复启动，而是等待现有实例就绪。停止先使用 adb，再按超时升级到进程组信号。删除调用 Android CLI，并在完成后确认索引和目录都已消失。SDK 包安装、移除与更新同样以 `Operation` 执行，提供实时日志、下载进度和执行后磁盘校验，见[SDK 包](packages.md)。
+启动会在新会话中运行 emulator，等待发现、adb 和开机就绪；目标已在运行时不重复启动，而是等待现有实例就绪。停止先使用 adb，再按超时升级到进程组信号。删除优先调用 `avdmanager`（备选 Android CLI），并在完成后确认索引和目录都已消失。SDK 包安装、移除与更新同样以 `Operation` 执行，提供实时日志、下载进度和执行后磁盘校验，见[SDK 包](packages.md)。
 
 ### 组合操作：先生成 `Plan`
 
-创建设备需要安装检查、创建临时 AVD、改写配置和移动目录。此类意图先编译为可序列化的 `Plan`：
+创建设备需要安装检查、调用官方工具创建基础配置，并统一写入镜像、显示名与自定义硬件参数。此类意图先编译为可序列化的 `Plan`：
 
 ```rust
 let plan = kit.plan_create(draft)?;
@@ -134,7 +134,7 @@ let plan = kit.plan_create(draft)?;
 - `unavailable`：当前实现或工具没有提供
 - `inapplicable`：这个字段对当前对象或状态没有意义
 
-例如，Android CLI 的预设机型命令只返回 ID，不返回显示名称：
+例如，`avdmanager list device` 提供机型显示名时，`display_name` 为 `present`；而回退到 Android CLI 的预设机型命令只返回 ID，不返回显示名称，`display_name` 则明确为 `unavailable`：
 
 ```json
 {

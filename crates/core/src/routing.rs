@@ -209,6 +209,23 @@ impl Router {
         }
     }
 
+    pub(crate) fn select(
+        &self,
+        id: CapabilityId,
+        snapshot: &EnvironmentSnapshot,
+    ) -> Result<Implementation, Error> {
+        match self.state(id, snapshot) {
+            CapabilityState::Available { implementation } => {
+                Implementation::from_name(&implementation)
+                    .ok_or_else(|| Error::not_implemented(id.as_str()))
+            }
+            CapabilityState::Unavailable { reasons } => Err(Error::capability_unavailable(
+                format!("{} is unavailable", id.as_str()),
+                reasons,
+            )),
+        }
+    }
+
     fn state(&self, id: CapabilityId, snapshot: &EnvironmentSnapshot) -> CapabilityState {
         let route = self.route(id);
         self.route_state(&route, snapshot)

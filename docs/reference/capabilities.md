@@ -26,6 +26,7 @@
 | 缺少 `android` CLI | `tool_not_found` | `manual` | `None` | macOS 上为 `brew install --cask android-cli` |
 | `android` 未完成首次运行 | `tool_not_ready` | `manual` | `None` | `<android> --version` |
 | 缺少或损坏 `emulator` / `adb` / `sdkmanager` / `avdmanager` | `tool_not_found` / `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install emulator`（或 `platform-tools`、`cmdline-tools/latest`） |
+| 已安装 `cmdline-tools` 但缺少 Java 17+ | `tool_not_ready` | `manual` | `None` | macOS 上为 `brew install --cask temurin` |
 | 仅存在已废弃的 `tools/bin` | `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install cmdline-tools/latest` |
 | 创建设备缺少目标系统镜像 | `capability_unavailable` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install system-images/...` |
 | SDK 许可未接受（`license_acceptance = never`） | `tool_not_ready` | `manual` | `None` | `mkdir -p <SDK>/licenses && printf '%s\n' <HASH> >> <SDK>/licenses/android-sdk-license` |
@@ -59,18 +60,18 @@
 | `capabilities` | 返回能力矩阵，实现名 `platform_probe` |
 | `refresh` | 重新探测并替换快照，实现名 `platform_probe` |
 | `packages_list_installed` | 返回快照中扫描到的已安装包，实现名 `installed_sdk_files` |
-| `packages_list_available` | 查询远程可安装包并按 API / tag / ABI 过滤，实现名 `android_cli` |
-| `packages_install` | 要求 `policy.explicit_install`，许可检查后安装 SDK 包、报告进度并刷新缓存的 SDK 状态，实现名 `android_cli` |
-| `packages_remove` | 要求 `policy.explicit_install`，移除 SDK 包、清理残留空父目录并刷新缓存的 SDK 状态，实现名 `android_cli` |
-| `packages_update` | 要求 `policy.explicit_install`，许可检查后更新指定包或全部已安装包并刷新缓存的 SDK 状态，实现名 `android_cli` |
+| `packages_list_available` | 查询远程可安装包并按 API / tag / ABI 过滤，默认优先 `android_cli`，备选 `sdkmanager` |
+| `packages_install` | 要求 `policy.explicit_install`，许可检查后安装 SDK 包、报告进度并刷新缓存的 SDK 状态，默认优先 `android_cli`，备选 `sdkmanager` |
+| `packages_remove` | 要求 `policy.explicit_install`，移除 SDK 包、清理残留空父目录并刷新缓存的 SDK 状态，默认优先 `android_cli`，备选 `sdkmanager` |
+| `packages_update` | 要求 `policy.explicit_install`，许可检查后更新指定包或全部已安装包并刷新缓存的 SDK 状态，默认优先 `android_cli`，备选 `sdkmanager` |
 | `devices_list` / `devices_get` | 读 AVD 文件，实现名 `avd_files` |
-| `devices_profiles` | Android CLI 六个预设档位，实现名 `android_cli` |
-| `devices_plan_create` | 执行预设硬件创建计划，要求 Android CLI、`emulator`、`adb`、标准 AVD 目录布局及 `policy.file_operations`，实现名 `android_cli`；编译计划本身不检查此能力 |
-| `devices_plan_create_custom_hardware` | 执行自定义硬件创建计划，前提同 `devices_plan_create`，实现名 `android_cli` |
+| `devices_profiles` | 默认优先 `avdmanager`（完整机型目录与显示名），备选 `android_cli`（六个预设档位） |
+| `devices_plan_create` | 执行预设硬件创建计划，默认优先 `avdmanager`（要求 `avdmanager`、`emulator`、`adb` 与 `policy.file_operations`，支持独立 `ANDROID_AVD_HOME`），备选 `android_cli`（额外要求标准 AVD 目录布局）；编译计划本身不检查此能力 |
+| `devices_plan_create_custom_hardware` | 执行自定义硬件创建计划，候选与前提同 `devices_plan_create` |
 | `devices_plan_edit` | 执行设备配置编辑计划，要求 `adb` 与 `policy.file_operations`，实现名 `avd_files` |
 | `devices_plan_move` | 执行设备重命名或目录迁移计划，要求 `adb` 与 `policy.file_operations`，实现名 `avd_files` |
 | `devices_plan_duplicate` | 执行设备克隆计划，要求 `adb` 与 `policy.file_operations`，实现名 `avd_files` |
-| `devices_delete` | 删除设备，要求 Android CLI、`adb` 与标准 AVD 目录布局，实现名 `android_cli` |
+| `devices_delete` | 删除设备，默认优先 `avdmanager`（要求 `avdmanager` 与 `adb`），备选 `android_cli`（要求 `android`、`adb` 与标准 AVD 目录布局） |
 | `runtime_running` | `adb` 与发现文件组合查询，实现名 `runtime_discovery` |
 | `runtime_boot_status` | 开机探测（区分 `offline`、`booting`、`ready`、`stuck`），实现名 `runtime_discovery` |
 | `runtime_start` | 预设参数启动 emulator，实现名 `emulator_binary` |

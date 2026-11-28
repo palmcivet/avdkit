@@ -1,33 +1,12 @@
 use std::str::FromStr;
 
-use model::{
-    Diagnostic, Error, ErrorCode, Field, Package, PackageId, Reason, ReasonCode, Remedy, Revision,
-};
+use model::{Error, ErrorCode, Field, Package, PackageId, Reason, ReasonCode, Remedy, Revision};
 use process::Output;
 
-use crate::NormalizedOutput;
-
-pub fn parse_version(output: &Output) -> Result<Revision, Error> {
-    let normalized = NormalizedOutput::from(output);
-    reject_known_error(output, &normalized)?;
-    if normalized.status != Some(0) {
-        return Err(unrecognized(output, "sdkmanager version command failed"));
-    }
-    let version_line = normalized
-        .stdout
-        .iter()
-        .map(String::as_str)
-        .find(|line| !is_progress_line(line))
-        .ok_or_else(|| unrecognized(output, "sdkmanager version is missing"))?;
-    let trimmed = version_line
-        .strip_suffix("(Android CLI)")
-        .map(str::trim)
-        .unwrap_or(version_line);
-    if trimmed.eq_ignore_ascii_case("unknown") {
-        return Err(unrecognized(output, "sdkmanager version is unknown"));
-    }
-    Revision::from_str(trimmed).map_err(|_| unrecognized(output, "sdkmanager version is invalid"))
-}
+use crate::{
+    error_with_diagnostic, is_cmdline_tools_java_error, is_cmdline_tools_progress_prefix,
+    java_not_ready_error, unrecognized, NormalizedOutput,
+};
 
 pub fn parse_list(output: &Output) -> Result<Vec<Package>, Error> {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,18 +78,45 @@ pub fn parse_list(output: &Output) -> Result<Vec<Package>, Error> {
 }
 
 pub fn parse_progress_ratio(line: &str) -> Option<f64> {
+    let (ratio, _) = parse_progress_frame(line)?;
+    Some(ratio)
+}
+
+/// Parses a `sdkmanager` progress bar into an operation progress update.
+///
+/// Repository metadata preparation phases (`Loading local repository`, `Fetch remote`,
+/// `Computing updates`) each run their own `0%..100%` bar before package download begins,
+/// so they are reported as indeterminate (`Some(None)`) to prevent `Event::Progress` from
+/// jumping to `1.0` and resetting back to `0.0`.
+pub fn parse_transfer_progress_ratio(line: &str) -> Option<Option<f64>> {
+    let (ratio, stage) = parse_progress_frame(line)?;
+    if stage.starts_with("Loading local repository")
+        || stage.starts_with("Loading package information")
+        || stage.starts_with("Fetch remote")
+        || stage.starts_with("Computing updates")
+    {
+        Some(None)
+    } else {
+        Some(Some(ratio))
+    }
+}
+
+fn parse_progress_frame(line: &str) -> Option<(f64, &str)> {
     let trimmed = line.trim_start();
     if !trimmed.starts_with('[') {
         return None;
     }
     let (_, after_bracket) = trimmed.split_once(']')?;
-    let percent_token = after_bracket.split_whitespace().next()?;
+    let after_bracket = after_bracket.trim_start();
+    let (percent_token, rest) = after_bracket
+        .split_once(char::is_whitespace)
+        .unwrap_or((after_bracket, ""));
     let number = percent_token.strip_suffix('%')?;
     let percent: u32 = number.parse().ok()?;
     if percent > 100 {
         return None;
     }
-    Some((f64::from(percent) / 100.0).clamp(0.0, 1.0))
+    Some((f64::from(percent) / 100.0, rest.trim()))
 }
 
 pub fn check_known_errors(output: &Output) -> Result<(), Error> {
@@ -174,8 +180,7 @@ fn parse_list_row(output: &Output, line: &str, installed: bool) -> Result<Packag
 }
 
 fn is_progress_line(line: &str) -> bool {
-    line.starts_with("Loading package information")
-        || line.starts_with("Loading local repository")
+    is_cmdline_tools_progress_prefix(line)
         || line.eq_ignore_ascii_case("done")
         || parse_progress_ratio(line).is_some()
 }
@@ -195,7 +200,6 @@ fn is_table_header_or_divider(line: &str) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KnownSdkManagerError {
-    JavaNotReady,
     PackageNotFound,
     LicenseNotAccepted,
     RemoteIndexUnavailable,
@@ -206,10 +210,6 @@ enum KnownSdkManagerError {
 impl KnownSdkManagerError {
     fn code_and_message(self) -> (ErrorCode, &'static str) {
         match self {
-            Self::JavaNotReady => (
-                ErrorCode::PreconditionFailed,
-                "Java 17 or later is required to run sdkmanager",
-            ),
             Self::PackageNotFound => (ErrorCode::PackageNotFound, "Android SDK package not found"),
             Self::LicenseNotAccepted => (
                 ErrorCode::PreconditionFailed,
@@ -232,22 +232,12 @@ impl KnownSdkManagerError {
 }
 
 fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<(), Error> {
-    let raw_lines = output
-        .stdout
-        .split(['\r', '\n'])
-        .chain(output.stderr.split(['\r', '\n']))
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-
-    for line in normalized.lines().chain(raw_lines) {
+    for line in normalized.lines() {
         let lower = line.to_ascii_lowercase();
-        let known = if lower.contains("java_home is set to an invalid directory")
-            || lower.contains("java_home is not set and no 'java' command could be found")
-            || lower.contains("this tool requires jdk")
-            || lower.contains("unable to locate a java runtime")
-        {
-            Some(KnownSdkManagerError::JavaNotReady)
-        } else if line.contains("Failed to find package ")
+        if is_cmdline_tools_java_error(&lower) {
+            return Err(java_not_ready_error(output, "sdkmanager"));
+        }
+        let known = if line.contains("Failed to find package ")
             || line.contains("Unable to find package ")
             || (line.starts_with("Package ") && line.ends_with(" not found."))
             || line == "None of the specified packages were found."
@@ -272,12 +262,12 @@ fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<
         if let Some(kind) = known {
             let (code, message) = kind.code_and_message();
             let mut error = error_with_diagnostic(output, code, message);
-            if kind == KnownSdkManagerError::JavaNotReady {
+            if kind == KnownSdkManagerError::LicenseNotAccepted {
                 error.reasons = vec![Reason::with_remedies(
                     ReasonCode::ToolNotReady,
                     message,
                     vec![Remedy::manual(
-                        "install Java 17 or later and configure JAVA_HOME",
+                        "accept Android SDK licenses or configure policy.license_acceptance = allow",
                         None,
                     )],
                 )];
@@ -288,40 +278,10 @@ fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<
     Ok(())
 }
 
-fn unrecognized(output: &Output, message: &str) -> Error {
-    error_with_diagnostic(output, ErrorCode::ToolOutputUnrecognized, message)
-}
-
-fn error_with_diagnostic(output: &Output, code: ErrorCode, message: &str) -> Error {
-    let mut error = Error::new(code, message);
-    error.diagnostic = Some(Box::new(Diagnostic {
-        command: None,
-        stdout: Some(output.stdout.clone()),
-        stderr: Some(output.stderr.clone()),
-        exit_status: output.status,
-    }));
-    error
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::Fixture;
-
-    #[test]
-    fn replays_recorded_versions_across_cmdline_tools_generations() {
-        let v20 = Fixture::load(include_str!(
-            "../../../fixtures/linux-arm64/sdkmanager/20.0/version.json"
-        ))
-        .output();
-        assert_eq!(parse_version(&v20).unwrap().components, [20]);
-
-        let v23 = Fixture::load(include_str!(
-            "../../../fixtures/linux-arm64/sdkmanager/23.0/version.json"
-        ))
-        .output();
-        assert_eq!(parse_version(&v23).unwrap().components, [1, 0, 15985488]);
-    }
 
     #[test]
     fn replays_recorded_package_list_with_progress_and_updates_sections() {
@@ -367,34 +327,36 @@ mod tests {
             "../../../fixtures/linux-arm64/sdkmanager/20.0/unaccepted-license.json"
         ))
         .output();
-        assert_eq!(
-            require_success(&unaccepted_license, "install")
-                .unwrap_err()
-                .code,
-            ErrorCode::PreconditionFailed
-        );
+        let license_err = require_success(&unaccepted_license, "install").unwrap_err();
+        assert_eq!(license_err.code, ErrorCode::PreconditionFailed);
+        assert_eq!(license_err.reasons.len(), 1);
+        assert_eq!(license_err.reasons[0].code, ReasonCode::ToolNotReady);
     }
 
     #[test]
-    fn parses_progress_ratios_and_rejects_unrecognized_outputs() {
+    fn parses_progress_ratios_and_distinguishes_transfer_from_metadata_phases() {
         assert_eq!(
             parse_progress_ratio("[=========                              ] 25% Fetch remote..."),
             Some(0.25)
         );
         assert_eq!(
-            parse_progress_ratio("[=======================================] 100% Unzipping..."),
-            Some(1.0)
+            parse_transfer_progress_ratio(
+                "[=======================================] 100% Computing updates..."
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            parse_transfer_progress_ratio(
+                "[====================                   ] 50% Downloading..."
+            ),
+            Some(Some(0.5))
+        );
+        assert_eq!(
+            parse_transfer_progress_ratio(
+                "[=======================================] 100% Unzipping..."
+            ),
+            Some(Some(1.0))
         );
         assert_eq!(parse_progress_ratio("Installed packages:"), None);
-
-        let unknown = Output {
-            status: Some(0),
-            stdout: "unknown (Android CLI)\n".into(),
-            stderr: String::new(),
-        };
-        assert_eq!(
-            parse_version(&unknown).unwrap_err().code,
-            ErrorCode::ToolOutputUnrecognized
-        );
     }
 }

@@ -16,7 +16,7 @@ PATH 的合并规则是保留进程路径顺序，再追加登录 shell 中尚�
 - `android_cli`：Android CLI 查询
 - `platform_default`：平台预设值
 
-进程和登录 shell 对同一个 Android 环境变量给出不同值时，探测仍按优先级继续，但会生成 `source_conflict` 诊断。
+进程和登录 shell 对同一个 `ANDROID_*` 变量或 `JAVA_HOME` 给出不同值时，探测仍按优先级继续，但会生成 `source_conflict` 诊断。
 
 ## SDK 根目录选择
 
@@ -47,9 +47,15 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 
 `Pkg.Revision` 转换为统一的 `Revision`。部分官方包不写 `Pkg.Path`，此时从 `source.properties` 的 SDK 相对目录推导包 ID。已安装工具包、平台、构建工具和系统镜像进入 `installed_packages`，`Kit::list_installed()` 直接返回这份快照数据。缺失或元数据损坏的 SDK 工具条目自带指向 `packages_install` 的 `LibraryOperation` 补救建议。
 
-`cmdline-tools` 在当前实现中只进入环境报告，不参与领域路由，也不检查 Java。`tools/bin` 下的旧工具单独进入 `legacy_tools`，状态为 `report_only`，不会成为任何操作的实现，并附带安装 `cmdline-tools/latest` 的补救建议。
+`cmdline-tools`（`sdkmanager` 与 `avdmanager`）依赖本机 Java 17 或更高版本。环境探测与 Android CLI 版本探测并发执行 Java 探针（`java -XshowSettings:properties -version`）：
 
-当 `install`、`remove`、`update` 或启用 `implicit_install` 的 `create_device` 修改了本地 SDK 包后，`Kit` 会通过 `refresh_sdk_state` 在 blocking pool 上直接重扫 SDK 目录并重算能力矩阵，无需重新派生登录 shell 或 `android --version` 子进程。
+- 显式设置了 `JAVA_HOME` 时优先校验：要求路径为绝对路径、`$JAVA_HOME/bin/java` 可执行且主版本号不低于 17；目录无效、版本过低或执行失败时记录针对 `JAVA_HOME` 的 `probe_failed` 诊断。
+- 未配置 `JAVA_HOME` 时从合并后的 `PATH` 查找 `java`：满足 Java 17+ 时从 `java.home` 属性推导 `JAVA_HOME`（来源记为 `platform_default`）写入快照环境；未找到、退出非零（如未装 JDK 的 macOS `/usr/bin/java` 系统桩）或版本低于 17 时，仅标记 Java 不可用，不向 `snapshot.diagnostics` 注入环境级故障诊断。
+- 当 SDK 中存在多个 `cmdline-tools/*` 子目录时，分别选取版本最高的 `sdkmanager` 与 `avdmanager`。若 Java 17+ 不可用，这两个工具的状态标记为 `unavailable`（原因码 `tool_not_ready`，附带安装 Java 的 `Manual` 补救建议）。
+- 调用工具时，`ToolEnvironment` 从环境快照提取最高优先级且未触发 `probe_failed` 的 `JAVA_HOME` 注入子进程；探测失败的 `JAVA_HOME` 不会被注入。
+- `tools/bin` 下的旧工具单独进入 `legacy_tools`，状态为 `report_only`，不会成为任何操作的实现，并附带安装 `cmdline-tools/latest` 的补救建议。
+
+当 `install`、`remove`、`update` 或启用 `implicit_install` 的 `create_device` 修改了本地 SDK 包后，`Kit` 会通过 `refresh_sdk_state` 在 blocking pool 上直接重扫 SDK 目录、复用快照已有的 Java 就绪结论并重算能力矩阵，无需重新派生登录 shell、Java 或 `android --version` 子进程。
 
 探测同时扫描库数据目录下的 `plans/*.json` 持久计划日志。若记录的持有进程已退出，该条目进入 `snapshot.incomplete_plans`，并产生 `incomplete_plan` 诊断，供调用方展示或通过 `recover_incomplete_plans()` 清理恢复。
 
@@ -69,15 +75,15 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 
 - 环境、能力与刷新：`platform_probe`
 - 设备列表和详情：`avd_files`
-- 预设机型：`android_cli`
+- 机型目录：`avdmanager`（要求 `avdmanager`），备选 `android_cli`（要求 `android`）
 - 已安装包：`installed_sdk_files`
 - 运行发现与开机状态：`runtime_discovery`（要求 `adb`）
 - 启动：`emulator_binary`（要求 `emulator` 与 `adb`）
 - 停止：`adb_emu_kill`（要求 `adb`），备选 `android_cli`（要求 `android`）
-- 远程包查询：`android_cli`（要求 `android`）
-- 包安装、移除与更新：`android_cli`（要求 `android` 与 `policy.explicit_install`）
-- 创建（含自定义硬件）：`android_cli`（要求 `android`、`emulator`、`adb`、标准 AVD 目录布局与 `policy.file_operations`）
-- 删除：`android_cli`（要求 `android`、`adb` 与标准 AVD 目录布局）
+- 远程包查询：`android_cli`（要求 `android`），备选 `sdkmanager`（要求 `sdkmanager`）
+- 包安装、移除与更新：`android_cli`（要求 `android` 与 `policy.explicit_install`），备选 `sdkmanager`（要求 `sdkmanager` 与 `policy.explicit_install`）
+- 创建（含自定义硬件）：`avdmanager`（要求 `avdmanager`、`emulator`、`adb` 与 `policy.file_operations`），备选 `android_cli`（要求 `android`、`emulator`、`adb`、标准 AVD 目录布局与 `policy.file_operations`）
+- 删除：`avdmanager`（要求 `avdmanager` 与 `adb`），备选 `android_cli`（要求 `android`、`adb` 与标准 AVD 目录布局）
 - 编辑、重命名/迁移、克隆与未完成计划恢复：`avd_files`（要求 `adb` 与 `policy.file_operations`）
 - 快照列表：`avd_files`
 - 快照保存与加载：`adb_emu_snapshot`（要求 `adb`）
@@ -87,6 +93,6 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 
 ## 异步边界
 
-登录 shell 和 Android CLI 通过统一进程执行层运行，受 `KitConfig.timeouts.command_seconds`（默认 30 秒）和进程组清理约束。平台描述、SDK 目录扫描和 `source.properties` 读取进入 Tokio blocking pool，不占用异步 worker。
+登录 shell、Java 探针和 Android CLI 通过统一进程执行层运行，受 `KitConfig.timeouts.command_seconds`（默认 30 秒）和进程组清理约束。平台描述、SDK 目录扫描和 `source.properties` 读取进入 Tokio blocking pool，不占用异步 worker。
 
 `Kit::new_async()` 和 `refresh()` 使用完整异步探测。同步的 `Kit::new()` 在独立运行时完成同一条探测路径，因此同步与异步构造不会生成语义不同的快照。

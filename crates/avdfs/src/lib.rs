@@ -330,21 +330,19 @@ pub struct CreateTransaction {
     target_id: AvdId,
     source_directory: PathBuf,
     target_directory: PathBuf,
-    backup_root: PathBuf,
-    moved: bool,
+    backup_root: Option<PathBuf>,
 }
 
 impl CreateTransaction {
     pub fn begin(
         root: impl Into<PathBuf>,
         user_root: impl Into<PathBuf>,
-        backup_root: impl Into<PathBuf>,
+        backup_root: Option<PathBuf>,
         source_id: AvdId,
         target_id: AvdId,
     ) -> Result<Self, Error> {
         let root = root.into();
         let user_root = user_root.into();
-        let backup_root = backup_root.into();
         let source_index = root.join(format!("{source_id}.ini"));
         let index = read_ini(&source_index, "read newly created AVD index")?;
         let source_directory = index
@@ -376,18 +374,20 @@ impl CreateTransaction {
             ));
         }
 
-        fs::create_dir_all(&backup_root).map_err(|error| {
-            io_error("create transaction backup directory", &backup_root, error)
-        })?;
-        let backup_result = fs::copy(&source_index, backup_root.join("index.ini"))
-            .map_err(|error| io_error("back up AVD index", &source_index, error))
-            .and_then(|_| {
-                fs::copy(&source_config, backup_root.join("config.ini"))
-                    .map_err(|error| io_error("back up AVD config", &source_config, error))
-            });
-        if let Err(error) = backup_result {
-            let _ = fs::remove_dir_all(&backup_root);
-            return Err(error);
+        if let Some(backup_root) = &backup_root {
+            fs::create_dir_all(backup_root).map_err(|error| {
+                io_error("create transaction backup directory", backup_root, error)
+            })?;
+            let backup_result = fs::copy(&source_index, backup_root.join("index.ini"))
+                .map_err(|error| io_error("back up AVD index", &source_index, error))
+                .and_then(|_| {
+                    fs::copy(&source_config, backup_root.join("config.ini"))
+                        .map_err(|error| io_error("back up AVD config", &source_config, error))
+                });
+            if let Err(error) = backup_result {
+                let _ = fs::remove_dir_all(backup_root);
+                return Err(error);
+            }
         }
 
         let target_directory = root.join(format!("{target_id}.avd"));
@@ -398,7 +398,6 @@ impl CreateTransaction {
             source_directory,
             target_directory,
             backup_root,
-            moved: false,
         })
     }
 
@@ -417,7 +416,6 @@ impl CreateTransaction {
                 return Err(io_error("move temporary AVD index", &source_index, error));
             }
         }
-        self.moved = true;
 
         let mut index = read_ini(&self.target_index(), "read moved AVD index")?;
         index.set("path", &self.target_directory.to_string_lossy());
@@ -483,11 +481,6 @@ impl CreateTransaction {
 
     pub fn compensate(&mut self) -> Result<(), Error> {
         let mut failures = Vec::new();
-        if self.moved {
-            if let Err(error) = self.restore_backups() {
-                failures.push(error.message);
-            }
-        }
         for path in [
             self.target_index(),
             self.source_index(),
@@ -498,8 +491,10 @@ impl CreateTransaction {
                 failures.push(error.message);
             }
         }
-        if let Err(error) = remove_path_if_present(&self.backup_root) {
-            failures.push(error.message);
+        if let Some(backup_root) = &self.backup_root {
+            if let Err(error) = remove_path_if_present(backup_root) {
+                failures.push(error.message);
+            }
         }
         if failures.is_empty() {
             Ok(())
@@ -509,18 +504,10 @@ impl CreateTransaction {
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
-        remove_path_if_present(&self.backup_root)
-    }
-
-    fn restore_backups(&self) -> Result<(), Error> {
-        let index_path = self.target_index();
-        let config_path = self.target_directory.join("config.ini");
-        let index = fs::read_to_string(self.backup_root.join("index.ini"))
-            .map_err(|error| io_error("read AVD index backup", &self.backup_root, error))?;
-        let config = fs::read_to_string(self.backup_root.join("config.ini"))
-            .map_err(|error| io_error("read AVD config backup", &self.backup_root, error))?;
-        atomic_write(&index_path, &index)?;
-        atomic_write(&config_path, &config)
+        if let Some(backup_root) = &self.backup_root {
+            remove_path_if_present(backup_root)?;
+        }
+        Ok(())
     }
 
     fn source_index(&self) -> PathBuf {
@@ -1142,7 +1129,7 @@ pub fn remove_created_artifacts(root: &Path, id: &AvdId) -> Result<(), Error> {
 
 pub fn recover_interrupted_create(
     avd_root: &Path,
-    backup_root: &Path,
+    backup_root: Option<&Path>,
     source_id: &AvdId,
     target_id: &AvdId,
 ) -> Result<(), Error> {
@@ -1155,8 +1142,10 @@ pub fn recover_interrupted_create(
             failures.push(error.message);
         }
     }
-    if let Err(error) = remove_path_if_present(backup_root) {
-        failures.push(error.message);
+    if let Some(backup_root) = backup_root {
+        if let Err(error) = remove_path_if_present(backup_root) {
+            failures.push(error.message);
+        }
     }
     if failures.is_empty() {
         Ok(())

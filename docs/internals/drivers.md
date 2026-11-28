@@ -4,11 +4,13 @@
 
 ## 边界
 
-当前接入三个官方可执行文件：
+当前接入五个官方可执行文件：
 
-- `android`：SDK 包管理、六个预设机型以及部分 AVD 操作
+- `android`：SDK 包管理、六个预设机型以及备选 AVD 操作
+- `sdkmanager`：备选 SDK 包列表、安装、卸载与更新
+- `avdmanager`：完整机型目录与显示名查询、按目标 ID 与自定义路径直接创建及删除 AVD
 - `emulator`：解析 AVD 列表并由运行时执行器直接启动
-- `adb`：运行实例、开机状态和停止控制
+- `adb`：运行实例、开机状态、停止控制与在线快照操作
 
 每个驱动负责单条命令的构造和解释，不负责判断领域操作应该选哪个工具、组合多个命令和文件步骤、应用调用方策略，或把工具原始结构直接暴露给公共 API。这些决策留在 `core`。因此同一个驱动解析器可以被环境探测、查询和组合计划复用。
 
@@ -28,15 +30,15 @@ core 选择实现
 
 ## 命令构造
 
-`Invocation` 保存工具种类、已探测到的可执行文件、独立参数和本次调用的环境变量。
+`Invocation` 保存工具种类、已探测到的可执行文件、独立参数、本次调用的环境变量以及可选的固定 stdin 字节。
 
-Android CLI 调用始终显式加入 `--sdk=<snapshot.paths.sdk_root>`。这使环境快照成为唯一 SDK 来源，避免用户 `~/.androidrc` 中的参数把命令重定向到另一个 SDK。只有策略值为 `no_metrics` 时才加入 `--no-metrics`。
+Android CLI 调用始终显式加入 `--sdk=<snapshot.paths.sdk_root>`，`sdkmanager` 调用始终显式加入 `--sdk_root=<snapshot.paths.sdk_root>`。这使环境快照成为唯一 SDK 来源，避免用户 `~/.androidrc` 或脚本所在位置把命令重定向到另一个 SDK。只有策略值为 `no_metrics` 时才向 Android CLI 加入 `--no-metrics`。
 
-`ToolEnvironment` 从 `PlatformPaths` 构造，并覆盖子进程中的 `ANDROID_HOME`、`ANDROID_SDK_ROOT`（两者都指向选中的 SDK）、`ANDROID_USER_HOME`、`ANDROID_AVD_HOME` 和可选 `JAVA_HOME`。它不修改当前进程或用户配置。查询调用使用 `execute`；属于长任务的调用使用 `execute_cancellable`。
+`ToolEnvironment` 从 `EnvironmentSnapshot` 构造，覆盖子进程中的 `ANDROID_HOME`、`ANDROID_SDK_ROOT`（两者都指向选中的 SDK）、`ANDROID_USER_HOME`、`ANDROID_AVD_HOME`，并注入探测通过的非空 `JAVA_HOME`（若环境探测阶段 `JAVA_HOME` 触发了 `probe_failed` 诊断则不予注入）。它不修改当前进程或用户配置。查询调用使用 `execute`；属于长任务的调用使用 `execute_cancellable` 或流式接口。
 
 ## 为什么不能相信退出码
 
-Android CLI 1.0.x 已实测在 AVD 不存在、AVD 名称冲突和 SDK 包不存在时仍返回 0。错误有时写入 stdout，有时写入 stderr。因此统一规则是：
+Android CLI 1.0.x 与 `sdkmanager` 20.0 均已实测在部分错误场景（如 AVD 不存在、名称冲突、卸载不存在的包、未接受许可而跳过安装）下返回退出码 0。错误有时写入 stdout，有时写入 stderr。因此统一规则是：
 
 1. 先在两个输出流中匹配已知错误特征
 2. 再验证这条命令自己的成功格式
@@ -48,15 +50,23 @@ Android CLI 1.0.x 已实测在 AVD 不存在、AVD 名称冲突和 SDK 包不存
 
 ## 输出规范化
 
-工具原始输出先转换为 `NormalizedOutput`。规范化只处理跨命令共有的噪声：同时按 CR 和 LF 拆分、删除 ANSI 颜色序列、删除 `Warning:` 行、删除 Android CLI 更新提示、去除空行和每行两端空白，并仍然区分 stdout 与 stderr。
+工具原始输出先转换为 `NormalizedOutput`。规范化只处理所有工具真正共有的格式清洗：删除 ANSI 颜色序列、同时按 CR 和 LF 拆分、去除每行两端空白并跳过空行，仍然区分 stdout 与 stderr。
 
-命令专用信息不能在这一阶段删除。解析失败时，诊断使用未清洗的原始输出，便于新增 fixture 和定位工具版本变化。
+注意：`NormalizedOutput` **不能**在全局删除 `Warning:` 开头的行，因为 `sdkmanager` 的包不存在错误以 `Warning: Failed to find package ...` 与 `Warning: Unable to find package ...` 输出。Android CLI 的 `Warning:` 与版本更新提示、`cmdline-tools` 的仓库加载进度前缀等工具特有噪声，均留在各自驱动的解析器内按需过滤。解析失败时，诊断使用未清洗的原始输出，便于新增 fixture 和定位工具版本变化。
 
 ## 当前解析覆盖
 
 ### Android CLI
 
 已实现版本号、`info sdk` 路径、`emulator create --list-profiles` 的六个预设机型、`sdk list --all` 的远程可安装包列表，以及首次运行未完成、AVD 不存在、名称冲突、SDK 包不存在、缺少远端仓库索引、更新触发降级和归档校验失败的错误识别。这些解析与错误分类均已接入环境探测、`Kit` 查询和长任务执行器。实测行为见 [Android CLI SDK 包管理](../findings/android-cli-sdk.md)。
+
+### sdkmanager
+
+已实现 `--list` 的可安装包解析（兼容经典管道对齐表格与新版空白分隔输出，跳过 `Loading local repository` 等进度帧及末尾 `Available Updates:` 区块）、流式进度条比例解析（将清单拉取与更新计算阶段映射为不定进度 `None`，将下载与解压阶段映射为 `0.0..=1.0` 比例），以及包不存在（含 `--uninstall` 退出码为 0 的 `Warning: Unable to find package`）、许可未接受跳过安装（退出码为 0）、远端索引不可用、Java 环境未就绪和校验和失败的错误分类。实测行为见 [cmdline-tools](../findings/cmdline-tools.md)。
+
+### avdmanager
+
+已实现 `list device` 的完整机型定义解析（提取引号内的机型 ID 与 `Name:` 显示名称，支持含空格或括号的机型 ID），以及 `create avd` / `delete avd` 的成功校验和名称冲突、AVD 不存在、系统镜像无效、机型不存在、缺少 `emulator` 包、`hardware-properties.ini` 不可读与 Java 环境未就绪的错误分类。实测行为见 [cmdline-tools](../findings/cmdline-tools.md)。
 
 ### emulator
 
@@ -82,7 +92,7 @@ fixtures/<平台>/<工具>/<版本>/<场景>.json
 
 一个 fixture 同时记录命令、退出状态、stdout、stderr、采集日期和脱敏项。写入仓库前必须用 `<SDK>`、`<HOME>` 等占位符替换机器路径，用测试前缀替换 AVD ID，记录每项脱敏，保留 CR、LF 和输出流归属，并且不“修正”工具原本不合理的退出码。
 
-当前 fixture 覆盖 macOS arm64 上的 Android CLI 1.0.15985488、emulator 37.1.11 和 adb 37.0.1。
+当前 fixture 覆盖 macOS arm64 上的 Android CLI 1.0.15985488、emulator 37.1.11、adb 37.0.1，以及 Linux arm64 容器环境下的 `sdkmanager` 20.0 与 `avdmanager` 23.0。
 
 ## 为驱动增加一条命令
 

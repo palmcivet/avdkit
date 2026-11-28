@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use model::{AvdId, Diagnostic, Error, ErrorCode};
+use model::{AvdId, Error, ErrorCode};
 use process::Output;
 
-use crate::NormalizedOutput;
+use crate::{error_with_diagnostic, unrecognized, NormalizedOutput};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -88,7 +88,7 @@ pub fn parse_snapshot_command(output: &Output, action: &str) -> Result<(), Error
         return Err(error_with_diagnostic(
             output,
             code,
-            &format!("adb emulator snapshot {action} failed: {failure}"),
+            format!("adb emulator snapshot {action} failed: {failure}"),
         ));
     }
     if normalized.lines().any(|line| {
@@ -100,7 +100,7 @@ pub fn parse_snapshot_command(output: &Output, action: &str) -> Result<(), Error
         return Err(error_with_diagnostic(
             output,
             ErrorCode::PreconditionFailed,
-            &format!("adb emulator disconnected while attempting to {action} snapshot"),
+            format!("adb emulator disconnected while attempting to {action} snapshot"),
         ));
     }
     if output.status == Some(0)
@@ -112,7 +112,7 @@ pub fn parse_snapshot_command(output: &Output, action: &str) -> Result<(), Error
     }
     Err(unrecognized(
         output,
-        &format!("adb failed to {action} emulator snapshot"),
+        format!("adb failed to {action} emulator snapshot"),
     ))
 }
 
@@ -133,21 +133,6 @@ fn parse_device(output: &Output, line: &str) -> Result<Device, Error> {
         state: state.into(),
         details,
     })
-}
-
-fn unrecognized(output: &Output, message: &str) -> Error {
-    error_with_diagnostic(output, ErrorCode::ToolOutputUnrecognized, message)
-}
-
-fn error_with_diagnostic(output: &Output, code: ErrorCode, message: &str) -> Error {
-    let mut error = Error::new(code, message);
-    error.diagnostic = Some(Box::new(Diagnostic {
-        command: None,
-        stdout: Some(output.stdout.clone()),
-        stderr: Some(output.stderr.clone()),
-        exit_status: output.status,
-    }));
-    error
 }
 
 #[cfg(test)]

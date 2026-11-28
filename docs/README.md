@@ -13,19 +13,19 @@ avdkit 把 Android 虚拟设备的生命周期做成可编程接口。它不是 
 
 ## 当前能做什么
 
-在 macOS arm64 上，公开出口已经贯通：
+在 macOS arm64 上，公开出口已经贯通两代官方工具链（Android CLI `android` 与 `cmdline-tools` 的 `sdkmanager` / `avdmanager`）：
 
-- 环境探测、能力查询（含结构化原因与可执行补救 `Remedy`）与刷新
+- 环境探测（含 Java 17+ / `JAVA_HOME` 可用性探测）、能力查询（含结构化原因与可执行补救 `Remedy`）与刷新
 - 策略与配置（`Policy`、`ToolPreference`、`Timeouts`、`backup_dir`）
-- SDK 包列表（已安装与远程可安装）、安装、移除与更新
-- Android CLI 预设机型
+- SDK 包列表（已安装与远程可安装）、安装、移除与更新（支持 `android_cli` 与 `sdkmanager`）
+- 机型目录查询（优先通过 `avdmanager` 返回完整机型目录与显示名，未安装时回退到 Android CLI 六个预设档位）
 - 从 AVD 文件读取设备列表与详情
-- 创建（含自定义硬件）、编辑、重命名/迁移、克隆计划的编译与执行（支持调用方自定义步骤与崩溃恢复），以及删除
+- 创建（有 `avdmanager` 时直接按目标 ID 与自定义目录创建，回退到 Android CLI 临时档位改写；均支持自定义硬件）、编辑、重命名/迁移、克隆计划的编译与执行（支持调用方自定义步骤与崩溃恢复），以及删除
 - 运行实例、开机状态、启动（含冷启动、指定快照、禁止保存快照、清除数据、无窗口、多实例）与停止
 - 命名快照的列表、保存、加载、删除，以及快速启动快照失效清理
 - Swift 绑定
 
-受配置、策略或布局限制的路径（例如关闭 `explicit_install` 或 `file_operations`、Android CLI 下的独立 `ANDROID_AVD_HOME`、未支持的平台）返回 `capability_unavailable`，带结构化原因码与补救建议。调用方不会看到空结果或挂起的任务。
+受配置、策略或布局限制的路径（例如关闭 `explicit_install` 或 `file_operations`、仅安装 `cmdline-tools` 但缺少 Java 17+、仅使用 Android CLI 时的独立 `ANDROID_AVD_HOME`、未支持的平台）返回 `capability_unavailable`，带结构化原因码与补救建议。调用方不会看到空结果或挂起的任务。
 
 ## 明确不做
 

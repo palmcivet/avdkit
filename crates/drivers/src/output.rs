@@ -28,15 +28,8 @@ fn clean_stream(stream: &str) -> Vec<String> {
         .split(['\r', '\n'])
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .filter(|line| !line.starts_with("Warning:"))
-        .filter(|line| !is_update_notice(line))
         .map(str::to_owned)
         .collect()
-}
-
-fn is_update_notice(line: &str) -> bool {
-    line.starts_with("A new version of Android CLI is available")
-        || line.starts_with("To update Android CLI")
 }
 
 fn strip_ansi(value: &str) -> String {
@@ -64,13 +57,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleans_ansi_warnings_updates_and_carriage_return_progress() {
+    fn cleans_ansi_and_carriage_return_progress() {
         let output = Output {
             status: Some(0),
-            stdout: "\u{1b}[32mfirst\u{1b}[0m\rsecond\nWarning: ignored\n\
-                A new version of Android CLI is available\n"
-                .into(),
-            stderr: "third\n".into(),
+            stdout: "\u{1b}[32mfirst\u{1b}[0m\rsecond\n\n".into(),
+            stderr: "  third  \r\n".into(),
         };
         let normalized = NormalizedOutput::from(&output);
         assert_eq!(normalized.stdout, ["first", "second"]);

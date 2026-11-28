@@ -116,21 +116,21 @@ impl Kit {
     /// Lists installed SDK packages.
     pub async fn list_installed(&self) -> Result<Vec<Package>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::PackagesListInstalled)?;
-        debug_assert_eq!(implementation, Implementation::InstalledSdkFiles.as_str());
+        debug_assert_eq!(implementation, Implementation::InstalledSdkFiles);
         Ok(snapshot.installed_packages)
     }
 
     /// Lists SDK packages available for installation in the remote repository.
     pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::PackagesListAvailable)?;
-        debug_assert!(
-            implementation == Implementation::AndroidCli.as_str()
-                || implementation == Implementation::SdkManager.as_str()
-        );
+        debug_assert!(matches!(
+            implementation,
+            Implementation::AndroidCli | Implementation::SdkManager
+        ));
         packages::list_available(
             &snapshot,
-            &self.config.policy,
-            &self.config.tool_preference,
+            implementation,
+            self.config.policy.android_cli_metrics,
             self.command_timeout(),
             &filter,
         )
@@ -142,12 +142,11 @@ impl Kit {
         if let Err(error) = package.validate() {
             return Operation::failed(Error::from(error));
         }
-        let (snapshot, _) = match self.snapshot_for(CapabilityId::PackagesInstall) {
+        let (snapshot, implementation) = match self.snapshot_for(CapabilityId::PackagesInstall) {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
-        let preference = self.config.tool_preference.clone();
         let package_timeout = self.package_timeout();
         let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -155,8 +154,8 @@ impl Kit {
                 let result = packages::execute_install(
                     package,
                     snapshot,
+                    implementation,
                     policy,
-                    preference,
                     package_timeout,
                     events,
                     cancellation,
@@ -173,12 +172,11 @@ impl Kit {
         if let Err(error) = package.validate() {
             return Operation::failed(Error::from(error));
         }
-        let (snapshot, _) = match self.snapshot_for(CapabilityId::PackagesRemove) {
+        let (snapshot, implementation) = match self.snapshot_for(CapabilityId::PackagesRemove) {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
-        let preference = self.config.tool_preference.clone();
         let package_timeout = self.package_timeout();
         let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -186,8 +184,8 @@ impl Kit {
                 let result = packages::execute_remove(
                     package,
                     snapshot,
+                    implementation,
                     policy,
-                    preference,
                     package_timeout,
                     events,
                     cancellation,
@@ -206,12 +204,11 @@ impl Kit {
                 return Operation::failed(Error::from(error));
             }
         }
-        let (snapshot, _) = match self.snapshot_for(CapabilityId::PackagesUpdate) {
+        let (snapshot, implementation) = match self.snapshot_for(CapabilityId::PackagesUpdate) {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
-        let preference = self.config.tool_preference.clone();
         let package_timeout = self.package_timeout();
         let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -219,8 +216,8 @@ impl Kit {
                 let result = packages::execute_update(
                     package,
                     snapshot,
+                    implementation,
                     policy,
-                    preference,
                     package_timeout,
                     events,
                     cancellation,
@@ -235,7 +232,7 @@ impl Kit {
     /// Scans AVD metadata files on the async runtime's blocking pool.
     pub async fn list_devices(&self) -> Result<Vec<Device>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesList)?;
-        debug_assert_eq!(implementation, Implementation::AvdFiles.as_str());
+        debug_assert_eq!(implementation, Implementation::AvdFiles);
         tokio::task::spawn_blocking(move || {
             avdfs::AvdStore::new(snapshot.paths.avd_root, snapshot.paths.user_root)
                 .list()
@@ -248,7 +245,7 @@ impl Kit {
     /// Reads one AVD's metadata files on the async runtime's blocking pool.
     pub async fn get_device(&self, id: &AvdId) -> Result<Device, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesGet)?;
-        debug_assert_eq!(implementation, Implementation::AvdFiles.as_str());
+        debug_assert_eq!(implementation, Implementation::AvdFiles);
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
             avdfs::AvdStore::new(snapshot.paths.avd_root, snapshot.paths.user_root)
@@ -266,7 +263,7 @@ impl Kit {
         let runner = process::Runner {
             default_timeout: self.command_timeout(),
         };
-        if implementation == Implementation::AvdManager.as_str() {
+        if implementation == Implementation::AvdManager {
             let executable = backend::tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
             let invocation =
                 drivers::Invocation::avdmanager(executable, ["list".into(), "device".into()])
@@ -274,7 +271,7 @@ impl Kit {
             let output = drivers::execute(&runner, invocation).await?;
             return drivers::avdmanager::parse_devices(&output);
         }
-        debug_assert_eq!(implementation, Implementation::AndroidCli.as_str());
+        debug_assert_eq!(implementation, Implementation::AndroidCli);
         let executable = backend::tool_path(&snapshot, &snapshot.tool_names.android)?;
         let invocation = drivers::Invocation::android(
             executable,
@@ -377,11 +374,12 @@ impl Kit {
             PlanIntent::DuplicateDevice { .. } => CapabilityId::DevicesPlanDuplicate,
             _ => return Operation::not_implemented("this plan intent"),
         };
-        let (snapshot, _) = match self.snapshot_for(required_capability) {
+        let (snapshot, implementation) = match self.snapshot_for(required_capability) {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        let options = self.execution_options();
+        let mut options = self.execution_options();
+        options.selected_implementation = Some(implementation);
         let refresh_after_create = self.config.policy.implicit_install;
         let kit = self.clone();
         let custom = executor::CustomStepContext {
@@ -438,11 +436,12 @@ impl Kit {
 
     /// Starts an operation that deletes an AVD.
     pub fn delete_device(&self, id: AvdId) -> Operation {
-        let (snapshot, _) = match self.snapshot_for(CapabilityId::DevicesDelete) {
+        let (snapshot, implementation) = match self.snapshot_for(CapabilityId::DevicesDelete) {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        let options = self.execution_options();
+        let mut options = self.execution_options();
+        options.selected_implementation = Some(implementation);
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(executor::execute_delete(
                 id,
@@ -457,7 +456,7 @@ impl Kit {
     /// Lists discovered running emulator instances.
     pub async fn running(&self) -> Result<Vec<RunningInstance>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::RuntimeRunning)?;
-        debug_assert_eq!(implementation, Implementation::RuntimeDiscovery.as_str());
+        debug_assert_eq!(implementation, Implementation::RuntimeDiscovery);
         let timeouts = runtime::LifecycleTimeouts::from_config(&self.config.timeouts);
         runtime::running(&snapshot, timeouts).await
     }
@@ -538,7 +537,7 @@ impl Kit {
     /// Lists saved snapshots for an AVD.
     pub async fn list_snapshots(&self, id: &AvdId) -> Result<Vec<Snapshot>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::SnapshotsList)?;
-        debug_assert_eq!(implementation, Implementation::AvdFiles.as_str());
+        debug_assert_eq!(implementation, Implementation::AvdFiles);
         snapshots::list(&snapshot, id).await
     }
 
@@ -548,7 +547,7 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot.as_str());
+        debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot);
         let timeouts = self.snapshot_timeouts();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(snapshots::execute_save(
@@ -568,7 +567,7 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot.as_str());
+        debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot);
         let timeouts = self.snapshot_timeouts();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(snapshots::execute_load(
@@ -589,8 +588,8 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        let use_adb = implementation == Implementation::AdbEmuSnapshot.as_str();
-        debug_assert!(use_adb || implementation == Implementation::AvdFiles.as_str());
+        let use_adb = implementation == Implementation::AdbEmuSnapshot;
+        debug_assert!(use_adb || implementation == Implementation::AvdFiles);
         let allow_file_operations = self.config.policy.file_operations;
         let timeouts = self.snapshot_timeouts();
         Operation::spawn(move |_operation_id, events, cancellation| {
@@ -612,7 +611,7 @@ impl Kit {
         capability: CapabilityId,
     ) -> Result<(EnvironmentSnapshot, bool, AndroidCliMetrics), Error> {
         let (snapshot, implementation) = self.snapshot_for(capability)?;
-        let use_adb = implementation == Implementation::AdbEmuKill.as_str();
+        let use_adb = implementation == Implementation::AdbEmuKill;
         Ok((snapshot, use_adb, self.config.policy.android_cli_metrics))
     }
 
@@ -649,6 +648,7 @@ impl Kit {
         executor::ExecutionOptions {
             policy: self.config.policy.clone(),
             tool_preference: self.config.tool_preference.clone(),
+            selected_implementation: None,
             command_timeout: self.command_timeout(),
             adb_query_timeout: self.adb_query_timeout(),
             package_timeout: self.package_timeout(),
@@ -695,7 +695,10 @@ impl Kit {
             .map_err(|_| Error::new(ErrorCode::Internal, "environment lock is poisoned"))
     }
 
-    fn snapshot_for(&self, id: CapabilityId) -> Result<(EnvironmentSnapshot, String), Error> {
+    fn snapshot_for(
+        &self,
+        id: CapabilityId,
+    ) -> Result<(EnvironmentSnapshot, Implementation), Error> {
         let report = self
             .report
             .read()
@@ -706,7 +709,9 @@ impl Kit {
             .map(|capability| &capability.state)
         {
             Some(CapabilityState::Available { implementation }) => {
-                Ok((report.snapshot.clone(), implementation.clone()))
+                let parsed = Implementation::from_name(implementation)
+                    .ok_or_else(|| Error::not_implemented(id.as_str()))?;
+                Ok((report.snapshot.clone(), parsed))
             }
             Some(CapabilityState::Unavailable { reasons }) => Err(Error::capability_unavailable(
                 format!("{} is unavailable", id.as_str()),

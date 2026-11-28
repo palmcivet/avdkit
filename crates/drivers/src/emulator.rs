@@ -1,7 +1,7 @@
-use model::{AvdId, Diagnostic, Error, ErrorCode};
+use model::{AvdId, Error};
 use process::Output;
 
-use crate::NormalizedOutput;
+use crate::{unrecognized, NormalizedOutput};
 
 pub fn parse_avd_ids(output: &Output) -> Result<Vec<AvdId>, Error> {
     let normalized = NormalizedOutput::from(output);
@@ -26,17 +26,6 @@ fn looks_like_avd_id(line: &str) -> bool {
         && !line.starts_with("INFO")
         && !line.starts_with("WARNING")
         && !line.starts_with("ERROR")
-}
-
-fn unrecognized(output: &Output, message: &str) -> Error {
-    let mut error = Error::new(ErrorCode::ToolOutputUnrecognized, message);
-    error.diagnostic = Some(Box::new(Diagnostic {
-        command: None,
-        stdout: Some(output.stdout.clone()),
-        stderr: Some(output.stderr.clone()),
-        exit_status: output.status,
-    }));
-    error
 }
 
 #[cfg(test)]

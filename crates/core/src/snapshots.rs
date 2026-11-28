@@ -374,7 +374,7 @@ async fn acquire_snapshot_locks(
     cancellation: &CancellationToken,
 ) -> Result<SnapshotLocks, Error> {
     let keys = vec![id.to_string()];
-    let process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    let process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &keys)?;
     check_cancelled(cancellation)?;
     let avd_root = snapshot.paths.avd_root.clone();
     let user_root = snapshot.paths.user_root.clone();

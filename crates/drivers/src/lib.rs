@@ -11,7 +11,10 @@ pub mod sdkmanager;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use model::{AndroidCliMetrics, EnvironmentSnapshot, Error, PlatformPaths};
+use model::{
+    AndroidCliMetrics, Diagnostic, EnvironmentDiagnosticCode, EnvironmentSnapshot, Error,
+    ErrorCode, Reason, ReasonCode, Remedy, ValueSource,
+};
 use process::{CancellationToken, CommandSpec, Output, Runner};
 
 pub use output::NormalizedOutput;
@@ -42,24 +45,30 @@ pub struct ToolEnvironment {
     pub java_home: Option<PathBuf>,
 }
 
-impl From<&PlatformPaths> for ToolEnvironment {
-    fn from(paths: &PlatformPaths) -> Self {
-        Self {
-            sdk_root: paths.sdk_root.clone(),
-            user_root: paths.user_root.clone(),
-            avd_root: paths.avd_root.clone(),
-            java_home: None,
-        }
-    }
-}
-
 impl From<&EnvironmentSnapshot> for ToolEnvironment {
     fn from(snapshot: &EnvironmentSnapshot) -> Self {
-        let java_home = snapshot
-            .environment
-            .iter()
-            .find(|entry| entry.name == "JAVA_HOME")
-            .map(|entry| PathBuf::from(&entry.value));
+        let java_probe_failed = snapshot.diagnostics.iter().any(|diag| {
+            diag.code == EnvironmentDiagnosticCode::ProbeFailed
+                && diag.values.iter().any(|val| val.name == "JAVA_HOME")
+        });
+        let java_home = if java_probe_failed {
+            None
+        } else {
+            [
+                ValueSource::CallerOverride,
+                ValueSource::ProcessEnvironment,
+                ValueSource::LoginShell,
+                ValueSource::PlatformDefault,
+            ]
+            .into_iter()
+            .find_map(|source| {
+                snapshot
+                    .environment
+                    .iter()
+                    .find(|entry| entry.name == "JAVA_HOME" && entry.source == source)
+                    .map(|entry| PathBuf::from(&entry.value))
+            })
+        };
         Self {
             sdk_root: snapshot.paths.sdk_root.clone(),
             user_root: snapshot.paths.user_root.clone(),
@@ -219,6 +228,52 @@ pub async fn execute_cancellable(
     runner
         .run_cancellable(invocation.command(), cancellation)
         .await
+}
+
+pub(crate) fn unrecognized(output: &Output, message: impl Into<String>) -> Error {
+    error_with_diagnostic(output, ErrorCode::ToolOutputUnrecognized, message)
+}
+
+pub(crate) fn error_with_diagnostic(
+    output: &Output,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> Error {
+    let mut error = Error::new(code, message);
+    error.diagnostic = Some(Box::new(Diagnostic {
+        command: None,
+        stdout: Some(output.stdout.clone()),
+        stderr: Some(output.stderr.clone()),
+        exit_status: output.status,
+    }));
+    error
+}
+
+pub(crate) fn is_cmdline_tools_java_error(lower_line: &str) -> bool {
+    lower_line.contains("java_home is set to an invalid directory")
+        || lower_line.contains("java_home is not set and no 'java' command could be found")
+        || lower_line.contains("this tool requires jdk")
+        || lower_line.contains("unable to locate a java runtime")
+}
+
+pub(crate) fn java_not_ready_error(output: &Output, tool_name: &str) -> Error {
+    let message = format!("Java 17 or later is required to run {tool_name}");
+    let mut error = error_with_diagnostic(output, ErrorCode::PreconditionFailed, message.clone());
+    error.reasons = vec![Reason::with_remedies(
+        ReasonCode::ToolNotReady,
+        message,
+        vec![Remedy::manual(
+            "install Java 17 or later and ensure JAVA_HOME or `java` is on PATH",
+            None,
+        )],
+    )];
+    error
+}
+
+pub(crate) fn is_cmdline_tools_progress_prefix(line: &str) -> bool {
+    line.starts_with("Loading package information")
+        || line.starts_with("Loading local repository")
+        || line.starts_with("Warning:")
 }
 
 #[cfg(test)]

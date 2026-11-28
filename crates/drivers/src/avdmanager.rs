@@ -1,7 +1,10 @@
-use model::{Diagnostic, Error, ErrorCode, Field, Profile, ProfileId, Reason, ReasonCode, Remedy};
+use model::{Error, ErrorCode, Field, Profile, ProfileId};
 use process::Output;
 
-use crate::NormalizedOutput;
+use crate::{
+    error_with_diagnostic, is_cmdline_tools_java_error, is_cmdline_tools_progress_prefix,
+    java_not_ready_error, unrecognized, NormalizedOutput,
+};
 
 pub fn parse_devices(output: &Output) -> Result<Vec<Profile>, Error> {
     let normalized = NormalizedOutput::from(output);
@@ -19,43 +22,17 @@ pub fn parse_devices(output: &Output) -> Result<Vec<Profile>, Error> {
         .map(String::as_str)
         .filter(|line| !is_progress_line(line))
         .collect::<Vec<_>>();
-    if lines.is_empty() {
-        return Err(unrecognized(output, "avdmanager device list is empty"));
-    }
-
-    if let Some(header_index) = lines
+    let Some(header_index) = lines
         .iter()
         .position(|line| line.eq_ignore_ascii_case("available devices definitions:"))
-    {
-        return parse_verbose_devices(output, &lines[header_index + 1..]);
-    }
-
-    let ids = parse_compact_lines(output, &lines)?;
-    Ok(ids
-        .into_iter()
-        .map(|id| Profile {
-            id,
-            display_name: Field::Unavailable,
-        })
-        .collect())
-}
-
-pub fn parse_compact_devices(output: &Output) -> Result<Vec<ProfileId>, Error> {
-    let normalized = NormalizedOutput::from(output);
-    reject_known_error(output, &normalized)?;
-    if normalized.status != Some(0) {
+    else {
         return Err(unrecognized(
             output,
-            "avdmanager compact list device command failed",
+            "avdmanager device list header is missing",
         ));
-    }
-    let lines = normalized
-        .stdout
-        .iter()
-        .map(String::as_str)
-        .filter(|line| !is_progress_line(line))
-        .collect::<Vec<_>>();
-    parse_compact_lines(output, &lines)
+    };
+
+    parse_verbose_devices(output, &lines[header_index + 1..])
 }
 
 pub fn check_known_errors(output: &Output) -> Result<(), Error> {
@@ -131,47 +108,13 @@ fn parse_quoted_id(rest: &str) -> Option<&str> {
     (end >= start).then(|| &rest[start..end])
 }
 
-fn parse_compact_lines(output: &Output, lines: &[&str]) -> Result<Vec<ProfileId>, Error> {
-    if lines.is_empty() {
-        return Err(unrecognized(
-            output,
-            "avdmanager compact device list is empty",
-        ));
-    }
-    lines
-        .iter()
-        .map(|line| {
-            if is_unrecognized_compact_line(line) {
-                return Err(unrecognized(
-                    output,
-                    "avdmanager compact device output has unexpected line",
-                ));
-            }
-            ProfileId::new((*line).to_owned())
-                .map_err(|_| unrecognized(output, "avdmanager device identifier is invalid"))
-        })
-        .collect()
-}
-
-fn is_unrecognized_compact_line(line: &str) -> bool {
-    line.is_empty()
-        || line.contains(':')
-        || line.starts_with('-')
-        || line.starts_with("Usage")
-        || line.starts_with("Valid actions")
-        || line.starts_with("Action ")
-        || line.starts_with("Error")
-}
-
 fn is_progress_line(line: &str) -> bool {
-    line.starts_with("Loading local repository")
-        || line.starts_with("Loading package information")
+    is_cmdline_tools_progress_prefix(line)
         || crate::sdkmanager::parse_progress_ratio(line).is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KnownAvdManagerError {
-    JavaNotReady,
     AvdAlreadyExists,
     AvdNotFound,
     PackageNotFound,
@@ -183,10 +126,6 @@ enum KnownAvdManagerError {
 impl KnownAvdManagerError {
     fn code_and_message(self) -> (ErrorCode, &'static str) {
         match self {
-            Self::JavaNotReady => (
-                ErrorCode::PreconditionFailed,
-                "Java 17 or later is required to run avdmanager",
-            ),
             Self::AvdAlreadyExists => (
                 ErrorCode::NameConflict,
                 "Android virtual device already exists",
@@ -218,13 +157,10 @@ impl KnownAvdManagerError {
 fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<(), Error> {
     for line in normalized.lines() {
         let lower = line.to_ascii_lowercase();
-        let known = if lower.contains("java_home is set to an invalid directory")
-            || lower.contains("java_home is not set and no 'java' command could be found")
-            || lower.contains("this tool requires jdk")
-            || lower.contains("unable to locate a java runtime")
-        {
-            Some(KnownAvdManagerError::JavaNotReady)
-        } else if line.contains("already exists") {
+        if is_cmdline_tools_java_error(&lower) {
+            return Err(java_not_ready_error(output, "avdmanager"));
+        }
+        let known = if line.contains("already exists") {
             Some(KnownAvdManagerError::AvdAlreadyExists)
         } else if line.contains("There is no Android Virtual Device named")
             || line.contains("doesn't exist")
@@ -245,36 +181,10 @@ fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<
         };
         if let Some(kind) = known {
             let (code, message) = kind.code_and_message();
-            let mut error = error_with_diagnostic(output, code, message);
-            if kind == KnownAvdManagerError::JavaNotReady {
-                error.reasons = vec![Reason::with_remedies(
-                    ReasonCode::ToolNotReady,
-                    message,
-                    vec![Remedy::manual(
-                        "install Java 17 or later and configure JAVA_HOME",
-                        None,
-                    )],
-                )];
-            }
-            return Err(error);
+            return Err(error_with_diagnostic(output, code, message));
         }
     }
     Ok(())
-}
-
-fn unrecognized(output: &Output, message: &str) -> Error {
-    error_with_diagnostic(output, ErrorCode::ToolOutputUnrecognized, message)
-}
-
-fn error_with_diagnostic(output: &Output, code: ErrorCode, message: &str) -> Error {
-    let mut error = Error::new(code, message);
-    error.diagnostic = Some(Box::new(Diagnostic {
-        command: None,
-        stdout: Some(output.stdout.clone()),
-        stderr: Some(output.stderr.clone()),
-        exit_status: output.status,
-    }));
-    error
 }
 
 #[cfg(test)]
@@ -306,23 +216,6 @@ mod tests {
             medium.display_name.as_value().map(String::as_str),
             Some("Medium Phone")
         );
-    }
-
-    #[test]
-    fn replays_recorded_compact_device_list() {
-        let output = Fixture::load(include_str!(
-            "../../../fixtures/linux-arm64/avdmanager/23.0/list-device-compact.json"
-        ))
-        .output();
-        let compact = parse_compact_devices(&output).unwrap();
-        assert_eq!(compact.len(), 8);
-        assert!(compact.iter().any(|id| id.as_str() == "Galaxy Nexus"));
-
-        let profiles = parse_devices(&output).unwrap();
-        assert_eq!(profiles.len(), 8);
-        assert!(profiles
-            .iter()
-            .all(|profile| profile.display_name.as_value().is_none()));
     }
 
     #[test]

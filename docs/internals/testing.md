@@ -72,3 +72,18 @@ AVDKIT_INTEGRATION=1 cargo test -p avdkit --test macos_arm64_integration -- --no
 测试作用域退出时还会按 AVD ID 查找并停止残留 emulator，再删除隔离目录。
 
 测试只消费已经安装的系统镜像，不隐式下载、不接受许可协议。没有兼容镜像时测试会明确失败并提示先安装镜像，避免常规集成测试意外产生数 GB 网络流量。
+
+## `cmdline-tools` 容器集成测试
+
+为避免在本机安装 JDK 与 `cmdline-tools`，`avdmanager` / `sdkmanager` 的真实工具验证在隔离的 Podman 容器中运行。预先启动装有 OpenJDK 17 与 `cmdline-tools`（及最小 SDK 元数据）并挂载临时目录的容器后，可通过 `AVDKIT_CMDLINE_INTEGRATION=1`（可选用 `AVDKIT_TEST_CONTAINER` 指定容器名）触发：
+
+```sh
+AVDKIT_CMDLINE_INTEGRATION=1 cargo test -p avdkit --test macos_arm64_integration cmdline_tools_container_integration -- --nocapture
+```
+
+该测试构造指向容器内 `java`、`avdmanager`、`sdkmanager` 的本地隔离 SDK 与 `JAVA_HOME`，依次验证：
+
+1. 环境探测识别 `JAVA_HOME` 并将 `devices_profiles`、`devices_plan_create`、`devices_delete` 路由到 `avdmanager`
+2. `Kit::profiles()` 返回 `avdmanager list device` 的完整机型目录及显示名称
+3. 在独立的自定义 `ANDROID_AVD_HOME` 下、且已存在同名档位 AVD（`medium_phone`）的场景中，通过 `avdmanager` 直接按目标 ID 与 `-p` 自定义路径完成设备创建与自定义硬件配置改写，且不触碰已有档位 AVD
+4. 通过 `avdmanager` 删除新创建的测试 AVD 并确认磁盘产物已清理

@@ -10,7 +10,7 @@ use avdfs as _;
 use avdkit::{
     environment_prefix, test_avd_prefix, AvdId, BootStatus, CreateDeviceDraft, ErrorCode,
     HardwareConfig, Kit, KitConfig, Operation, OperationResult, PackageKind, ProfileId,
-    StartOptions,
+    StartOptions, PRODUCT_NAME,
 };
 use drivers as _;
 use environment as _;
@@ -18,6 +18,8 @@ use model as _;
 use platform as _;
 use process as _;
 use serde_json as _;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn integration_enabled() -> bool {
     env::var(format!("{}INTEGRATION", environment_prefix())).as_deref() == Ok("1")
@@ -149,6 +151,7 @@ async fn create_start_stop_delete_lifecycle() {
     if !integration_enabled() {
         return;
     }
+    let _env_guard = ENV_LOCK.lock().await;
 
     let id = AvdId::new(format!(
         "{}integration_{}",
@@ -272,14 +275,53 @@ async fn create_start_stop_delete_lifecycle() {
     drop(isolated);
 }
 
+struct IsolatedCmdlineHome {
+    root: PathBuf,
+    prev_home: Option<String>,
+    prev_user: Option<String>,
+    prev_avd: Option<String>,
+    prev_java: Option<String>,
+}
+
+impl IsolatedCmdlineHome {
+    fn install(root: PathBuf, user_home: &Path, custom_avd_home: &Path, java_home: &Path) -> Self {
+        let prev_home = env::var("HOME").ok();
+        let prev_user = env::var("ANDROID_USER_HOME").ok();
+        let prev_avd = env::var("ANDROID_AVD_HOME").ok();
+        let prev_java = env::var("JAVA_HOME").ok();
+        env::set_var("HOME", root.join("home"));
+        env::set_var("ANDROID_USER_HOME", user_home);
+        env::set_var("ANDROID_AVD_HOME", custom_avd_home);
+        env::set_var("JAVA_HOME", java_home);
+        Self {
+            root,
+            prev_home,
+            prev_user,
+            prev_avd,
+            prev_java,
+        }
+    }
+}
+
+impl Drop for IsolatedCmdlineHome {
+    fn drop(&mut self) {
+        IsolatedAndroidHome::restore("HOME", &self.prev_home);
+        IsolatedAndroidHome::restore("ANDROID_USER_HOME", &self.prev_user);
+        IsolatedAndroidHome::restore("ANDROID_AVD_HOME", &self.prev_avd);
+        IsolatedAndroidHome::restore("JAVA_HOME", &self.prev_java);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 #[tokio::test]
 async fn cmdline_tools_container_integration() {
     if !cmdline_integration_enabled() {
         return;
     }
+    let _env_guard = ENV_LOCK.lock().await;
 
-    let container =
-        env::var("AVDKIT_TEST_CONTAINER").unwrap_or_else(|_| "avdkit-test-cmdline".to_owned());
+    let container = env::var(format!("{}TEST_CONTAINER", environment_prefix()))
+        .unwrap_or_else(|_| format!("{PRODUCT_NAME}-test-cmdline"));
     let root = env::temp_dir().join(format!(
         "{}cmdline_integration_{}",
         test_avd_prefix(),
@@ -357,14 +399,7 @@ async fn cmdline_tools_container_integration() {
     );
     write_exec(&sdk_dir.join("emulator/emulator"), "#!/bin/sh\nexit 0\n");
 
-    let prev_home = env::var("HOME").ok();
-    let prev_user = env::var("ANDROID_USER_HOME").ok();
-    let prev_avd = env::var("ANDROID_AVD_HOME").ok();
-    let prev_java = env::var("JAVA_HOME").ok();
-    env::set_var("HOME", root.join("home"));
-    env::set_var("ANDROID_USER_HOME", &user_home);
-    env::set_var("ANDROID_AVD_HOME", &custom_avd_home);
-    env::set_var("JAVA_HOME", &java_home);
+    let isolated = IsolatedCmdlineHome::install(root, &user_home, &custom_avd_home, &java_home);
 
     let kit = Kit::new_async(KitConfig {
         sdk_root: Some(sdk_dir.clone()),
@@ -471,10 +506,5 @@ async fn cmdline_tools_container_integration() {
         kit.get_device(&target_id).await.unwrap_err().code,
         ErrorCode::DeviceNotFound
     );
-
-    IsolatedAndroidHome::restore("HOME", &prev_home);
-    IsolatedAndroidHome::restore("ANDROID_USER_HOME", &prev_user);
-    IsolatedAndroidHome::restore("ANDROID_AVD_HOME", &prev_avd);
-    IsolatedAndroidHome::restore("JAVA_HOME", &prev_java);
-    let _ = fs::remove_dir_all(&root);
+    drop(isolated);
 }

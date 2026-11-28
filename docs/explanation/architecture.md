@@ -25,13 +25,13 @@ flowchart LR
     Kit --> Model[公共模型与错误]
 ```
 
-例如，查询预设机型时：
+例如，查询机型目录时：
 
-1. `Kit.profiles()` 检查 `devices_profiles` 能力。
-2. 环境快照给出 Android CLI 路径、SDK 路径和 Android 用户目录。
-3. `drivers` 构造 `android --sdk=<SDK> emulator create --list-profiles`。
+1. `Kit.profiles()` 检查 `devices_profiles` 能力，按路由选中 `avdmanager`（或备选 `android_cli`）。
+2. 环境快照给出已验证的工具路径、SDK 路径、Android 用户目录以及可选 `JAVA_HOME`。
+3. `drivers` 构造 `avdmanager list device`（或 `android --sdk=<SDK> emulator create --list-profiles`）。
 4. `process` 负责超时、输出捕获和进程组清理。
-5. 驱动验证输出格式，`core` 将 ID 转换为 `Profile`。
+5. 驱动验证输出格式，`core` 将结果转换为统一的 `Profile` 列表。
 
 调用方视角见[概念](../guide/concepts.md)。
 
@@ -106,13 +106,13 @@ model     → 无 workspace 依赖
 
 当前真正贯通公开出口的功能是：
 
-- 环境探测、能力查询（含结构化原因与补救建议）与刷新
+- 环境探测（含 Java 17+ / `JAVA_HOME` 可用性校验）、能力查询（含结构化原因与补救建议）与刷新
 - 配置与策略：SDK 根目录覆盖、`Policy`（隐式安装、显式包管理开关、许可自动接受、文件操作开关、`--no-metrics`）、`ToolPreference` 路由偏好、`Timeouts` 五类超时覆盖与 `backup_dir` 事务备份目录
-- SDK 包列表（已安装与远程可安装）、安装、移除与更新
-- Android CLI 预设机型查询
+- SDK 包列表（已安装与远程可安装）、安装、移除与更新（支持 `android_cli` 与 `sdkmanager`）
+- 机型目录查询（`avdmanager` 完整机型目录与显示名，备选 Android CLI 预设档位）
 - AVD 文件设备列表与详情
-- 创建、编辑、迁移、克隆计划的编译与执行（含自定义步骤与中断恢复）
-- AVD 删除
+- 创建（`avdmanager` 直接创建与 Android CLI 备选创建）、编辑、迁移、克隆计划的编译与执行（含自定义步骤与中断恢复）
+- AVD 删除（`avdmanager` 与 Android CLI）
 - 运行实例、开机状态、启动与停止
 - AVD 快照列表、保存、加载、删除与快速启动快照失效清理
 - Swift UniFFI 绑定和仅含 macOS arm64 切片的 XCFramework

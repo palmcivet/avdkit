@@ -1,12 +1,26 @@
 use std::{path::PathBuf, str::FromStr};
 
 use model::{
-    Diagnostic, Error, ErrorCode, Field, Package, PackageId, ProfileId, Reason, ReasonCode, Remedy,
-    Revision,
+    Error, ErrorCode, Field, Package, PackageId, ProfileId, Reason, ReasonCode, Remedy, Revision,
 };
 use process::Output;
 
-use crate::NormalizedOutput;
+use crate::{error_with_diagnostic, unrecognized, NormalizedOutput};
+
+fn stdout_lines(normalized: &NormalizedOutput) -> Vec<&str> {
+    normalized
+        .stdout
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !is_android_noise_line(line))
+        .collect()
+}
+
+fn is_android_noise_line(line: &str) -> bool {
+    line.starts_with("Warning:")
+        || line.starts_with("A new version of Android CLI is available")
+        || line.starts_with("To update Android CLI")
+}
 
 pub fn parse_version(output: &Output) -> Result<Revision, Error> {
     let normalized = NormalizedOutput::from(output);
@@ -14,10 +28,11 @@ pub fn parse_version(output: &Output) -> Result<Revision, Error> {
     if normalized.status != Some(0) {
         return Err(unrecognized(output, "Android CLI version command failed"));
     }
-    let Some(version) = normalized.stdout.first() else {
+    let lines = stdout_lines(&normalized);
+    let Some(version) = lines.first() else {
         return Err(unrecognized(output, "Android CLI version is missing"));
     };
-    if normalized.stdout.len() != 1 {
+    if lines.len() != 1 {
         return Err(unrecognized(
             output,
             "Android CLI version output has unexpected lines",
@@ -29,13 +44,14 @@ pub fn parse_version(output: &Output) -> Result<Revision, Error> {
 pub fn parse_sdk_root(output: &Output) -> Result<PathBuf, Error> {
     let normalized = NormalizedOutput::from(output);
     reject_known_error(output, &normalized)?;
-    if normalized.status != Some(0) || normalized.stdout.len() != 1 {
+    let lines = stdout_lines(&normalized);
+    if normalized.status != Some(0) || lines.len() != 1 {
         return Err(unrecognized(
             output,
             "Android CLI SDK root output is invalid",
         ));
     }
-    let path = PathBuf::from(&normalized.stdout[0]);
+    let path = PathBuf::from(lines[0]);
     if !path.is_absolute() {
         return Err(unrecognized(output, "Android CLI SDK root is not absolute"));
     }
@@ -45,12 +61,12 @@ pub fn parse_sdk_root(output: &Output) -> Result<PathBuf, Error> {
 pub fn parse_profiles(output: &Output) -> Result<Vec<ProfileId>, Error> {
     let normalized = NormalizedOutput::from(output);
     reject_known_error(output, &normalized)?;
-    if normalized.status != Some(0) || normalized.stdout.is_empty() {
+    let lines = stdout_lines(&normalized);
+    if normalized.status != Some(0) || lines.is_empty() {
         return Err(unrecognized(output, "Android CLI profile list is missing"));
     }
-    normalized
-        .stdout
-        .iter()
+    lines
+        .into_iter()
         .map(|line| {
             if line.chars().any(char::is_whitespace) {
                 return Err(unrecognized(
@@ -58,7 +74,7 @@ pub fn parse_profiles(output: &Output) -> Result<Vec<ProfileId>, Error> {
                     "Android CLI profile identifier is invalid",
                 ));
             }
-            ProfileId::new(line.clone())
+            ProfileId::new(line.to_owned())
                 .map_err(|_| unrecognized(output, "Android CLI profile identifier is invalid"))
         })
         .collect()
@@ -82,7 +98,7 @@ pub fn parse_sdk_list(output: &Output) -> Result<Vec<Package>, Error> {
     let mut saw_available_section = false;
     let mut available = Vec::new();
 
-    for line in &normalized.stdout {
+    for line in stdout_lines(&normalized) {
         if line == "Installed packages:" {
             section = Section::Installed;
             continue;
@@ -248,21 +264,6 @@ fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<
         }
     }
     Ok(())
-}
-
-fn unrecognized(output: &Output, message: &str) -> Error {
-    error_with_diagnostic(output, ErrorCode::ToolOutputUnrecognized, message)
-}
-
-fn error_with_diagnostic(output: &Output, code: ErrorCode, message: &str) -> Error {
-    let mut error = Error::new(code, message);
-    error.diagnostic = Some(Box::new(Diagnostic {
-        command: None,
-        stdout: Some(output.stdout.clone()),
-        stderr: Some(output.stderr.clone()),
-        exit_status: output.status,
-    }));
-    error
 }
 
 #[cfg(test)]

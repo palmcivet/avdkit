@@ -227,15 +227,8 @@ impl Runner {
             .map_err(spawn_error)?;
         let mut process_group = child.id().map(platform::ProcessGroup::for_child);
 
-        if let Some(input) = spec.stdin {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(&input)
-                    .await
-                    .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
-            }
-        }
-
+        let stdin_pipe = child.stdin.take();
+        let stdin_input = spec.stdin;
         let stdout_pipe = child
             .stdout
             .take()
@@ -248,7 +241,8 @@ impl Runner {
         let collect = async {
             let stdout_observer = observer.clone();
             let stderr_observer = observer;
-            let (status, stdout, stderr) = tokio::try_join!(
+            let (_, status, stdout, stderr) = tokio::try_join!(
+                write_stdin(stdin_pipe, stdin_input),
                 async { child.wait().await.map_err(wait_error) },
                 read_stream(stdout_pipe, LogStream::Stdout, stdout_observer),
                 read_stream(stderr_pipe, LogStream::Stderr, stderr_observer),
@@ -284,6 +278,24 @@ impl Runner {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+async fn write_stdin(
+    pipe: Option<tokio::process::ChildStdin>,
+    input: Option<Vec<u8>>,
+) -> Result<(), Error> {
+    let (Some(mut pipe), Some(input)) = (pipe, input) else {
+        return Ok(());
+    };
+    match pipe.write_all(&input).await {
+        Ok(()) => match pipe.shutdown().await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(Error::new(ErrorCode::Internal, error.to_string())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(Error::new(ErrorCode::Internal, error.to_string())),
     }
 }
 
@@ -398,8 +410,21 @@ mod tests {
                 eprintln!("warn 1");
             }
             Ok("sleep") => thread::sleep(Duration::from_secs(120)),
+            Ok("early_exit") => {
+                eprintln!("early failure before reading stdin");
+                std::process::exit(1);
+            }
             _ => {}
         }
+    }
+
+    #[tokio::test]
+    async fn ignores_broken_pipe_when_child_exits_before_consuming_stdin() {
+        let mut spec = helper_spec("early_exit");
+        spec.stdin = Some(vec![b'y'; 512 * 1024]);
+        let output = Runner::default().run(spec).await.unwrap();
+        assert_eq!(output.status, Some(1));
+        assert!(output.stderr.contains("early failure before reading stdin"));
     }
 
     #[tokio::test]

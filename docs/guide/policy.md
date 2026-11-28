@@ -38,7 +38,7 @@ let kit = Kit::new_async(config).await?;
 `implicit_install` 默认为 `false`。
 
 - 为 `false` 时：创建计划预检发现目标系统镜像未安装，直接返回 `package_not_found`，并在 `Error.reasons` 中附带指向 `packages_install` 的 `LibraryOperation` 补救建议。
-- 为 `true` 时：创建计划预检先按 `license_acceptance` 检查 SDK 许可状态；进入 `create` 步骤后，先复用包安装链路下载并解压缺失的系统镜像（实时转发 `Event::Log` 与 `Event::Progress`），确认镜像在磁盘就绪后再调用 Android CLI 创建临时设备，并在操作结束时自动刷新缓存的 SDK 包快照。若后续步骤失败触发回滚，新创建的 AVD 会被清除，已安装入 SDK 的系统镜像保留并发出 `Event::Warning`。
+- 为 `true` 时：创建计划预检先确认有可用的包管理工具（`android_cli` 或 `sdkmanager`）并按 `license_acceptance` 检查 SDK 许可状态；进入 `create` 步骤后，先复用包安装链路下载并解压缺失的系统镜像（实时转发 `Event::Log` 与 `Event::Progress`），确认镜像在磁盘就绪后再调用 `avdmanager` 或 Android CLI 创建设备，并在操作结束时自动刷新缓存的 SDK 包快照。若后续步骤失败触发回滚，新创建的 AVD 会被清除，已安装入 SDK 的系统镜像保留并发出 `Event::Warning`。
 
 它与 `explicit_install` 相互独立：禁止“创建时顺便安装”不等于禁止调用方显式调用 `install`；反之，关闭 `explicit_install` 但开启 `implicit_install` 时，创建计划仍可按策略补齐镜像。
 
@@ -71,7 +71,7 @@ let kit = Kit::new_async(config).await?;
 
 ## 工具偏好（`tool_preference`）
 
-`KitConfig.tool_preference` 描述当同一能力存在多个候选实现时优先选用哪一个（例如 `runtime_stop` 在 `adb_emu_kill` 与 `android_cli` 之间选择，`snapshots_delete` 在 `adb_emu_snapshot` 与 `avd_files` 之间选择）。它不会放宽 `Policy` 权限，因此单独放在 `Policy` 之外。
+`KitConfig.tool_preference` 描述当同一能力存在多个候选实现时优先选用哪一个（例如 `devices_profiles`、`devices_plan_create`、`devices_delete` 在 `avdmanager` 与 `android_cli` 之间选择，`packages_*` 在 `android_cli` 与 `sdkmanager` 之间选择，`runtime_stop` 在 `adb_emu_kill` 与 `android_cli` 之间选择，`snapshots_delete` 在 `adb_emu_snapshot` 与 `avd_files` 之间选择）。它不会放宽 `Policy` 权限，因此单独放在 `Policy` 之外。
 
 路由器按 `tool_preference.entries` 中首次出现的顺序将匹配的候选排到前面，未提及的候选保持原有相对顺序作为回退。
 
@@ -85,7 +85,7 @@ let kit = Kit::new_async(config).await?;
 | `boot_seconds` | 300s | 启动等待就绪与 `boot_status` 判定 `stuck` 的总开机窗口（若小于发现或 `adb` 连接预设窗口，自动同步收敛） |
 | `stop_seconds` | 10s | 优雅停止等待退出的时限（超时后升级到 `SIGTERM` / `SIGKILL`） |
 | `snapshot_seconds` | 300s | `adb emu avd snapshot save\|load\|del` 命令超时 |
-| `package_seconds` | 1800s | `android sdk install\|update\|remove` 流式操作超时 |
+| `package_seconds` | 1800s | `android sdk` 或 `sdkmanager` 安装、更新、卸载流式操作超时 |
 
 `backup_dir` 覆盖创建、编辑、迁移计划在修改文件前存放原始文件备份的根目录（默认为 `<data_root>/backups`），每个操作使用独立的 `<backup_dir>/<operation_id>` 子目录。持久计划日志（`IncompletePlan`）会一并记录该操作实际使用的 `backup_root`，因此即使后续进程使用不同配置调用 `recover_incomplete_plans()`，也能准确还原并清理崩溃前的备份目录。
 
@@ -93,7 +93,7 @@ let kit = Kit::new_async(config).await?;
 
 以下行为是 avdkit 的执行契约，不属于可配置策略：
 
-- Android CLI 领域调用始终显式传入 `--sdk=<path>`，避免 `~/.androidrc` 改变目标
+- Android CLI 与 `sdkmanager` 领域调用始终显式传入 `--sdk=<path>` / `--sdk_root=<path>`，避免 `~/.androidrc` 或脚本位置改变目标 SDK
 - 许可状态只根据 SDK 许可哈希文件判断，不解析随版本变化的交互提示
 - 不删除或改写用户全局文件（如 `~/.emulator_console_auth_token`）来绕过认证
 - 不把底层工具的退出码直接暴露为公共成功语义

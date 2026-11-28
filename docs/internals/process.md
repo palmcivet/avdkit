@@ -22,7 +22,7 @@ CommandSpec
 
 ## `CommandSpec`
 
-`CommandSpec` 是驱动和执行器之间的中性描述：程序路径、独立参数、本次覆盖的环境变量、可选工作目录和可选 stdin 字节。执行器不会清空整个继承环境。PATH 等变量仍可使用，但 SDK 和 AVD 相关变量由驱动显式覆盖。参数不通过 shell 拼接。stdin 缺省连接空设备。
+`CommandSpec` 是驱动和执行器之间的中性描述：程序路径、独立参数、本次覆盖的环境变量、可选工作目录和可选 stdin 字节。执行器不会清空整个继承环境。PATH 等变量仍可使用，但 SDK 和 AVD 相关变量由驱动显式覆盖。参数不通过 shell 拼接。stdin 缺省连接空设备；提供固定 stdin 字节（如 `avdmanager` 或 `sdkmanager` 的非交互确认输入）时，写入任务与 stdout/stderr 读取和子进程等待并发运行，并在子进程提前退出未读取 stdin 时忽略 `BrokenPipe`，保证驱动仍能拿到真实退出码和错误输出。
 
 ## `Output` 只记录事实
 

@@ -9,7 +9,7 @@
 本机需要：
 
 - Rust 1.80 或更高
-- Android CLI（`android`）
+- Android CLI（`android`）或 `cmdline-tools`（`sdkmanager` / `avdmanager`，需本机安装 Java 17 或更高版本）
 - Android Emulator（`emulator`）
 - platform-tools（`adb`）
 
@@ -48,7 +48,7 @@ let capabilities = kit.capabilities().await?;
 let profiles = kit.profiles().await?;
 ```
 
-成功时，`devices_profiles` 的能力状态为 `available`，实现名为 `android_cli`。Android CLI 不在 PATH 或 SDK 中时，该能力为 `unavailable`，原因是 `tool_not_found`，而不是 `not_implemented`。所有返回类型与 Swift 绑定共用同一套可序列化的 `model` 契约。
+成功时，`devices_profiles` 的能力状态为 `available`，默认优先使用 `avdmanager`（返回完整机型目录与显示名），未安装时回退到 `android_cli`（返回六个预设档位）。两套工具均不可用时，该能力为 `unavailable`，原因包含 `tool_not_found` 或 `tool_not_ready`，而不是 `not_implemented`。所有返回类型与 Swift 绑定共用同一套可序列化的 `model` 契约。
 
 ## 下一步
 

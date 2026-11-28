@@ -11,10 +11,10 @@ use std::{
 };
 
 use model::{
-    AvdId, CapabilityId, CapabilityState, CompensationResult, CreateDeviceDraft,
-    DuplicateDeviceDraft, EditDeviceDraft, EnvironmentSnapshot, Error, ErrorCode, Event,
-    ImplementationId, IncompletePlan, MoveDeviceDraft, OperationResult, PackageId, PackageKind,
-    PlanIntent, PlanKind, PlanStep, Policy, Reason, ReasonCode, ToolPreference, PRODUCT_NAME,
+    AvdId, CapabilityId, CompensationResult, CreateDeviceDraft, DuplicateDeviceDraft,
+    EditDeviceDraft, EnvironmentSnapshot, Error, ErrorCode, Event, ImplementationId,
+    IncompletePlan, MoveDeviceDraft, OperationResult, PackageId, PackageKind, PlanIntent, PlanKind,
+    PlanStep, Policy, Reason, ReasonCode, ToolPreference, PRODUCT_NAME,
 };
 use process::CancellationToken;
 use tokio::sync::mpsc;
@@ -39,6 +39,7 @@ pub(crate) struct CustomStepContext {
 pub(crate) struct ExecutionOptions {
     pub(crate) policy: Policy,
     pub(crate) tool_preference: ToolPreference,
+    pub(crate) selected_implementation: Option<ImplementationId>,
     pub(crate) command_timeout: Duration,
     pub(crate) adb_query_timeout: Duration,
     pub(crate) package_timeout: Duration,
@@ -50,6 +51,7 @@ impl Default for ExecutionOptions {
         Self {
             policy: Policy::default(),
             tool_preference: ToolPreference::default(),
+            selected_implementation: None,
             command_timeout: COMMAND_TIMEOUT,
             adb_query_timeout: ADB_QUERY_TIMEOUT,
             package_timeout: PACKAGE_TIMEOUT,
@@ -60,44 +62,22 @@ impl Default for ExecutionOptions {
 
 fn select_avd_tool(
     snapshot: &EnvironmentSnapshot,
-    policy: &Policy,
-    preference: &ToolPreference,
+    options: &ExecutionOptions,
     capability: CapabilityId,
-) -> bool {
-    let matrix = Router::with_config(policy, preference).matrix(snapshot);
-    let selected_impl = matrix
-        .capability(capability)
-        .and_then(|cap| match &cap.state {
-            CapabilityState::Available { implementation } => {
-                ImplementationId::from_name(implementation)
-            }
-            CapabilityState::Unavailable { .. } => None,
-        });
-    match selected_impl {
-        Some(ImplementationId::AvdManager) => true,
-        Some(ImplementationId::AndroidCli) => false,
-        _ => {
-            for preferred in &preference.entries {
-                match ImplementationId::from_name(preferred) {
-                    Some(ImplementationId::AvdManager)
-                        if tool_path(snapshot, &snapshot.tool_names.avdmanager).is_ok() =>
-                    {
-                        return true;
-                    }
-                    Some(ImplementationId::AndroidCli)
-                        if tool_path(snapshot, &snapshot.tool_names.android).is_ok() =>
-                    {
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            tool_path(snapshot, &snapshot.tool_names.avdmanager).is_ok()
-        }
+) -> Result<bool, Error> {
+    let implementation = match options.selected_implementation {
+        Some(implementation) => implementation,
+        None => Router::with_config(&options.policy, &options.tool_preference)
+            .select(capability, snapshot)?,
+    };
+    match implementation {
+        ImplementationId::AvdManager => Ok(true),
+        ImplementationId::AndroidCli => Ok(false),
+        other => Err(Error::not_implemented(other.as_str())),
     }
 }
 
-static ACTIVE_WRITES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_WRITES: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
 static NEXT_JOURNAL_TEMP: AtomicU64 = AtomicU64::new(1);
 const RECOVERY_LOCK_KEY: &str = "__plan_recovery__";
 
@@ -255,7 +235,8 @@ async fn execute_recover_plans_with_backend(
     require_file_operations(&options.policy, "incomplete plan recovery")?;
     check_cancelled(&cancellation)?;
     let recovery_keys = vec![RECOVERY_LOCK_KEY.to_owned()];
-    let _recovery_process_lock = ProcessWriteLock::acquire(recovery_keys.clone())?;
+    let _recovery_process_lock =
+        ProcessWriteLock::acquire(&snapshot.paths.avd_root, &recovery_keys)?;
     let recovery_dir_locks = blocking({
         let root = snapshot.paths.avd_root.clone();
         move || DirectoryLocks::acquire(&root, &recovery_keys)
@@ -282,8 +263,8 @@ async fn execute_recover_plans_with_backend(
     let mut recovered_ids = Vec::new();
     for record in plans {
         check_cancelled(&cancellation)?;
-        let (keys, running_ids) = recovery_targets(&record.intent);
-        let _item_process_lock = ProcessWriteLock::acquire(keys.clone())?;
+        let (keys, running_ids) = recovery_targets(&record);
+        let _item_process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &keys)?;
         start_step(
             &events,
             &record.operation_id,
@@ -320,25 +301,32 @@ async fn execute_recover_plans_with_backend(
                 if !journal_path.is_file() {
                     return Ok(false);
                 }
-                let backup_root = record_for_io.backup_root.clone().unwrap_or_else(|| {
+                let default_backup_root = || {
                     backup_root_for(
                         &snapshot_for_io,
                         backup_dir_for_io.as_deref(),
                         &record_for_io.operation_id,
                     )
-                });
+                };
                 match &record_for_io.intent {
                     PlanIntent::CreateDevice { draft } => {
-                        let source_id =
-                            AvdId::new(draft.profile.as_str()).unwrap_or_else(|_| draft.id.clone());
+                        let source_id = if record_for_io.backup_root.is_some() {
+                            AvdId::new(draft.profile.as_str()).unwrap_or_else(|_| draft.id.clone())
+                        } else {
+                            draft.id.clone()
+                        };
                         avdfs::recover_interrupted_create(
                             &snapshot_for_io.paths.avd_root,
-                            &backup_root,
+                            record_for_io.backup_root.as_deref(),
                             &source_id,
                             &draft.id,
                         )?;
                     }
                     PlanIntent::EditDevice { draft } => {
+                        let backup_root = record_for_io
+                            .backup_root
+                            .clone()
+                            .unwrap_or_else(default_backup_root);
                         avdfs::recover_interrupted_edit(
                             &snapshot_for_io.paths.avd_root,
                             &snapshot_for_io.paths.user_root,
@@ -347,6 +335,10 @@ async fn execute_recover_plans_with_backend(
                         )?;
                     }
                     PlanIntent::MoveDevice { draft } => {
+                        let backup_root = record_for_io
+                            .backup_root
+                            .clone()
+                            .unwrap_or_else(default_backup_root);
                         avdfs::recover_interrupted_move(
                             &snapshot_for_io.paths.avd_root,
                             &snapshot_for_io.paths.user_root,
@@ -401,14 +393,17 @@ async fn execute_recover_plans_with_backend(
     })
 }
 
-fn recovery_targets(intent: &PlanIntent) -> (Vec<String>, Vec<AvdId>) {
-    match intent {
+fn recovery_targets(record: &IncompletePlan) -> (Vec<String>, Vec<AvdId>) {
+    match &record.intent {
         PlanIntent::CreateDevice { draft } => {
-            let keys = lock_keys(draft);
+            let uses_temp_profile = record.backup_root.is_some();
+            let keys = lock_keys_for_create(draft, !uses_temp_profile);
             let mut ids = vec![draft.id.clone()];
-            if let Ok(source_id) = AvdId::new(draft.profile.as_str()) {
-                if source_id != draft.id {
-                    ids.push(source_id);
+            if uses_temp_profile {
+                if let Ok(source_id) = AvdId::new(draft.profile.as_str()) {
+                    if source_id != draft.id {
+                        ids.push(source_id);
+                    }
                 }
             }
             (keys, ids)
@@ -445,17 +440,9 @@ async fn execute_delete_with_backend(
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
-    let _process_lock = ProcessWriteLock::acquire(vec![id.to_string()])?;
+    let _process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &[id.to_string()])?;
     check_cancelled(&cancellation)?;
-    let use_avdmanager = select_avd_tool(
-        &snapshot,
-        &options.policy,
-        &options.tool_preference,
-        CapabilityId::DevicesDelete,
-    );
-    if !use_avdmanager {
-        require_android_cli_avd_layout(&snapshot)?;
-    }
+    let use_avdmanager = select_avd_tool(&snapshot, &options, CapabilityId::DevicesDelete)?;
     let existing_directory = blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
@@ -593,19 +580,22 @@ async fn execute_create_with_context(
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
     require_file_operations(&options.policy, "plan execution")?;
-    let use_avdmanager = select_avd_tool(
-        &snapshot,
-        &options.policy,
-        &options.tool_preference,
-        CapabilityId::DevicesPlanCreate,
-    );
+    validate_image(&draft.image)?;
+    draft.hardware.validate()?;
+    let capability = if draft.hardware.is_default() {
+        CapabilityId::DevicesPlanCreate
+    } else {
+        CapabilityId::DevicesPlanCreateCustomHardware
+    };
+    let use_avdmanager = select_avd_tool(&snapshot, &options, capability)?;
     let keys = lock_keys_for_create(&draft, use_avdmanager);
-    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    let _process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &keys)?;
     let missing_packages = preflight(
         backend.as_ref(),
         &draft,
         &snapshot,
         &options.policy,
+        &options.tool_preference,
         use_avdmanager,
         options.adb_query_timeout,
         &cancellation,
@@ -628,7 +618,8 @@ async fn execute_create_with_context(
     .await?;
 
     let plan_id = format!("create:{}", draft.id);
-    let backup_root = backup_root_for(&snapshot, options.backup_dir.as_deref(), &operation_id);
+    let backup_root = (!use_avdmanager)
+        .then(|| backup_root_for(&snapshot, options.backup_dir.as_deref(), &operation_id));
     let journal = PlanJournal::begin(
         &snapshot.paths.data_root,
         &operation_id,
@@ -637,7 +628,7 @@ async fn execute_create_with_context(
         PlanIntent::CreateDevice {
             draft: draft.clone(),
         },
-        Some(backup_root.clone()),
+        backup_root.clone(),
     )
     .await?;
 
@@ -717,10 +708,26 @@ async fn execute_create_with_context(
         }
         created = true;
         journal.record_step("create").await?;
-        finish_step(&events, "create", "temporary profile created");
+        finish_step(
+            &events,
+            "create",
+            if use_avdmanager {
+                "AVD created"
+            } else {
+                "temporary profile created"
+            },
+        );
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "rename"))?;
-        start_step(&events, "rename", "move the AVD to its target identifier");
+        start_step(
+            &events,
+            "rename",
+            if use_avdmanager {
+                "verify AVD identifier and index paths"
+            } else {
+                "move the AVD to its target identifier"
+            },
+        );
         let created_transaction = blocking({
             let root = snapshot.paths.avd_root.clone();
             let user_root = snapshot.paths.user_root.clone();
@@ -875,7 +882,7 @@ async fn execute_edit_with_context(
     require_file_operations(&options.policy, "plan execution")?;
     draft.hardware.validate()?;
     let keys = vec![draft.id.to_string()];
-    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    let _process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &keys)?;
     check_cancelled(&cancellation)?;
     ensure_not_running(
         backend.as_ref(),
@@ -1088,7 +1095,7 @@ async fn execute_move_with_context(
         keys.sort();
         keys.dedup();
     }
-    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    let _process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &keys)?;
     check_cancelled(&cancellation)?;
     ensure_not_running(
         backend.as_ref(),
@@ -1331,7 +1338,7 @@ async fn execute_duplicate_with_context(
     let mut keys = vec![draft.source_id.to_string(), draft.target_id.to_string()];
     keys.sort();
     keys.dedup();
-    let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
+    let _process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &keys)?;
     check_cancelled(&cancellation)?;
     ensure_not_running(
         backend.as_ref(),
@@ -1680,20 +1687,20 @@ fn write_journal_atomic(path: &Path, contents: &str, create_only: bool) -> Resul
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preflight(
     backend: &dyn Backend,
     draft: &CreateDeviceDraft,
     snapshot: &EnvironmentSnapshot,
     policy: &Policy,
+    tool_preference: &ToolPreference,
     use_avdmanager: bool,
     adb_query_timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<PackageId>, Error> {
-    validate_image(&draft.image)?;
     if use_avdmanager {
         tool_path(snapshot, &snapshot.tool_names.avdmanager)?;
     } else {
-        require_android_cli_avd_layout(snapshot)?;
         tool_path(snapshot, &snapshot.tool_names.android)?;
     }
     tool_path(snapshot, &snapshot.tool_names.emulator)?;
@@ -1756,6 +1763,12 @@ async fn preflight(
     }
 
     if !missing_packages.is_empty() {
+        crate::packages::select_package_tool(
+            snapshot,
+            policy,
+            tool_preference,
+            CapabilityId::PackagesListAvailable,
+        )?;
         crate::packages::check_license_accepted(
             &snapshot.paths.sdk_root,
             policy.license_acceptance,
@@ -1780,17 +1793,6 @@ async fn preflight(
     )
     .await?;
     Ok(missing_packages)
-}
-
-fn require_android_cli_avd_layout(snapshot: &EnvironmentSnapshot) -> Result<(), Error> {
-    let supported_root = snapshot.paths.user_root.join("avd");
-    if snapshot.paths.avd_root == supported_root {
-        Ok(())
-    } else {
-        Err(Error::not_implemented(
-            "Android CLI create and delete with a separate AVD directory",
-        ))
-    }
 }
 
 async fn ensure_not_running(
@@ -2055,23 +2057,27 @@ fn lock_keys_for_create(draft: &CreateDeviceDraft, use_avdmanager: bool) -> Vec<
 }
 
 pub(crate) struct ProcessWriteLock {
-    keys: Vec<String>,
+    entries: Vec<(PathBuf, String)>,
 }
 
 impl ProcessWriteLock {
-    pub(crate) fn acquire(keys: Vec<String>) -> Result<Self, Error> {
+    pub(crate) fn acquire(root: &Path, keys: &[String]) -> Result<Self, Error> {
         let active = ACTIVE_WRITES.get_or_init(|| Mutex::new(HashSet::new()));
         let mut active = active
             .lock()
             .map_err(|_| Error::new(ErrorCode::Internal, "write lock is poisoned"))?;
-        if let Some(key) = keys.iter().find(|key| active.contains(*key)) {
+        let entries = keys
+            .iter()
+            .map(|key| (root.to_path_buf(), key.clone()))
+            .collect::<Vec<_>>();
+        if let Some((_, key)) = entries.iter().find(|entry| active.contains(*entry)) {
             return Err(Error::new(
                 ErrorCode::PreconditionFailed,
                 format!("another write plan holds {key}"),
             ));
         }
-        active.extend(keys.iter().cloned());
-        Ok(Self { keys })
+        active.extend(entries.iter().cloned());
+        Ok(Self { entries })
     }
 }
 
@@ -2081,8 +2087,8 @@ impl Drop for ProcessWriteLock {
             .get_or_init(|| Mutex::new(HashSet::new()))
             .lock()
         {
-            for key in &self.keys {
-                active.remove(key);
+            for entry in &self.entries {
+                active.remove(entry);
             }
         }
     }
@@ -3244,7 +3250,7 @@ mod tests {
             ExecutionOptions::default(),
             events,
             CancellationToken::new(),
-            backend,
+            Arc::clone(&backend),
         )
         .await
         .unwrap();
@@ -3255,6 +3261,92 @@ mod tests {
             }
         );
         assert!(!store.contains_paths(&create_draft.id).unwrap());
+
+        // Interrupted avdmanager create recovery must not delete the pre-existing profile-named AVD
+        if let Some(dead_pid) = spawn_exited_pid() {
+            let partial_target_dir = snapshot
+                .paths
+                .avd_root
+                .join(format!("{}.avd", create_draft.id));
+            fs::create_dir_all(&partial_target_dir).unwrap();
+            fs::write(
+                snapshot
+                    .paths
+                    .avd_root
+                    .join(format!("{}.ini", create_draft.id)),
+                format!("path={}\n", partial_target_dir.display()),
+            )
+            .unwrap();
+            let plans_dir = snapshot.paths.data_root.join("plans");
+            fs::create_dir_all(&plans_dir).unwrap();
+            let interrupted = IncompletePlan {
+                operation_id: "op-avdmanager-crashed".into(),
+                owner_pid: dead_pid,
+                plan_id: format!("create:{}", create_draft.id),
+                kind: PlanKind::CreateDevice,
+                intent: PlanIntent::CreateDevice {
+                    draft: create_draft.clone(),
+                },
+                completed_steps: vec!["create".into()],
+                backup_root: None,
+            };
+            fs::write(
+                plans_dir.join("op-avdmanager-crashed.json"),
+                serde_json::to_string(&interrupted).unwrap(),
+            )
+            .unwrap();
+
+            let (events, _rx) = mpsc::unbounded_channel();
+            let recovered = execute_recover_plans_with_backend(
+                snapshot.clone(),
+                ExecutionOptions::default(),
+                events,
+                CancellationToken::new(),
+                Arc::clone(&backend),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                recovered,
+                OperationResult::PlansRecovered {
+                    operation_ids: vec!["op-avdmanager-crashed".into()],
+                }
+            );
+            assert!(!store.contains_paths(&create_draft.id).unwrap());
+            assert!(existing_profile_dir.join("config.ini").is_file());
+        }
+
+        // Preflight rejects implicit_install when no package installation tool (android or sdkmanager) is available
+        let mut no_pkg_tool_snapshot = snapshot.clone();
+        no_pkg_tool_snapshot
+            .tools
+            .retain(|tool| tool.name != "android" && tool.name != "sdkmanager");
+        no_pkg_tool_snapshot
+            .installed_packages
+            .retain(|package| package.id != create_draft.image);
+        fs::remove_dir_all(
+            no_pkg_tool_snapshot
+                .paths
+                .sdk_root
+                .join(create_draft.image.render_slash()),
+        )
+        .unwrap();
+        let mut implicit_opts = ExecutionOptions::default();
+        implicit_opts.policy.implicit_install = true;
+        implicit_opts.policy.license_acceptance = model::LicenseAcceptance::Allow;
+        let preflight_err = execute_create_with_context(
+            "op-implicit-no-pkg-tool".into(),
+            create_draft,
+            CustomStepContext::default(),
+            no_pkg_tool_snapshot,
+            implicit_opts,
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            backend,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(preflight_err.code, ErrorCode::CapabilityUnavailable);
 
         fs::remove_dir_all(root).unwrap();
     }

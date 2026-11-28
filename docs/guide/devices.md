@@ -1,26 +1,27 @@
 # 设备与机型
 
-设备相关的只读入口走两条路径：预设机型调用 Android CLI；设备列表与详情直接读 AVD 文件。两条路径都经过能力检查，并输出同一套 `model` 类型。
+设备相关的只读入口走两条路径：机型目录优先调用 `avdmanager`（未安装时回退到 Android CLI）；设备列表与详情直接读 AVD 文件。两条路径都经过能力检查，并输出同一套 `model` 类型。
 
 有副作用的创建、编辑、迁移、克隆与删除见[组合计划](plans.md)。运行中的实例见[运行时](runtime.md)。
 
-## 预设机型
+## 机型目录（`profiles`）
 
-`devices_profiles` 使用 Android CLI。当前实现要求主机为 macOS arm64，且环境探测发现 Android CLI。`KitConfig` 使用当前支持的默认策略。
+`devices_profiles` 默认优先路由到 `avdmanager`，备选 `android_cli`（可通过 `KitConfig.tool_preference` 调整优先级）。当前实现要求主机为 macOS arm64：
 
-满足条件时，能力矩阵包含：
+- 存在就绪的 `avdmanager`（SDK 中安装了 `cmdline-tools` 且本机具备 Java 17+）时，实现名为 `avdmanager`：
 
 ```json
 {
   "id": "devices_profiles",
   "state": {
     "state": "available",
-    "implementation": "android_cli"
+    "implementation": "avdmanager"
   }
 }
 ```
 
-Android CLI 缺失时，该能力为 `unavailable`，原因包含 `tool_not_found`，不包含 `not_implemented`。这表示功能已经实现，只是当前环境缺依赖。
+- 未安装或未就绪 `avdmanager`、但存在就绪的 Android CLI 时，自动回退到实现 `android_cli`。
+- 两个候选均不可用时，该能力为 `unavailable`，原因汇总各候选的 `tool_not_found` 或 `tool_not_ready`（例如缺少 Java 17+），不包含 `not_implemented`。
 
 ```rust
 use avdkit::{Kit, KitConfig};
@@ -29,34 +30,34 @@ let kit = Kit::new_async(KitConfig::default()).await?;
 let profiles = kit.profiles().await?;
 
 for profile in profiles {
-    println!("{}", profile.id);
+    println!("{}: {:?}", profile.id, profile.display_name);
 }
 ```
 
-Android CLI 返回六个固定档位：`large_desktop`、`medium_desktop`、`medium_phone`、`medium_tablet`、`small_desktop`、`small_phone`。这不是 `avdmanager list device` 的完整设备目录。
+两条候选路径的差异通过 `Field<String>` 明确表达，不伪造数据：
 
-这条命令只提供 ID。Android CLI 没有可靠显示名称，因此 `display_name` 为 `unavailable`。avdkit 不把 `medium_phone` 猜成 `Medium Phone`。
+- **`avdmanager`**：调用 `avdmanager list device`（通过 `ToolEnvironment.java_home` 注入已验证的 `JAVA_HOME`），解析 `Available devices definitions:` 下每个条目的引号机型 ID（含带空格的机型如 `Galaxy Nexus`）与 `Name:` 显示名称，返回完整机型目录（手机、平板、折叠屏、桌面、电视、手表、车机、XR 等），`display_name` 为 `present`。
+- **`android_cli`**：调用 `android --sdk=<SDK> emulator create --list-profiles`，返回六个固定预设档位（`large_desktop`、`medium_desktop`、`medium_phone`、`medium_tablet`、`small_desktop`、`small_phone`）。该命令不提供显示名称，因此 `display_name` 为 `unavailable`，avdkit 不把 `medium_phone` 猜成 `Medium Phone`。
 
 内部路径：
 
 ```text
 Kit.profiles
   → 能力：devices_profiles
-  → 环境快照中的 Android CLI 与 SDK
-  → android --sdk=<SDK> emulator create --list-profiles
-  → 驱动解析 ID
-  → Profile { id, display_name: unavailable }
+  → avdmanager：avdmanager list device → Profile { id, display_name: present }
+  → android_cli（备选）：android --sdk=<SDK> emulator create --list-profiles → Profile { id, display_name: unavailable }
 ```
 
 查询期间不会重新读取 PATH 或环境变量。进程执行层把 stdin 接到空设备，捕获输出，应用默认超时，并在 future 被丢弃或超时时清理进程组。这是短查询，没有公开 `Operation`。
 
-解析器先去除公共噪声，再要求退出状态为 0、至少有一个输出行、每一行都是不含空白的单个机型 ID。已知工具错误映射为稳定错误码；其他格式返回 `tool_output_unrecognized`，并在 `diagnostic` 中保留原始输出。
+解析器先去除进度头等公共噪声，再识别已知工具错误（如 Java 未就绪），最后严格校验对应命令的成功结构；其他格式返回 `tool_output_unrecognized`，并在 `diagnostic` 中保留原始输出。
 
 常见失败：
 
-- `capability_unavailable`：平台或 Android CLI 不可用
+- `capability_unavailable`：平台不可用，或 `avdmanager` 与 Android CLI 均不可用
 - `tool_not_found`：快照中的可执行文件在执行前后失效
-- `timeout`：Android CLI 没有在预设时间内结束
+- `precondition_failed`：底层工具在运行期报告环境前提失效（如 `JAVA_HOME` 在探测后失效）
+- `timeout`：工具命令没有在预设时间内结束
 - `tool_output_unrecognized`：工具版本输出了尚未覆盖的格式
 - `internal`：启动或等待进程时发生其他 I/O 错误
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use model::{
-    AndroidCliMetrics, CapabilityId, CapabilityState, EnvironmentSnapshot, Error, ErrorCode, Event,
+    AndroidCliMetrics, CapabilityId, EnvironmentSnapshot, Error, ErrorCode, Event,
     ImplementationId, LicenseAcceptance, OperationResult, Package, PackageFilter, PackageId,
     Policy, Reason, ReasonCode, ToolPreference,
 };
@@ -23,76 +23,52 @@ use crate::{
 
 const PACKAGE_LOCK_KEY: &str = "sdk_packages";
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const SDKMANAGER_AUTO_ACCEPT_STDIN: &str = "y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n";
 
 #[derive(Debug, Clone)]
-enum PackageTool {
+pub(crate) enum PackageTool {
     AndroidCli(PathBuf),
     SdkManager(PathBuf),
 }
 
-fn select_package_tool(
+pub(crate) fn select_package_tool(
     snapshot: &EnvironmentSnapshot,
     policy: &Policy,
     preference: &ToolPreference,
     capability: CapabilityId,
 ) -> Result<PackageTool, Error> {
-    let matrix = Router::with_config(policy, preference).matrix(snapshot);
-    let selected_impl = matrix
-        .capability(capability)
-        .and_then(|cap| match &cap.state {
-            CapabilityState::Available { implementation } => {
-                ImplementationId::from_name(implementation)
-            }
-            CapabilityState::Unavailable { .. } => None,
-        });
-    match selected_impl {
-        Some(ImplementationId::SdkManager) => Ok(PackageTool::SdkManager(tool_path(
+    let implementation = Router::with_config(policy, preference).select(capability, snapshot)?;
+    package_tool_for_implementation(snapshot, implementation)
+}
+
+fn package_tool_for_implementation(
+    snapshot: &EnvironmentSnapshot,
+    implementation: ImplementationId,
+) -> Result<PackageTool, Error> {
+    match implementation {
+        ImplementationId::SdkManager => Ok(PackageTool::SdkManager(tool_path(
             snapshot,
             &snapshot.tool_names.sdkmanager,
         )?)),
-        Some(ImplementationId::AndroidCli) => Ok(PackageTool::AndroidCli(tool_path(
+        ImplementationId::AndroidCli => Ok(PackageTool::AndroidCli(tool_path(
             snapshot,
             &snapshot.tool_names.android,
         )?)),
-        _ => {
-            for preferred in &preference.entries {
-                match ImplementationId::from_name(preferred) {
-                    Some(ImplementationId::SdkManager) => {
-                        if let Ok(path) = tool_path(snapshot, &snapshot.tool_names.sdkmanager) {
-                            return Ok(PackageTool::SdkManager(path));
-                        }
-                    }
-                    Some(ImplementationId::AndroidCli) => {
-                        if let Ok(path) = tool_path(snapshot, &snapshot.tool_names.android) {
-                            return Ok(PackageTool::AndroidCli(path));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Ok(path) = tool_path(snapshot, &snapshot.tool_names.android) {
-                Ok(PackageTool::AndroidCli(path))
-            } else {
-                Ok(PackageTool::SdkManager(tool_path(
-                    snapshot,
-                    &snapshot.tool_names.sdkmanager,
-                )?))
-            }
-        }
+        other => Err(Error::not_implemented(other.as_str())),
     }
 }
 
 pub(crate) async fn list_available(
     snapshot: &EnvironmentSnapshot,
-    policy: &Policy,
-    preference: &ToolPreference,
+    implementation: ImplementationId,
+    metrics: AndroidCliMetrics,
     command_timeout: Duration,
     filter: &PackageFilter,
 ) -> Result<Vec<Package>, Error> {
-    list_available_with_backend(
+    list_available_with_implementation(
         snapshot,
-        policy,
-        preference,
+        implementation,
+        metrics,
         command_timeout,
         filter,
         &RealBackend::new(),
@@ -100,26 +76,21 @@ pub(crate) async fn list_available(
     .await
 }
 
-async fn list_available_with_backend(
+async fn list_available_with_implementation(
     snapshot: &EnvironmentSnapshot,
-    policy: &Policy,
-    preference: &ToolPreference,
+    implementation: ImplementationId,
+    metrics: AndroidCliMetrics,
     command_timeout: Duration,
     filter: &PackageFilter,
     backend: &dyn Backend,
 ) -> Result<Vec<Package>, Error> {
-    let tool = select_package_tool(
-        snapshot,
-        policy,
-        preference,
-        CapabilityId::PackagesListAvailable,
-    )?;
+    let tool = package_tool_for_implementation(snapshot, implementation)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     let invocation = match &tool {
         PackageTool::AndroidCli(android) => drivers::Invocation::android(
             android.clone(),
             &snapshot.paths.sdk_root,
-            policy.android_cli_metrics,
+            metrics,
             ["sdk".into(), "list".into(), "--all".into()],
         )
         .with_environment(&environment),
@@ -145,20 +116,42 @@ async fn list_available_with_backend(
         .collect())
 }
 
+#[cfg(test)]
+async fn list_available_with_backend(
+    snapshot: &EnvironmentSnapshot,
+    policy: &Policy,
+    preference: &ToolPreference,
+    command_timeout: Duration,
+    filter: &PackageFilter,
+    backend: &dyn Backend,
+) -> Result<Vec<Package>, Error> {
+    let implementation = Router::with_config(policy, preference)
+        .select(CapabilityId::PackagesListAvailable, snapshot)?;
+    list_available_with_implementation(
+        snapshot,
+        implementation,
+        policy.android_cli_metrics,
+        command_timeout,
+        filter,
+        backend,
+    )
+    .await
+}
+
 pub(crate) async fn execute_install(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
+    implementation: ImplementationId,
     policy: Policy,
-    preference: ToolPreference,
     package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
-    execute_install_with_backend(
+    execute_install_with_impl(
         package,
         snapshot,
+        Some(implementation),
         policy,
-        preference,
         package_timeout,
         events,
         cancellation,
@@ -170,17 +163,17 @@ pub(crate) async fn execute_install(
 pub(crate) async fn execute_remove(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
+    implementation: ImplementationId,
     policy: Policy,
-    preference: ToolPreference,
     package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
-    execute_remove_with_backend(
+    execute_remove_with_impl(
         package,
         snapshot,
+        Some(implementation),
         policy,
-        preference,
         package_timeout,
         events,
         cancellation,
@@ -192,17 +185,17 @@ pub(crate) async fn execute_remove(
 pub(crate) async fn execute_update(
     package: Option<PackageId>,
     snapshot: EnvironmentSnapshot,
+    implementation: ImplementationId,
     policy: Policy,
-    preference: ToolPreference,
     package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
-    execute_update_with_backend(
+    execute_update_with_impl(
         package,
         snapshot,
+        Some(implementation),
         policy,
-        preference,
         package_timeout,
         events,
         cancellation,
@@ -236,9 +229,10 @@ pub(crate) async fn install_missing_package(
     package.validate().map_err(Error::from)?;
     let guard = acquire_package_guard(
         snapshot,
+        None,
         policy,
         preference,
-        CapabilityId::PackagesInstall,
+        CapabilityId::PackagesListAvailable,
         Some(policy.license_acceptance),
         cancellation,
     )
@@ -248,6 +242,7 @@ pub(crate) async fn install_missing_package(
         package,
         snapshot,
         policy.android_cli_metrics,
+        policy.license_acceptance,
         package_timeout,
         events,
         cancellation,
@@ -264,6 +259,7 @@ async fn install_package_with_guard(
     package: &PackageId,
     snapshot: &EnvironmentSnapshot,
     metrics: AndroidCliMetrics,
+    license_acceptance: LicenseAcceptance,
     package_timeout: Duration,
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
@@ -279,18 +275,27 @@ async fn install_package_with_guard(
             ["sdk".into(), "install".into(), package_path.clone()],
         )
         .with_environment(&environment),
-        PackageTool::SdkManager(sdkmanager) => drivers::Invocation::sdkmanager(
-            sdkmanager.clone(),
-            &snapshot.paths.sdk_root,
-            ["--install".into(), package.render_semicolon()],
-        )
-        .with_environment(&environment),
+        PackageTool::SdkManager(sdkmanager) => {
+            let inv = drivers::Invocation::sdkmanager(
+                sdkmanager.clone(),
+                &snapshot.paths.sdk_root,
+                ["--install".into(), package.render_semicolon()],
+            )
+            .with_environment(&environment);
+            if license_acceptance == LicenseAcceptance::Allow {
+                inv.with_stdin(SDKMANAGER_AUTO_ACCEPT_STDIN)
+            } else {
+                inv
+            }
+        }
     };
 
+    let poll_part_files = matches!(guard.tool, PackageTool::AndroidCli(_));
     let output = run_with_progress(
         backend,
         invocation,
         &snapshot.paths.sdk_root,
+        poll_part_files,
         package_timeout,
         events,
         cancellation,
@@ -330,6 +335,7 @@ struct PackageOperationGuard {
 
 async fn acquire_package_guard(
     snapshot: &EnvironmentSnapshot,
+    implementation: Option<ImplementationId>,
     policy: &Policy,
     preference: &ToolPreference,
     capability: CapabilityId,
@@ -337,9 +343,12 @@ async fn acquire_package_guard(
     cancellation: &CancellationToken,
 ) -> Result<PackageOperationGuard, Error> {
     check_cancelled(cancellation)?;
-    let process_key = format!("{PACKAGE_LOCK_KEY}:{}", snapshot.paths.sdk_root.display());
-    let process_lock = ProcessWriteLock::acquire(vec![process_key])?;
-    let tool = select_package_tool(snapshot, policy, preference, capability)?;
+    let process_lock =
+        ProcessWriteLock::acquire(&snapshot.paths.sdk_root, &[PACKAGE_LOCK_KEY.to_owned()])?;
+    let tool = match implementation {
+        Some(implementation) => package_tool_for_implementation(snapshot, implementation)?,
+        None => select_package_tool(snapshot, policy, preference, capability)?,
+    };
     if let Some(policy) = license_policy {
         check_license_accepted(&snapshot.paths.sdk_root, policy)?;
     }
@@ -362,12 +371,35 @@ async fn acquire_package_guard(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn execute_install_with_backend(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
-    preference: ToolPreference,
+    package_timeout: Duration,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_install_with_impl(
+        package,
+        snapshot,
+        None,
+        policy,
+        package_timeout,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_install_with_impl(
+    package: PackageId,
+    snapshot: EnvironmentSnapshot,
+    implementation: Option<ImplementationId>,
+    policy: Policy,
     package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
@@ -377,8 +409,9 @@ async fn execute_install_with_backend(
     require_explicit_install(&policy)?;
     let guard = acquire_package_guard(
         &snapshot,
+        implementation,
         &policy,
-        &preference,
+        &ToolPreference::default(),
         CapabilityId::PackagesInstall,
         Some(policy.license_acceptance),
         &cancellation,
@@ -397,6 +430,7 @@ async fn execute_install_with_backend(
         &package,
         &snapshot,
         policy.android_cli_metrics,
+        policy.license_acceptance,
         package_timeout,
         &events,
         &cancellation,
@@ -410,12 +444,35 @@ async fn execute_install_with_backend(
     Ok(OperationResult::PackageInstalled { package })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn execute_remove_with_backend(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
-    preference: ToolPreference,
+    package_timeout: Duration,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_remove_with_impl(
+        package,
+        snapshot,
+        None,
+        policy,
+        package_timeout,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_remove_with_impl(
+    package: PackageId,
+    snapshot: EnvironmentSnapshot,
+    implementation: Option<ImplementationId>,
+    policy: Policy,
     package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
@@ -425,8 +482,9 @@ async fn execute_remove_with_backend(
     require_explicit_install(&policy)?;
     let guard = acquire_package_guard(
         &snapshot,
+        implementation,
         &policy,
-        &preference,
+        &ToolPreference::default(),
         CapabilityId::PackagesRemove,
         None,
         &cancellation,
@@ -501,12 +559,35 @@ async fn execute_remove_with_backend(
     Ok(OperationResult::PackageRemoved { package })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn execute_update_with_backend(
     package: Option<PackageId>,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
-    preference: ToolPreference,
+    package_timeout: Duration,
+    events: mpsc::UnboundedSender<Event>,
+    cancellation: CancellationToken,
+    backend: Arc<dyn Backend>,
+) -> Result<OperationResult, Error> {
+    execute_update_with_impl(
+        package,
+        snapshot,
+        None,
+        policy,
+        package_timeout,
+        events,
+        cancellation,
+        backend,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_update_with_impl(
+    package: Option<PackageId>,
+    snapshot: EnvironmentSnapshot,
+    implementation: Option<ImplementationId>,
+    policy: Policy,
     package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
@@ -514,12 +595,30 @@ async fn execute_update_with_backend(
 ) -> Result<OperationResult, Error> {
     if let Some(package) = &package {
         package.validate().map_err(Error::from)?;
+        let installed = snapshot
+            .installed_packages
+            .iter()
+            .any(|entry| entry.installed && &entry.id == package)
+            || ::environment::discovery::has_installed_package_on_disk(
+                &snapshot.paths.sdk_root,
+                package,
+            );
+        if !installed {
+            return Err(Error::new(
+                ErrorCode::PackageNotFound,
+                format!(
+                    "SDK package {} is not installed",
+                    package.render_semicolon()
+                ),
+            ));
+        }
     }
     require_explicit_install(&policy)?;
     let guard = acquire_package_guard(
         &snapshot,
+        implementation,
         &policy,
-        &preference,
+        &ToolPreference::default(),
         CapabilityId::PackagesUpdate,
         Some(policy.license_acceptance),
         &cancellation,
@@ -552,15 +651,23 @@ async fn execute_update_with_backend(
                 Some(id) => vec!["--install".to_owned(), id.render_semicolon()],
                 None => vec!["--update".to_owned()],
             };
-            drivers::Invocation::sdkmanager(sdkmanager.clone(), &snapshot.paths.sdk_root, args)
-                .with_environment(&environment)
+            let inv =
+                drivers::Invocation::sdkmanager(sdkmanager.clone(), &snapshot.paths.sdk_root, args)
+                    .with_environment(&environment);
+            if policy.license_acceptance == LicenseAcceptance::Allow {
+                inv.with_stdin(SDKMANAGER_AUTO_ACCEPT_STDIN)
+            } else {
+                inv
+            }
         }
     };
 
+    let poll_part_files = matches!(guard.tool, PackageTool::AndroidCli(_));
     let output = run_with_progress(
         backend.as_ref(),
         invocation,
         &snapshot.paths.sdk_root,
+        poll_part_files,
         package_timeout,
         &events,
         &cancellation,
@@ -615,13 +722,14 @@ async fn run_with_progress(
     backend: &dyn Backend,
     invocation: drivers::Invocation,
     sdk_root: &Path,
+    poll_part_files: bool,
     package_timeout: Duration,
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
 ) -> Result<process::Output, Error> {
     let last_ratio = Arc::new(Mutex::new(None::<Option<f64>>));
     let monitor_stop = CancellationToken::new();
-    let monitor_handle = {
+    let monitor_handle = poll_part_files.then(|| {
         let sdk_root = sdk_root.to_path_buf();
         let events = events.clone();
         let last_ratio = Arc::clone(&last_ratio);
@@ -637,21 +745,23 @@ async fn run_with_progress(
                 }
             }
         })
-    };
+    });
 
     let observer = log_observer(
         events,
-        Some(sdk_root.to_path_buf()),
+        poll_part_files.then(|| sdk_root.to_path_buf()),
         Some(Arc::clone(&last_ratio)),
     );
     let result = backend
         .execute_streaming(invocation, cancellation, package_timeout, observer)
         .await;
     monitor_stop.cancel();
-    let _ = monitor_handle.await;
+    if let Some(handle) = monitor_handle {
+        let _ = handle.await;
+    }
 
     if let Err(ref error) = result {
-        if matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout) {
+        if poll_part_files && matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout) {
             cleanup_part_files(sdk_root);
         }
     }
@@ -669,13 +779,15 @@ fn log_observer(
             stream,
             line: line.into(),
         });
-        if let (Some(sdk_root), Some(last_ratio)) = (&sdk_root, &last_ratio) {
-            if let Some(ratio) = drivers::sdkmanager::parse_progress_ratio(line) {
-                emit_progress_if_changed(&events, last_ratio, Some(ratio));
-            } else if let Some(progress) = probe_part_progress(sdk_root) {
+        if let Some(last_ratio) = &last_ratio {
+            if let Some(progress) = drivers::sdkmanager::parse_transfer_progress_ratio(line) {
                 emit_progress_if_changed(&events, last_ratio, progress);
-            } else if line.contains("https://") || line.contains("http://") {
-                emit_progress_if_changed(&events, last_ratio, None);
+            } else if let Some(sdk_root) = &sdk_root {
+                if let Some(progress) = probe_part_progress(sdk_root) {
+                    emit_progress_if_changed(&events, last_ratio, progress);
+                } else if line.contains("https://") || line.contains("http://") {
+                    emit_progress_if_changed(&events, last_ratio, None);
+                }
             }
         }
     })
@@ -690,7 +802,7 @@ fn emit_progress_if_changed(
     let changed = match (*guard, next) {
         (None, _) => true,
         (Some(None), Some(_)) => true,
-        (Some(Some(prev)), Some(curr)) => (curr - prev).abs() >= 0.005,
+        (Some(Some(prev)), Some(curr)) => curr > prev && (curr - prev) >= 0.005,
         _ => false,
     };
     if changed {
@@ -1146,7 +1258,6 @@ mod tests {
             package.clone(),
             snapshot.clone(),
             Policy::default(),
-            ToolPreference::default(),
             crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
@@ -1171,7 +1282,6 @@ mod tests {
             package.clone(),
             snapshot.clone(),
             allow_policy,
-            ToolPreference::default(),
             crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
@@ -1198,7 +1308,6 @@ mod tests {
             package.clone(),
             snapshot.clone(),
             disabled_policy.clone(),
-            ToolPreference::default(),
             crate::backend::PACKAGE_TIMEOUT,
             mpsc::unbounded_channel().0,
             CancellationToken::new(),
@@ -1211,7 +1320,6 @@ mod tests {
             package,
             snapshot.clone(),
             disabled_policy,
-            ToolPreference::default(),
             crate::backend::PACKAGE_TIMEOUT,
             mpsc::unbounded_channel().0,
             CancellationToken::new(),
@@ -1253,7 +1361,6 @@ mod tests {
             package.clone(),
             snapshot.clone(),
             Policy::default(),
-            ToolPreference::default(),
             crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
@@ -1283,7 +1390,6 @@ mod tests {
             None,
             snapshot.clone(),
             Policy::default(),
-            ToolPreference::default(),
             crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
@@ -1292,6 +1398,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, OperationResult::PackagesUpdated { package: None });
+
+        let uninstalled = PackageId::parse("platforms;android-35").unwrap();
+        let missing_err = execute_update_with_backend(
+            Some(uninstalled),
+            snapshot.clone(),
+            Policy::default(),
+            crate::backend::PACKAGE_TIMEOUT,
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, ErrorCode::PackageNotFound);
 
         fs::remove_dir_all(root).unwrap();
     }
