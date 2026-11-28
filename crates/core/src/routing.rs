@@ -1,34 +1,9 @@
 use model::{
     Capability, CapabilityId, CapabilityMatrix, CapabilityState, EnvironmentSnapshot, Error,
-    Reason, ReasonCode, ToolState,
+    Policy, Reason, ReasonCode, Remedy, ToolPreference, ToolState,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Implementation {
-    PlatformProbe,
-    AvdFiles,
-    AndroidCli,
-    InstalledSdkFiles,
-    RuntimeDiscovery,
-    EmulatorBinary,
-    AdbEmuKill,
-    AdbEmuSnapshot,
-}
-
-impl Implementation {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::PlatformProbe => "platform_probe",
-            Self::AvdFiles => "avd_files",
-            Self::AndroidCli => "android_cli",
-            Self::InstalledSdkFiles => "installed_sdk_files",
-            Self::RuntimeDiscovery => "runtime_discovery",
-            Self::EmulatorBinary => "emulator_binary",
-            Self::AdbEmuKill => "adb_emu_kill",
-            Self::AdbEmuSnapshot => "adb_emu_snapshot",
-        }
-    }
-}
+pub(crate) use model::ImplementationId as Implementation;
 
 /// A static condition that must hold before an implementation can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +14,10 @@ pub(crate) enum Requirement {
     /// The Android CLI ignores a separate `ANDROID_AVD_HOME`, so AVDs it
     /// creates or removes must live under the Android user directory.
     AndroidCliAvdLayout,
+    /// Caller policy must allow direct AVD file edits/deletions.
+    FileOperations,
+    /// Caller policy must allow explicit SDK package management.
+    ExplicitInstall,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,11 +32,34 @@ pub(crate) struct Route {
     pub(crate) implemented: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Router;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Router {
+    policy: Policy,
+    preferences: Vec<Implementation>,
+}
 
 impl Router {
-    pub(crate) fn route(self, id: CapabilityId) -> Route {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_config(policy: &Policy, tool_preference: &ToolPreference) -> Self {
+        let mut preferences = Vec::new();
+        for entry in &tool_preference.entries {
+            if let Some(implementation) = Implementation::from_name(entry) {
+                if !preferences.contains(&implementation) {
+                    preferences.push(implementation);
+                }
+            }
+        }
+        Self {
+            policy: policy.clone(),
+            preferences,
+        }
+    }
+
+    pub(crate) fn route(&self, id: CapabilityId) -> Route {
         use CapabilityId as Id;
         use Implementation as Impl;
         use Requirement as Req;
@@ -66,15 +68,21 @@ impl Router {
             implementation,
             requirements,
         };
-        let (candidates, implemented) = match id {
+        let (mut candidates, implemented) = match id {
             Id::Environment | Id::Capabilities | Id::Refresh => {
                 (vec![candidate(Impl::PlatformProbe, &[])], true)
             }
             Id::PackagesListInstalled => (vec![candidate(Impl::InstalledSdkFiles, &[])], true),
-            Id::PackagesListAvailable
-            | Id::PackagesInstall
-            | Id::PackagesRemove
-            | Id::PackagesUpdate => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
+            Id::PackagesListAvailable => {
+                (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true)
+            }
+            Id::PackagesInstall | Id::PackagesRemove | Id::PackagesUpdate => (
+                vec![candidate(
+                    Impl::AndroidCli,
+                    &[Req::AndroidCli, Req::ExplicitInstall],
+                )],
+                true,
+            ),
             Id::DevicesList | Id::DevicesGet => (vec![candidate(Impl::AvdFiles, &[])], true),
             Id::DevicesProfiles => (vec![candidate(Impl::AndroidCli, &[Req::AndroidCli])], true),
             Id::DevicesPlanCreate | Id::DevicesPlanCreateCustomHardware => (
@@ -85,13 +93,15 @@ impl Router {
                         Req::Emulator,
                         Req::Adb,
                         Req::AndroidCliAvdLayout,
+                        Req::FileOperations,
                     ],
                 )],
                 true,
             ),
-            Id::DevicesPlanEdit | Id::DevicesPlanMove | Id::DevicesPlanDuplicate => {
-                (vec![candidate(Impl::AvdFiles, &[Req::Adb])], true)
-            }
+            Id::DevicesPlanEdit | Id::DevicesPlanMove | Id::DevicesPlanDuplicate => (
+                vec![candidate(Impl::AvdFiles, &[Req::Adb, Req::FileOperations])],
+                true,
+            ),
             Id::DevicesDelete => (
                 vec![candidate(
                     Impl::AndroidCli,
@@ -120,19 +130,27 @@ impl Router {
             Id::SnapshotsDelete => (
                 vec![
                     candidate(Impl::AdbEmuSnapshot, &[Req::Adb]),
-                    candidate(Impl::AvdFiles, &[]),
+                    candidate(Impl::AvdFiles, &[Req::FileOperations]),
                 ],
                 true,
             ),
             _ => (Vec::new(), false),
         };
+        if !self.preferences.is_empty() && candidates.len() > 1 {
+            candidates.sort_by_key(|candidate| {
+                self.preferences
+                    .iter()
+                    .position(|preferred| *preferred == candidate.implementation)
+                    .unwrap_or(self.preferences.len())
+            });
+        }
         Route {
             candidates,
             implemented,
         }
     }
 
-    pub(crate) fn matrix(self, snapshot: &EnvironmentSnapshot) -> CapabilityMatrix {
+    pub(crate) fn matrix(&self, snapshot: &EnvironmentSnapshot) -> CapabilityMatrix {
         CapabilityMatrix {
             capabilities: CapabilityId::ALL
                 .iter()
@@ -145,11 +163,14 @@ impl Router {
         }
     }
 
-    pub(crate) fn require_plan_recovery(self, snapshot: &EnvironmentSnapshot) -> Result<(), Error> {
+    pub(crate) fn require_plan_recovery(
+        &self,
+        snapshot: &EnvironmentSnapshot,
+    ) -> Result<(), Error> {
         let route = Route {
             candidates: vec![Candidate {
                 implementation: Implementation::AvdFiles,
-                requirements: &[Requirement::Adb],
+                requirements: &[Requirement::Adb, Requirement::FileOperations],
             }],
             implemented: true,
         };
@@ -162,16 +183,16 @@ impl Router {
         }
     }
 
-    fn state(self, id: CapabilityId, snapshot: &EnvironmentSnapshot) -> CapabilityState {
+    fn state(&self, id: CapabilityId, snapshot: &EnvironmentSnapshot) -> CapabilityState {
         let route = self.route(id);
         self.route_state(&route, snapshot)
     }
 
-    fn route_state(self, route: &Route, snapshot: &EnvironmentSnapshot) -> CapabilityState {
+    fn route_state(&self, route: &Route, snapshot: &EnvironmentSnapshot) -> CapabilityState {
         let selected = route
             .candidates
             .iter()
-            .find(|candidate| is_available(candidate, snapshot));
+            .find(|candidate| is_available(candidate, snapshot, &self.policy));
         if let (true, Some(candidate)) = (route.implemented, selected) {
             return CapabilityState::Available {
                 implementation: candidate.implementation.as_str().into(),
@@ -192,7 +213,7 @@ impl Router {
         if snapshot.host.supported && selected.is_none() {
             for candidate in &route.candidates {
                 for requirement in candidate.requirements {
-                    for reason in unmet_reasons(*requirement, snapshot) {
+                    for reason in unmet_reasons(*requirement, snapshot, &self.policy) {
                         if !reasons.contains(&reason) {
                             reasons.push(reason);
                         }
@@ -207,7 +228,7 @@ impl Router {
     }
 }
 
-fn is_available(candidate: &Candidate, snapshot: &EnvironmentSnapshot) -> bool {
+fn is_available(candidate: &Candidate, snapshot: &EnvironmentSnapshot, policy: &Policy) -> bool {
     if candidate.implementation == Implementation::PlatformProbe {
         return true;
     }
@@ -215,34 +236,108 @@ fn is_available(candidate: &Candidate, snapshot: &EnvironmentSnapshot) -> bool {
         && candidate
             .requirements
             .iter()
-            .all(|requirement| unmet_reasons(*requirement, snapshot).is_empty())
+            .all(|requirement| unmet_reasons(*requirement, snapshot, policy).is_empty())
 }
 
-fn unmet_reasons(requirement: Requirement, snapshot: &EnvironmentSnapshot) -> Vec<Reason> {
+fn unmet_reasons(
+    requirement: Requirement,
+    snapshot: &EnvironmentSnapshot,
+    policy: &Policy,
+) -> Vec<Reason> {
     let name = match requirement {
         Requirement::AndroidCli => &snapshot.tool_names.android,
         Requirement::Emulator => &snapshot.tool_names.emulator,
         Requirement::Adb => &snapshot.tool_names.adb,
         Requirement::AndroidCliAvdLayout => {
-            if snapshot.paths.avd_root == snapshot.paths.user_root.join("avd") {
+            let expected = snapshot.paths.user_root.join("avd");
+            if snapshot.paths.avd_root == expected {
                 return Vec::new();
             }
-            return vec![Reason::new(
+            return vec![Reason::with_remedies(
                 ReasonCode::NotImplemented,
                 "Android CLI does not support a separate AVD directory",
+                vec![Remedy::manual(
+                    format!(
+                        "set ANDROID_AVD_HOME to {} or unset ANDROID_AVD_HOME",
+                        expected.display()
+                    ),
+                    Some(format!(
+                        "export ANDROID_AVD_HOME={}",
+                        ::environment::shell_quote(&expected.to_string_lossy())
+                    )),
+                )],
+            )];
+        }
+        Requirement::FileOperations => {
+            if policy.file_operations {
+                return Vec::new();
+            }
+            return vec![Reason::with_remedies(
+                ReasonCode::CapabilityUnavailable,
+                "direct AVD file operations are disabled by policy.file_operations",
+                vec![Remedy::manual(
+                    "enable policy.file_operations in KitConfig",
+                    None,
+                )],
+            )];
+        }
+        Requirement::ExplicitInstall => {
+            if policy.explicit_install {
+                return Vec::new();
+            }
+            return vec![Reason::with_remedies(
+                ReasonCode::CapabilityUnavailable,
+                "explicit SDK package management is disabled by policy.explicit_install",
+                vec![Remedy::manual(
+                    "enable policy.explicit_install in KitConfig",
+                    None,
+                )],
             )];
         }
     };
     match snapshot.tools.iter().find(|tool| &tool.name == name) {
         Some(tool) if tool.state == ToolState::Available => Vec::new(),
-        Some(tool) if !tool.reasons.is_empty() => tool.reasons.clone(),
-        Some(tool) if tool.state == ToolState::Unavailable => vec![Reason::new(
+        Some(tool) if !tool.reasons.is_empty() => tool
+            .reasons
+            .iter()
+            .cloned()
+            .map(|mut reason| {
+                if reason.remedies.is_empty() {
+                    reason.remedies = ::environment::tool_remedies(
+                        name,
+                        reason.code,
+                        snapshot.host.platform,
+                        &snapshot.paths.sdk_root,
+                        &snapshot.tool_names,
+                        tool.path.as_deref(),
+                    );
+                }
+                reason
+            })
+            .collect(),
+        Some(tool) if tool.state == ToolState::Unavailable => vec![Reason::with_remedies(
             ReasonCode::ToolNotReady,
             format!("{name} is not ready"),
+            ::environment::tool_remedies(
+                name,
+                ReasonCode::ToolNotReady,
+                snapshot.host.platform,
+                &snapshot.paths.sdk_root,
+                &snapshot.tool_names,
+                tool.path.as_deref(),
+            ),
         )],
-        _ => vec![Reason::new(
+        _ => vec![Reason::with_remedies(
             ReasonCode::ToolNotFound,
             format!("{name} was not found"),
+            ::environment::tool_remedies(
+                name,
+                ReasonCode::ToolNotFound,
+                snapshot.host.platform,
+                &snapshot.paths.sdk_root,
+                &snapshot.tool_names,
+                None,
+            ),
         )],
     }
 }
@@ -308,7 +403,7 @@ mod tests {
     }
 
     fn implementations(id: CapabilityId) -> Vec<Implementation> {
-        Router
+        Router::new()
             .route(id)
             .candidates
             .into_iter()
@@ -317,7 +412,7 @@ mod tests {
     }
 
     fn state(snapshot: &EnvironmentSnapshot, id: CapabilityId) -> CapabilityState {
-        Router
+        Router::new()
             .matrix(snapshot)
             .capability(id)
             .unwrap()
@@ -412,7 +507,7 @@ mod tests {
 
     #[test]
     fn implemented_file_routes_do_not_require_tools() {
-        let matrix = Router.matrix(&snapshot(&[]));
+        let matrix = Router::new().matrix(&snapshot(&[]));
         for id in [
             CapabilityId::PackagesListInstalled,
             CapabilityId::DevicesList,
@@ -457,7 +552,7 @@ mod tests {
 
     #[test]
     fn android_cli_must_be_ready_for_profiles() {
-        let missing = Router.matrix(&snapshot(&[]));
+        let missing = Router::new().matrix(&snapshot(&[]));
         assert!(matches!(
             &missing
                 .capability(CapabilityId::DevicesProfiles)
@@ -467,7 +562,7 @@ mod tests {
                 if reasons.iter().any(|reason| reason.code == ReasonCode::ToolNotFound)
         ));
 
-        let available = Router.matrix(&snapshot(&["android"]));
+        let available = Router::new().matrix(&snapshot(&["android"]));
         assert!(matches!(
             &available
                 .capability(CapabilityId::DevicesProfiles)
@@ -479,7 +574,7 @@ mod tests {
 
     #[test]
     fn runtime_capabilities_require_their_complete_tool_sets() {
-        let adb_only = Router.matrix(&snapshot(&["adb"]));
+        let adb_only = Router::new().matrix(&snapshot(&["adb"]));
         assert!(matches!(
             &adb_only
                 .capability(CapabilityId::RuntimeRunning)
@@ -496,7 +591,7 @@ mod tests {
                 if reasons.iter().any(|reason| reason.code == ReasonCode::ToolNotFound)
         ));
 
-        let complete = Router.matrix(&snapshot(&["adb", "emulator"]));
+        let complete = Router::new().matrix(&snapshot(&["adb", "emulator"]));
         assert!(matches!(
             &complete
                 .capability(CapabilityId::RuntimeStart)
@@ -506,7 +601,7 @@ mod tests {
                 if implementation == "emulator_binary"
         ));
 
-        let delete = Router.matrix(&snapshot(&["android", "adb"]));
+        let delete = Router::new().matrix(&snapshot(&["android", "adb"]));
         assert!(matches!(
             &delete
                 .capability(CapabilityId::DevicesDelete)
@@ -535,7 +630,7 @@ mod tests {
         let mut snapshot = snapshot(&["android", "adb", "emulator"]);
         snapshot.host.platform = Platform::Linux;
         snapshot.host.supported = false;
-        let matrix = Router.matrix(&snapshot);
+        let matrix = Router::new().matrix(&snapshot);
 
         assert!(matches!(
             &matrix.capability(CapabilityId::Environment).unwrap().state,
@@ -551,5 +646,76 @@ mod tests {
                     reason.code == ReasonCode::PlatformNotSupported
                 })
         ));
+    }
+
+    #[test]
+    fn tool_preference_reorders_candidates_and_missing_tools_populate_remedies() {
+        let router = Router::with_config(
+            &Policy::default(),
+            &ToolPreference {
+                entries: vec!["android_cli".into(), "avd_files".into()],
+            },
+        );
+        let both_present = snapshot(&["android", "adb"]);
+        let matrix = router.matrix(&both_present);
+
+        assert!(matches!(
+            &matrix.capability(CapabilityId::RuntimeStop).unwrap().state,
+            CapabilityState::Available { implementation } if implementation == "android_cli"
+        ));
+        assert!(matches!(
+            &matrix.capability(CapabilityId::SnapshotsDelete).unwrap().state,
+            CapabilityState::Available { implementation } if implementation == "avd_files"
+        ));
+
+        let strict_policy = Policy {
+            file_operations: false,
+            explicit_install: false,
+            ..Policy::default()
+        };
+        let strict_router = Router::with_config(&strict_policy, &ToolPreference::default());
+        let strict_matrix = strict_router.matrix(&snapshot(&["android"]));
+        assert!(matches!(
+            &strict_matrix
+                .capability(CapabilityId::PackagesListAvailable)
+                .unwrap()
+                .state,
+            CapabilityState::Available { .. }
+        ));
+        for disabled_id in [
+            CapabilityId::PackagesInstall,
+            CapabilityId::PackagesRemove,
+            CapabilityId::PackagesUpdate,
+            CapabilityId::SnapshotsDelete,
+        ] {
+            assert!(matches!(
+                &strict_matrix.capability(disabled_id).unwrap().state,
+                CapabilityState::Unavailable { reasons }
+                    if reasons.iter().any(|r| r.code == ReasonCode::CapabilityUnavailable)
+            ));
+        }
+
+        let missing = Router::new().matrix(&snapshot(&[]));
+        let CapabilityState::Unavailable { reasons } = &missing
+            .capability(CapabilityId::DevicesPlanCreate)
+            .unwrap()
+            .state
+        else {
+            panic!("expected unavailable");
+        };
+        assert_eq!(reasons.len(), 3);
+        assert!(reasons.iter().all(|reason| !reason.remedies.is_empty()));
+        assert!(reasons.iter().any(|reason| {
+            reason
+                .remedies
+                .iter()
+                .any(|remedy| remedy.kind == model::RemedyKind::Manual)
+        }));
+        assert!(reasons.iter().any(|reason| {
+            reason.remedies.iter().any(|remedy| {
+                remedy.kind == model::RemedyKind::LibraryOperation
+                    && remedy.operation == Some(CapabilityId::PackagesInstall)
+            })
+        }));
     }
 }

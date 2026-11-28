@@ -75,8 +75,9 @@ impl IniDocument {
     }
 
     pub fn remove(&mut self, key: &str) {
-        self.lines
-            .retain(|line| !matches!(line, Line::KeyValue { key: line_key, .. } if line_key == key));
+        self.lines.retain(
+            |line| !matches!(line, Line::KeyValue { key: line_key, .. } if line_key == key),
+        );
     }
 
     pub fn render(&self) -> String {
@@ -185,7 +186,13 @@ impl AvdStore {
         let entries = match fs::read_dir(&snapshots_root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_error("read AVD snapshots directory", &snapshots_root, error)),
+            Err(error) => {
+                return Err(io_error(
+                    "read AVD snapshots directory",
+                    &snapshots_root,
+                    error,
+                ))
+            }
         };
 
         let mut snapshots = Vec::new();
@@ -738,7 +745,11 @@ impl MoveTransaction {
         validate_non_overlapping_directories(&source_directory, &target_directory)?;
 
         fs::create_dir_all(&backup_root).map_err(|error| {
-            io_error("create move transaction backup directory", &backup_root, error)
+            io_error(
+                "create move transaction backup directory",
+                &backup_root,
+                error,
+            )
         })?;
         let backup_result = fs::copy(&source_index, backup_root.join("index.ini"))
             .map_err(|error| io_error("back up AVD index", &source_index, error))
@@ -903,7 +914,10 @@ impl DuplicateTransaction {
         if !source_config.is_file() {
             return Err(Error::new(
                 ErrorCode::PreconditionFailed,
-                format!("source AVD config {} does not exist", source_config.display()),
+                format!(
+                    "source AVD config {} does not exist",
+                    source_config.display()
+                ),
             ));
         }
         let target_index = root.join(format!("{target_id}.ini"));
@@ -986,7 +1000,11 @@ fn validate_non_overlapping_directories(source: &Path, target: &Path) -> Result<
     Ok(())
 }
 
-fn rewrite_internal_paths(config: &mut IniDocument, source_directory: &Path, target_directory: &Path) {
+fn rewrite_internal_paths(
+    config: &mut IniDocument,
+    source_directory: &Path,
+    target_directory: &Path,
+) {
     for key in ["sdcard.path", "data.path", "skin.path"] {
         if let Some(existing) = config.get(key).map(str::to_owned) {
             if let Ok(relative) = Path::new(&existing).strip_prefix(source_directory) {
@@ -1061,8 +1079,7 @@ fn copy_directory_entries(
         } else if file_type.is_dir() {
             copy_directory_entries(&path, &dest, is_cancelled, skip_runtime_state, false)?;
         } else if file_type.is_file() {
-            fs::copy(&path, &dest)
-                .map_err(|error| io_error("copy AVD file", &path, error))?;
+            fs::copy(&path, &dest).map_err(|error| io_error("copy AVD file", &path, error))?;
         }
     }
     if let Some((config_src, config_dest)) = deferred_root_config {
@@ -1079,7 +1096,13 @@ fn remove_lock_files_recursive(directory: &Path) -> Result<(), Error> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error("read AVD directory for lock cleanup", directory, error)),
+        Err(error) => {
+            return Err(io_error(
+                "read AVD directory for lock cleanup",
+                directory,
+                error,
+            ))
+        }
     };
     for entry in entries {
         let entry = entry.map_err(|error| io_error("read AVD entry", directory, error))?;
@@ -1180,7 +1203,10 @@ pub fn recover_interrupted_move(
         if let Some(original_dir) = original_dir {
             let candidate_moved_dir = target_directory.map(Path::to_path_buf).or_else(|| {
                 new_id
-                    .filter(|id| *id != source_id && original_dir == avd_root.join(format!("{source_id}.avd")))
+                    .filter(|id| {
+                        *id != source_id
+                            && original_dir == avd_root.join(format!("{source_id}.avd"))
+                    })
                     .map(|id| avd_root.join(format!("{id}.avd")))
             });
             if let Some(moved_dir) = candidate_moved_dir {
@@ -1198,9 +1224,10 @@ pub fn recover_interrupted_move(
             if original_dir.is_dir() {
                 let backup_config_path = backup_root.join("config.ini");
                 if backup_config_path.is_file() {
-                    let config_contents = fs::read_to_string(&backup_config_path).map_err(
-                        |error| io_error("read move backup config", &backup_config_path, error),
-                    )?;
+                    let config_contents =
+                        fs::read_to_string(&backup_config_path).map_err(|error| {
+                            io_error("read move backup config", &backup_config_path, error)
+                        })?;
                     atomic_write(&original_dir.join("config.ini"), &config_contents)?;
                 }
             }
@@ -1599,7 +1626,11 @@ mod tests {
         fs::write(source_dir.join("userdata-qemu.img"), "disk-data").unwrap();
         fs::write(source_dir.join("multiinstance.lock"), "123").unwrap();
         fs::write(source_dir.join("hardware-qemu.ini"), "runtime").unwrap();
-        fs::write(source_dir.join("snapshots/default_boot/snapshot.pb"), "snap").unwrap();
+        fs::write(
+            source_dir.join("snapshots/default_boot/snapshot.pb"),
+            "snap",
+        )
+        .unwrap();
 
         let mut tx =
             DuplicateTransaction::begin(&root, &root, source_id.clone(), target_id.clone())
@@ -1643,7 +1674,11 @@ mod tests {
             format!("path={}\ntarget=android-36\n", source_dir.display()),
         )
         .unwrap();
-        fs::write(source_dir.join("config.ini"), format!("AvdId={source_id}\n")).unwrap();
+        fs::write(
+            source_dir.join("config.ini"),
+            format!("AvdId={source_id}\n"),
+        )
+        .unwrap();
 
         let nested_target = source_dir.join("nested/moved.avd");
         let err = MoveTransaction::begin(
@@ -1707,7 +1742,8 @@ mod tests {
                 Path::new("sdcard.img")
             );
         }
-        let rewritten = IniDocument::parse(&fs::read_to_string(target_dir.join("config.ini")).unwrap());
+        let rewritten =
+            IniDocument::parse(&fs::read_to_string(target_dir.join("config.ini")).unwrap());
         assert_eq!(
             rewritten.get("sdcard.path"),
             Some(target_dir.join("sdcard.img").to_string_lossy().as_ref())

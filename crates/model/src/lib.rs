@@ -33,7 +33,8 @@ pub use capability::{
     Capability, CapabilityId, CapabilityState, Reason, ReasonCode, Remedy, RemedyKind,
 };
 pub use config::{
-    AndroidCliMetrics, KitConfig, LicenseAcceptance, Policy, Timeouts, ToolPreference,
+    validate_clean_directory_path, AndroidCliMetrics, ImplementationId, KitConfig,
+    LicenseAcceptance, Policy, Timeouts, ToolPreference, KNOWN_IMPLEMENTATIONS,
 };
 pub use device::{
     BootStatus, DefaultBootMode, Device, GpuMode, HardwareConfig, Package, PackageFilter, Profile,

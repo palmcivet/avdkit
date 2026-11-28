@@ -74,10 +74,23 @@ impl ToolEnvironment {
 
 impl Invocation {
     pub fn android_discovery(executable: PathBuf, args: impl IntoIterator<Item = String>) -> Self {
+        Self::android_discovery_with_metrics(executable, AndroidCliMetrics::Inherit, args)
+    }
+
+    pub fn android_discovery_with_metrics(
+        executable: PathBuf,
+        metrics: AndroidCliMetrics,
+        args: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut command_args = Vec::new();
+        if metrics == AndroidCliMetrics::NoMetrics {
+            command_args.push("--no-metrics".into());
+        }
+        command_args.extend(args);
         Self {
             tool: Tool::Android,
             executable,
-            args: args.into_iter().collect(),
+            args: command_args,
             environment: BTreeMap::new(),
         }
     }

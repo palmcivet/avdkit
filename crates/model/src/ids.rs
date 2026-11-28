@@ -259,9 +259,7 @@ impl PackageId {
                     return Err(ModelError::InvalidIdentifier(raw_string));
                 }
             }
-            PackageKind::Emulator
-            | PackageKind::PlatformTools
-            | PackageKind::CommandLineTools => {}
+            PackageKind::Emulator | PackageKind::PlatformTools | PackageKind::CommandLineTools => {}
         }
         Ok(())
     }

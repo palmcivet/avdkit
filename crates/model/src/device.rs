@@ -93,7 +93,9 @@ impl PackageFilter {
             }
         }
         if let Some(expected_api) = &self.api {
-            let expected = expected_api.strip_prefix("android-").unwrap_or(expected_api);
+            let expected = expected_api
+                .strip_prefix("android-")
+                .unwrap_or(expected_api);
             let actual = id
                 .api
                 .as_deref()

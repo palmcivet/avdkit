@@ -1,6 +1,9 @@
 use std::{path::PathBuf, str::FromStr};
 
-use model::{Diagnostic, Error, ErrorCode, Field, Package, PackageId, ProfileId, Revision};
+use model::{
+    Diagnostic, Error, ErrorCode, Field, Package, PackageId, ProfileId, Reason, ReasonCode, Remedy,
+    Revision,
+};
 use process::Output;
 
 use crate::NormalizedOutput;
@@ -160,51 +163,88 @@ pub fn require_success(output: &Output, action: &str) -> Result<(), Error> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KnownAndroidError {
+    FirstRunIncomplete,
+    AvdNotFound,
+    AvdAlreadyExists,
+    PackageNotFound,
+    RemoteIndexUnavailable,
+    DowngradeRequiresForce,
+    ChecksumFailed,
+}
+
+impl KnownAndroidError {
+    fn code_and_message(self) -> (ErrorCode, &'static str) {
+        match self {
+            Self::FirstRunIncomplete => (
+                ErrorCode::PreconditionFailed,
+                "Android CLI first-run setup is incomplete",
+            ),
+            Self::AvdNotFound => (
+                ErrorCode::PreconditionFailed,
+                "Android virtual device does not exist",
+            ),
+            Self::AvdAlreadyExists => (
+                ErrorCode::NameConflict,
+                "Android virtual device already exists",
+            ),
+            Self::PackageNotFound => (ErrorCode::PackageNotFound, "Android SDK package not found"),
+            Self::RemoteIndexUnavailable => (
+                ErrorCode::PreconditionFailed,
+                "Android SDK remote repository index is unavailable",
+            ),
+            Self::DowngradeRequiresForce => (
+                ErrorCode::PreconditionFailed,
+                "Android SDK package update requires --force to downgrade",
+            ),
+            Self::ChecksumFailed => (
+                ErrorCode::Internal,
+                "Android SDK package checksum verification failed",
+            ),
+        }
+    }
+}
+
 fn reject_known_error(output: &Output, normalized: &NormalizedOutput) -> Result<(), Error> {
     for line in normalized.lines() {
         let lowercase = line.to_ascii_lowercase();
-        let classification = if lowercase.contains("terms of service")
+        let known = if lowercase.contains("terms of service")
             || lowercase.contains("first-run")
             || lowercase.contains("first run")
         {
-            Some((
-                ErrorCode::PreconditionFailed,
-                "Android CLI first-run setup is incomplete",
-            ))
+            Some(KnownAndroidError::FirstRunIncomplete)
         } else if line.contains("doesn't exist") {
-            Some((
-                ErrorCode::PreconditionFailed,
-                "Android virtual device does not exist",
-            ))
+            Some(KnownAndroidError::AvdNotFound)
         } else if line.contains("already exists") {
-            Some((
-                ErrorCode::NameConflict,
-                "Android virtual device already exists",
-            ))
+            Some(KnownAndroidError::AvdAlreadyExists)
         } else if (line.starts_with("Package ") && line.ends_with(" not found."))
             || line == "None of the specified packages were found."
         {
-            Some((ErrorCode::PackageNotFound, "Android SDK package not found"))
+            Some(KnownAndroidError::PackageNotFound)
         } else if line.contains("No remote reference found") {
-            Some((
-                ErrorCode::PreconditionFailed,
-                "Android SDK remote repository index is unavailable",
-            ))
+            Some(KnownAndroidError::RemoteIndexUnavailable)
         } else if line.contains("The requested update includes a downgrade") {
-            Some((
-                ErrorCode::PreconditionFailed,
-                "Android SDK package update requires --force to downgrade",
-            ))
+            Some(KnownAndroidError::DowngradeRequiresForce)
         } else if line.starts_with("Checksum verification failed") {
-            Some((
-                ErrorCode::Internal,
-                "Android SDK package checksum verification failed",
-            ))
+            Some(KnownAndroidError::ChecksumFailed)
         } else {
             None
         };
-        if let Some((code, message)) = classification {
-            return Err(error_with_diagnostic(output, code, message));
+        if let Some(kind) = known {
+            let (code, message) = kind.code_and_message();
+            let mut error = error_with_diagnostic(output, code, message);
+            if kind == KnownAndroidError::FirstRunIncomplete {
+                error.reasons = vec![Reason::with_remedies(
+                    ReasonCode::ToolNotReady,
+                    message,
+                    vec![Remedy::manual(
+                        "run Android CLI once in a terminal to complete first-run setup and accept its Terms of Service",
+                        Some("android --version".into()),
+                    )],
+                )];
+            }
+            return Err(error);
         }
     }
     Ok(())
@@ -295,10 +335,12 @@ mod tests {
             stdout: "Android CLI Terms of Service must be accepted\n".into(),
             stderr: String::new(),
         };
-        assert_eq!(
-            parse_version(&output).unwrap_err().code,
-            ErrorCode::PreconditionFailed
-        );
+        let error = parse_version(&output).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PreconditionFailed);
+        assert_eq!(error.reasons.len(), 1);
+        assert_eq!(error.reasons[0].code, ReasonCode::ToolNotReady);
+        assert_eq!(error.reasons[0].remedies.len(), 1);
+        assert_eq!(error.reasons[0].remedies[0].kind, model::RemedyKind::Manual);
     }
 
     #[test]
@@ -312,9 +354,7 @@ mod tests {
         assert!(packages.iter().all(|package| !package.installed));
         let image = packages
             .iter()
-            .find(|pkg| {
-                pkg.id.render_slash() == "system-images/android-36/google_apis/arm64-v8a"
-            })
+            .find(|pkg| pkg.id.render_slash() == "system-images/android-36/google_apis/arm64-v8a")
             .unwrap();
         assert_eq!(image.revision.as_value().unwrap().components, [7]);
     }

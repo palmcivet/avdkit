@@ -7,19 +7,22 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Duration,
 };
 
 use model::{
     AvdId, CompensationResult, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft,
     EnvironmentSnapshot, Error, ErrorCode, Event, IncompletePlan, MoveDeviceDraft, OperationResult,
-    PackageKind, PlanIntent, PlanKind, PlanStep, PRODUCT_NAME,
+    PackageId, PackageKind, PlanIntent, PlanKind, PlanStep, Policy, Reason, ReasonCode,
+    PRODUCT_NAME,
 };
 use process::CancellationToken;
 use tokio::sync::mpsc;
 
 use crate::{
-    backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT},
+    backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT, PACKAGE_TIMEOUT},
     operation::{check_cancelled, emit_output, failed_step as failed, finish_step, start_step},
+    runtime::ADB_QUERY_TIMEOUT,
 };
 
 /// Callback invoked for each `PlanStepKind::CallerCustom` step during plan execution.
@@ -31,6 +34,27 @@ pub(crate) struct CustomStepContext {
     pub(crate) runner: Option<CustomStepRunner>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ExecutionOptions {
+    pub(crate) policy: Policy,
+    pub(crate) command_timeout: Duration,
+    pub(crate) adb_query_timeout: Duration,
+    pub(crate) package_timeout: Duration,
+    pub(crate) backup_dir: Option<PathBuf>,
+}
+
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        Self {
+            policy: Policy::default(),
+            command_timeout: COMMAND_TIMEOUT,
+            adb_query_timeout: ADB_QUERY_TIMEOUT,
+            package_timeout: PACKAGE_TIMEOUT,
+            backup_dir: None,
+        }
+    }
+}
+
 static ACTIVE_WRITES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static NEXT_JOURNAL_TEMP: AtomicU64 = AtomicU64::new(1);
 const RECOVERY_LOCK_KEY: &str = "__plan_recovery__";
@@ -40,7 +64,7 @@ pub(crate) async fn execute_create(
     draft: CreateDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
-    metrics: model::AndroidCliMetrics,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -49,7 +73,7 @@ pub(crate) async fn execute_create(
         draft,
         custom,
         snapshot,
-        metrics,
+        options,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -60,14 +84,14 @@ pub(crate) async fn execute_create(
 pub(crate) async fn execute_delete(
     id: model::AvdId,
     snapshot: EnvironmentSnapshot,
-    metrics: model::AndroidCliMetrics,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
     execute_delete_with_backend(
         id,
         snapshot,
-        metrics,
+        options,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -80,6 +104,7 @@ pub(crate) async fn execute_edit(
     draft: EditDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -88,6 +113,7 @@ pub(crate) async fn execute_edit(
         draft,
         custom,
         snapshot,
+        options,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -100,6 +126,7 @@ pub(crate) async fn execute_move(
     draft: MoveDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -108,6 +135,7 @@ pub(crate) async fn execute_move(
         draft,
         custom,
         snapshot,
+        options,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -120,6 +148,7 @@ pub(crate) async fn execute_duplicate(
     draft: DuplicateDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -128,6 +157,7 @@ pub(crate) async fn execute_duplicate(
         draft,
         custom,
         snapshot,
+        options,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -137,11 +167,13 @@ pub(crate) async fn execute_duplicate(
 
 pub(crate) async fn execute_recover_plans(
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
     execute_recover_plans_with_backend(
         snapshot,
+        options,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -149,12 +181,36 @@ pub(crate) async fn execute_recover_plans(
     .await
 }
 
+fn require_file_operations(policy: &Policy, context: &str) -> Result<(), Error> {
+    if policy.file_operations {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::PreconditionFailed,
+            format!("{context} requires policy.file_operations"),
+        ))
+    }
+}
+
+fn backup_root_for(
+    snapshot: &EnvironmentSnapshot,
+    backup_dir: Option<&Path>,
+    operation_id: &str,
+) -> PathBuf {
+    match backup_dir {
+        Some(dir) => dir.join(operation_id),
+        None => snapshot.paths.data_root.join("backups").join(operation_id),
+    }
+}
+
 async fn execute_recover_plans_with_backend(
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
+    require_file_operations(&options.policy, "incomplete plan recovery")?;
     check_cancelled(&cancellation)?;
     let recovery_keys = vec![RECOVERY_LOCK_KEY.to_owned()];
     let _recovery_process_lock = ProcessWriteLock::acquire(recovery_keys.clone())?;
@@ -168,7 +224,8 @@ async fn execute_recover_plans_with_backend(
         let data_root = snapshot.paths.data_root.clone();
         move || {
             let mut diagnostics = Vec::new();
-            let plans = ::environment::discovery::scan_incomplete_plans(&data_root, &mut diagnostics);
+            let plans =
+                ::environment::discovery::scan_incomplete_plans(&data_root, &mut diagnostics);
             Ok((plans, diagnostics))
         }
     })
@@ -193,7 +250,14 @@ async fn execute_recover_plans_with_backend(
 
         let recovered_this = async {
             for id in &running_ids {
-                ensure_not_running(backend.as_ref(), id, &snapshot, &cancellation).await?;
+                ensure_not_running(
+                    backend.as_ref(),
+                    id,
+                    &snapshot,
+                    options.adb_query_timeout,
+                    &cancellation,
+                )
+                .await?;
             }
             let item_dir_locks = blocking({
                 let root = snapshot.paths.avd_root.clone();
@@ -204,6 +268,7 @@ async fn execute_recover_plans_with_backend(
 
             let snapshot_for_io = snapshot.clone();
             let record_for_io = record.clone();
+            let backup_dir_for_io = options.backup_dir.clone();
             let did_recover = blocking(move || {
                 let journal_path = snapshot_for_io
                     .paths
@@ -213,11 +278,13 @@ async fn execute_recover_plans_with_backend(
                 if !journal_path.is_file() {
                     return Ok(false);
                 }
-                let backup_root = snapshot_for_io
-                    .paths
-                    .data_root
-                    .join("backups")
-                    .join(&record_for_io.operation_id);
+                let backup_root = record_for_io.backup_root.clone().unwrap_or_else(|| {
+                    backup_root_for(
+                        &snapshot_for_io,
+                        backup_dir_for_io.as_deref(),
+                        &record_for_io.operation_id,
+                    )
+                });
                 match &record_for_io.intent {
                     PlanIntent::CreateDevice { draft } => {
                         let source_id =
@@ -259,7 +326,11 @@ async fn execute_recover_plans_with_backend(
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        return Err(io_error("remove recovered plan journal", &journal_path, error))
+                        return Err(io_error(
+                            "remove recovered plan journal",
+                            &journal_path,
+                            error,
+                        ))
                     }
                 }
                 Ok(true)
@@ -327,7 +398,7 @@ fn recovery_targets(intent: &PlanIntent) -> (Vec<String>, Vec<AvdId>) {
 async fn execute_delete_with_backend(
     id: model::AvdId,
     snapshot: EnvironmentSnapshot,
-    metrics: model::AndroidCliMetrics,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
@@ -342,7 +413,14 @@ async fn execute_delete_with_backend(
         move || Ok::<_, Error>(avdfs::AvdStore::new(root, user_root).get(&id)?.directory)
     })
     .await?;
-    ensure_not_running(backend.as_ref(), &id, &snapshot, &cancellation).await?;
+    ensure_not_running(
+        backend.as_ref(),
+        &id,
+        &snapshot,
+        options.adb_query_timeout,
+        &cancellation,
+    )
+    .await?;
 
     let directory_locks = blocking({
         let root = snapshot.paths.avd_root.clone();
@@ -360,7 +438,7 @@ async fn execute_delete_with_backend(
             drivers::Invocation::android(
                 android,
                 &snapshot.paths.sdk_root,
-                metrics,
+                options.policy.android_cli_metrics,
                 [
                     "emulator".into(),
                     "remove".into(),
@@ -370,7 +448,7 @@ async fn execute_delete_with_backend(
             )
             .with_environment(&environment),
             &cancellation,
-            COMMAND_TIMEOUT,
+            options.command_timeout,
         )
         .await
         .map_err(|error| failed(error, "delete"))?;
@@ -422,12 +500,14 @@ async fn execute_create_with_backend(
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
+    let mut options = ExecutionOptions::default();
+    options.policy.android_cli_metrics = metrics;
     execute_create_with_context(
         operation_id,
         draft,
         CustomStepContext::default(),
         snapshot,
-        metrics,
+        options,
         events,
         cancellation,
         backend,
@@ -441,14 +521,23 @@ async fn execute_create_with_context(
     draft: CreateDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
-    metrics: model::AndroidCliMetrics,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
+    require_file_operations(&options.policy, "plan execution")?;
     let keys = lock_keys(&draft);
     let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
-    preflight(backend.as_ref(), &draft, &snapshot, &cancellation).await?;
+    let missing_packages = preflight(
+        backend.as_ref(),
+        &draft,
+        &snapshot,
+        &options.policy,
+        options.adb_query_timeout,
+        &cancellation,
+    )
+    .await?;
 
     check_cancelled(&cancellation)?;
     let directory_locks = blocking({
@@ -466,6 +555,7 @@ async fn execute_create_with_context(
     .await?;
 
     let plan_id = format!("create:{}", draft.id);
+    let backup_root = backup_root_for(&snapshot, options.backup_dir.as_deref(), &operation_id);
     let journal = PlanJournal::begin(
         &snapshot.paths.data_root,
         &operation_id,
@@ -474,6 +564,7 @@ async fn execute_create_with_context(
         PlanIntent::CreateDevice {
             draft: draft.clone(),
         },
+        Some(backup_root.clone()),
     )
     .await?;
 
@@ -482,7 +573,7 @@ async fn execute_create_with_context(
     let invocation = drivers::Invocation::android(
         android,
         &snapshot.paths.sdk_root,
-        metrics,
+        options.policy.android_cli_metrics,
         [
             "emulator".into(),
             "create".into(),
@@ -492,11 +583,26 @@ async fn execute_create_with_context(
     .with_environment(&environment);
 
     let mut created = false;
+    let mut implicitly_installed = Vec::new();
     let transaction = Arc::new(Mutex::new(None::<avdfs::CreateTransaction>));
     let result = async {
         start_step(&events, "create", "create an AVD from the selected profile");
+        for missing_package in &missing_packages {
+            crate::packages::install_missing_package(
+                missing_package,
+                &snapshot,
+                &options.policy,
+                options.package_timeout,
+                &events,
+                &cancellation,
+                backend.as_ref(),
+            )
+            .await
+            .map_err(|error| failed(error, "create"))?;
+            implicitly_installed.push(missing_package.render_semicolon());
+        }
         let output = match backend
-            .execute(invocation, &cancellation, COMMAND_TIMEOUT)
+            .execute(invocation, &cancellation, options.command_timeout)
             .await
         {
             Ok(output) => output,
@@ -514,7 +620,6 @@ async fn execute_create_with_context(
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "rename"))?;
         start_step(&events, "rename", "move the AVD to its target identifier");
-        let backup_root = snapshot.paths.data_root.join("backups").join(&operation_id);
         let created_transaction = blocking({
             let root = snapshot.paths.avd_root.clone();
             let user_root = snapshot.paths.user_root.clone();
@@ -577,7 +682,10 @@ async fn execute_create_with_context(
                 .record_step("hardware")
                 .await
                 .map_err(|error| failed(error, "hardware"))?;
-            ("hardware", "custom hardware configuration applied and AVD verified")
+            (
+                "hardware",
+                "custom hardware configuration applied and AVD verified",
+            )
         };
 
         run_custom_steps_and_finalize(
@@ -599,6 +707,14 @@ async fn execute_create_with_context(
     let final_result = match result {
         Ok(value) => Ok(value),
         Err(mut error) => {
+            if !implicitly_installed.is_empty() {
+                let _ = events.send(Event::Warning {
+                    message: format!(
+                        "implicitly installed SDK package(s) remain cached in SDK: {}",
+                        implicitly_installed.join(", ")
+                    ),
+                });
+            }
             if created || transaction_has_value(&transaction) {
                 compensate(
                     &events,
@@ -631,6 +747,7 @@ async fn execute_edit_with_backend(
         draft,
         CustomStepContext::default(),
         snapshot,
+        ExecutionOptions::default(),
         events,
         cancellation,
         backend,
@@ -638,20 +755,30 @@ async fn execute_edit_with_backend(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_edit_with_context(
     operation_id: String,
     draft: EditDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
+    require_file_operations(&options.policy, "plan execution")?;
     draft.hardware.validate()?;
     let keys = vec![draft.id.to_string()];
     let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
     check_cancelled(&cancellation)?;
-    ensure_not_running(backend.as_ref(), &draft.id, &snapshot, &cancellation).await?;
+    ensure_not_running(
+        backend.as_ref(),
+        &draft.id,
+        &snapshot,
+        options.adb_query_timeout,
+        &cancellation,
+    )
+    .await?;
 
     let directory_locks = blocking({
         let root = snapshot.paths.avd_root.clone();
@@ -660,6 +787,7 @@ async fn execute_edit_with_context(
     .await?;
 
     let plan_id = format!("edit:{}", draft.id);
+    let backup_root = backup_root_for(&snapshot, options.backup_dir.as_deref(), &operation_id);
     let journal = PlanJournal::begin(
         &snapshot.paths.data_root,
         &operation_id,
@@ -668,6 +796,7 @@ async fn execute_edit_with_context(
         PlanIntent::EditDevice {
             draft: draft.clone(),
         },
+        Some(backup_root.clone()),
     )
     .await?;
 
@@ -678,7 +807,6 @@ async fn execute_edit_with_context(
     } else {
         "default_boot"
     };
-    let backup_root = snapshot.paths.data_root.join("backups").join(&operation_id);
     let tx = match blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
@@ -714,7 +842,11 @@ async fn execute_edit_with_context(
                 finish_step(&events, step_id, msg);
             }
             check_cancelled(&cancellation).map_err(|error| failed(error, "hardware"))?;
-            start_step(&events, "hardware", "apply hardware configuration overrides");
+            start_step(
+                &events,
+                "hardware",
+                "apply hardware configuration overrides",
+            );
             let hardware = draft.hardware.clone();
             edit_transaction_action(&transaction, move |tx| tx.set_hardware(&hardware))
                 .await
@@ -824,6 +956,7 @@ async fn execute_move_with_backend(
         draft,
         CustomStepContext::default(),
         snapshot,
+        ExecutionOptions::default(),
         events,
         cancellation,
         backend,
@@ -831,15 +964,18 @@ async fn execute_move_with_backend(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_move_with_context(
     operation_id: String,
     draft: MoveDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
+    require_file_operations(&options.policy, "plan execution")?;
     let mut keys = vec![draft.id.to_string()];
     if let Some(new_id) = &draft.new_id {
         keys.push(new_id.to_string());
@@ -848,10 +984,24 @@ async fn execute_move_with_context(
     }
     let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
     check_cancelled(&cancellation)?;
-    ensure_not_running(backend.as_ref(), &draft.id, &snapshot, &cancellation).await?;
+    ensure_not_running(
+        backend.as_ref(),
+        &draft.id,
+        &snapshot,
+        options.adb_query_timeout,
+        &cancellation,
+    )
+    .await?;
     if let Some(new_id) = &draft.new_id {
         if new_id != &draft.id {
-            ensure_not_running(backend.as_ref(), new_id, &snapshot, &cancellation).await?;
+            ensure_not_running(
+                backend.as_ref(),
+                new_id,
+                &snapshot,
+                options.adb_query_timeout,
+                &cancellation,
+            )
+            .await?;
         }
     }
 
@@ -906,6 +1056,7 @@ async fn execute_move_with_context(
     .await?;
 
     let plan_id = format!("move:{}", draft.id);
+    let backup_root = backup_root_for(&snapshot, options.backup_dir.as_deref(), &operation_id);
     let journal = PlanJournal::begin(
         &snapshot.paths.data_root,
         &operation_id,
@@ -914,10 +1065,10 @@ async fn execute_move_with_context(
         PlanIntent::MoveDevice {
             draft: draft.clone(),
         },
+        Some(backup_root.clone()),
     )
     .await?;
 
-    let backup_root = snapshot.paths.data_root.join("backups").join(&operation_id);
     let tx = match blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
@@ -956,7 +1107,11 @@ async fn execute_move_with_context(
         finish_step(&events, "relocate", "AVD files relocated");
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "metadata"))?;
-        start_step(&events, "metadata", "rewrite AVD index and configuration paths");
+        start_step(
+            &events,
+            "metadata",
+            "rewrite AVD index and configuration paths",
+        );
         move_transaction_action(&transaction, avdfs::MoveTransaction::rewrite_metadata)
             .await
             .map_err(|error| failed(error, "metadata"))?;
@@ -1047,6 +1202,7 @@ async fn execute_duplicate_with_backend(
         draft,
         CustomStepContext::default(),
         snapshot,
+        ExecutionOptions::default(),
         events,
         cancellation,
         backend,
@@ -1054,22 +1210,39 @@ async fn execute_duplicate_with_backend(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_duplicate_with_context(
     operation_id: String,
     draft: DuplicateDeviceDraft,
     custom: CustomStepContext,
     snapshot: EnvironmentSnapshot,
+    options: ExecutionOptions,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
+    require_file_operations(&options.policy, "plan execution")?;
     let mut keys = vec![draft.source_id.to_string(), draft.target_id.to_string()];
     keys.sort();
     keys.dedup();
     let _process_lock = ProcessWriteLock::acquire(keys.clone())?;
     check_cancelled(&cancellation)?;
-    ensure_not_running(backend.as_ref(), &draft.source_id, &snapshot, &cancellation).await?;
-    ensure_not_running(backend.as_ref(), &draft.target_id, &snapshot, &cancellation).await?;
+    ensure_not_running(
+        backend.as_ref(),
+        &draft.source_id,
+        &snapshot,
+        options.adb_query_timeout,
+        &cancellation,
+    )
+    .await?;
+    ensure_not_running(
+        backend.as_ref(),
+        &draft.target_id,
+        &snapshot,
+        options.adb_query_timeout,
+        &cancellation,
+    )
+    .await?;
 
     let directory_locks = blocking({
         let root = snapshot.paths.avd_root.clone();
@@ -1104,6 +1277,7 @@ async fn execute_duplicate_with_context(
         PlanIntent::DuplicateDevice {
             draft: draft.clone(),
         },
+        None,
     )
     .await?;
 
@@ -1155,10 +1329,18 @@ async fn execute_duplicate_with_context(
             .record_step("clean_runtime")
             .await
             .map_err(|error| failed(error, "clean_runtime"))?;
-        finish_step(&events, "clean_runtime", "runtime locks and snapshots cleaned");
+        finish_step(
+            &events,
+            "clean_runtime",
+            "runtime locks and snapshots cleaned",
+        );
 
         check_cancelled(&cancellation).map_err(|error| failed(error, "metadata"))?;
-        start_step(&events, "metadata", "rewrite cloned AVD identifier and display name");
+        start_step(
+            &events,
+            "metadata",
+            "rewrite cloned AVD identifier and display name",
+        );
         let display_name = draft
             .display_name
             .clone()
@@ -1211,11 +1393,9 @@ async fn execute_duplicate_with_context(
                 step: "copy".into(),
                 message: description.into(),
             });
-            let outcome = duplicate_transaction_action(
-                &transaction,
-                avdfs::DuplicateTransaction::compensate,
-            )
-            .await;
+            let outcome =
+                duplicate_transaction_action(&transaction, avdfs::DuplicateTransaction::compensate)
+                    .await;
             let (succeeded, message) = match outcome {
                 Ok(()) => (true, "duplicated AVD files removed".into()),
                 Err(comp_error) => (false, comp_error.message),
@@ -1309,6 +1489,7 @@ impl PlanJournal {
         plan_id: &str,
         kind: PlanKind,
         intent: PlanIntent,
+        backup_root: Option<PathBuf>,
     ) -> Result<Self, Error> {
         let plans_dir = data_root.join("plans");
         let path = plans_dir.join(format!("{operation_id}.json"));
@@ -1319,6 +1500,7 @@ impl PlanJournal {
             kind,
             intent,
             completed_steps: Vec::new(),
+            backup_root,
         };
         let encoded = serde_json::to_string_pretty(&record)
             .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
@@ -1396,33 +1578,77 @@ async fn preflight(
     backend: &dyn Backend,
     draft: &CreateDeviceDraft,
     snapshot: &EnvironmentSnapshot,
+    policy: &Policy,
+    adb_query_timeout: Duration,
     cancellation: &CancellationToken,
-) -> Result<(), Error> {
+) -> Result<Vec<PackageId>, Error> {
     validate_image(&draft.image)?;
     require_android_cli_avd_layout(snapshot)?;
     tool_path(snapshot, &snapshot.tool_names.android)?;
     tool_path(snapshot, &snapshot.tool_names.emulator)?;
     tool_path(snapshot, &snapshot.tool_names.adb)?;
 
-    require_package(snapshot, PackageKind::Emulator, "emulator")?;
-    require_package(snapshot, PackageKind::PlatformTools, "platform-tools")?;
-    if !snapshot
+    for (kind, name) in [
+        (PackageKind::Emulator, "emulator"),
+        (PackageKind::PlatformTools, "platform-tools"),
+    ] {
+        if !has_installed_package(snapshot, kind) {
+            let message = format!("required SDK package {name} is not installed");
+            let reason = Reason::with_remedies(
+                ReasonCode::CapabilityUnavailable,
+                message.clone(),
+                vec![::environment::sdk_package_remedy(
+                    &snapshot.paths.sdk_root,
+                    name,
+                    &format!("the Android SDK `{name}` package"),
+                )],
+            );
+            return Err(
+                Error::new(ErrorCode::PreconditionFailed, message).with_reasons(vec![reason])
+            );
+        }
+    }
+
+    let mut missing_packages = Vec::new();
+    let image_in_snapshot = snapshot
         .installed_packages
         .iter()
         .any(|package| package.installed && package.id == draft.image)
-        || !snapshot
+        && snapshot
             .paths
             .sdk_root
             .join(draft.image.render_slash())
-            .is_dir()
-    {
-        return Err(Error::new(
-            ErrorCode::PackageNotFound,
-            format!(
-                "system image {} is not installed",
-                draft.image.render_semicolon()
-            ),
-        ));
+            .is_dir();
+    let image_installed = image_in_snapshot
+        || ::environment::discovery::has_installed_package_on_disk(
+            &snapshot.paths.sdk_root,
+            &draft.image,
+        );
+    if !image_installed {
+        if policy.implicit_install {
+            missing_packages.push(draft.image.clone());
+        } else {
+            let semicolon = draft.image.render_semicolon();
+            let slash = draft.image.render_slash();
+            let message = format!("system image {semicolon} is not installed");
+            let reason = Reason::with_remedies(
+                ReasonCode::CapabilityUnavailable,
+                message.clone(),
+                vec![::environment::sdk_package_remedy(
+                    &snapshot.paths.sdk_root,
+                    &slash,
+                    &format!("system image {semicolon}"),
+                )],
+            );
+            return Err(Error::new(ErrorCode::PackageNotFound, message).with_reasons(vec![reason]));
+        }
+    }
+
+    if !missing_packages.is_empty() {
+        crate::packages::check_license_accepted(
+            &snapshot.paths.sdk_root,
+            policy.license_acceptance,
+        )?;
     }
 
     blocking({
@@ -1434,7 +1660,15 @@ async fn preflight(
     })
     .await?;
 
-    ensure_not_running(backend, &draft.id, snapshot, cancellation).await
+    ensure_not_running(
+        backend,
+        &draft.id,
+        snapshot,
+        adb_query_timeout,
+        cancellation,
+    )
+    .await?;
+    Ok(missing_packages)
 }
 
 fn require_android_cli_avd_layout(snapshot: &EnvironmentSnapshot) -> Result<(), Error> {
@@ -1452,10 +1686,11 @@ async fn ensure_not_running(
     backend: &dyn Backend,
     id: &AvdId,
     snapshot: &EnvironmentSnapshot,
+    adb_query_timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), Error> {
     check_cancelled(cancellation)?;
-    if crate::runtime::is_running(backend, snapshot, id, cancellation).await? {
+    if crate::runtime::is_running(backend, snapshot, id, adb_query_timeout, cancellation).await? {
         Err(Error::new(
             ErrorCode::DeviceRunning,
             format!("Android virtual device {id} is running"),
@@ -1577,23 +1812,11 @@ fn check_name_conflicts(
     Ok(())
 }
 
-fn require_package(
-    snapshot: &EnvironmentSnapshot,
-    kind: PackageKind,
-    name: &str,
-) -> Result<(), Error> {
-    if snapshot
+fn has_installed_package(snapshot: &EnvironmentSnapshot, kind: PackageKind) -> bool {
+    snapshot
         .installed_packages
         .iter()
         .any(|package| package.installed && package.id.kind == kind)
-    {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::PreconditionFailed,
-            format!("required SDK package {name} is not installed"),
-        ))
-    }
 }
 
 async fn transaction_action<F>(
@@ -1820,9 +2043,9 @@ mod tests {
     use super::*;
     use crate::backend::{BoxFuture, ChildProcess};
     use model::{
-        AndroidCliMetrics, CpuArchitecture, Field, HardwareConfig, Host, Package, PackageId,
-        Platform, PlatformPaths, ProfileId, Revision, ToolNames, ToolSource, ToolState, ToolStatus,
-        ValueSource,
+        AndroidCliMetrics, CapabilityId, CpuArchitecture, Field, HardwareConfig, Host, Package,
+        PackageId, Platform, PlatformPaths, ProfileId, Revision, ToolNames, ToolSource, ToolState,
+        ToolStatus, ValueSource,
     };
     use process::CommandSpec;
     use std::{
@@ -1877,6 +2100,20 @@ mod tests {
                         stderr: String::new(),
                     }),
                     drivers::Tool::Android => {
+                        if invocation.args.iter().any(|argument| argument == "install") {
+                            let pkg = invocation.args.last().unwrap();
+                            let sdk_root =
+                                PathBuf::from(&invocation.environment["ANDROID_SDK_ROOT"]);
+                            let pkg_dir = sdk_root.join(pkg);
+                            fs::create_dir_all(&pkg_dir).unwrap();
+                            fs::write(pkg_dir.join("source.properties"), "Pkg.Revision=1\n")
+                                .unwrap();
+                            return Ok(process::Output {
+                                status: Some(0),
+                                stdout: format!("Installed {pkg}\n"),
+                                stderr: String::new(),
+                            });
+                        }
                         if invocation.args.iter().any(|argument| argument == "remove") {
                             let id = model::AvdId::new(invocation.args.last().unwrap()).unwrap();
                             let root = PathBuf::from(&invocation.environment["ANDROID_AVD_HOME"]);
@@ -2225,7 +2462,7 @@ mod tests {
         let result = execute_delete_with_backend(
             draft.id.clone(),
             snapshot.clone(),
-            AndroidCliMetrics::Inherit,
+            ExecutionOptions::default(),
             events,
             CancellationToken::new(),
             Arc::new(FakeBackend {
@@ -2465,7 +2702,7 @@ mod tests {
         execute_delete_with_backend(
             moved_id.clone(),
             snapshot.clone(),
-            AndroidCliMetrics::Inherit,
+            ExecutionOptions::default(),
             events,
             CancellationToken::new(),
             Arc::clone(&backend),
@@ -2504,7 +2741,7 @@ mod tests {
                 })),
             },
             snapshot.clone(),
-            AndroidCliMetrics::Inherit,
+            ExecutionOptions::default(),
             events,
             CancellationToken::new(),
             Arc::clone(&backend),
@@ -2525,17 +2762,30 @@ mod tests {
                 .contains_paths(&create_draft.id)
                 .unwrap()
         );
-        assert!(!snapshot.paths.data_root.join("plans/op-custom-fail.json").exists());
+        assert!(!snapshot
+            .paths
+            .data_root
+            .join("plans/op-custom-fail.json")
+            .exists());
 
         // 2. Simulate an interrupted plan left by an exited process
         if let Some(dead_pid) = spawn_exited_pid() {
-            let partial_dir = snapshot.paths.avd_root.join(format!("{}.avd", create_draft.id));
+            let partial_dir = snapshot
+                .paths
+                .avd_root
+                .join(format!("{}.avd", create_draft.id));
             fs::create_dir_all(&partial_dir).unwrap();
             fs::write(
-                snapshot.paths.avd_root.join(format!("{}.ini", create_draft.id)),
+                snapshot
+                    .paths
+                    .avd_root
+                    .join(format!("{}.ini", create_draft.id)),
                 format!("path={}\n", partial_dir.display()),
             )
             .unwrap();
+            let custom_crashed_backup = root.join("crashed-custom-backups/op-crashed");
+            fs::create_dir_all(&custom_crashed_backup).unwrap();
+            fs::write(custom_crashed_backup.join("index.ini"), "path=/tmp\n").unwrap();
             let plans_dir = snapshot.paths.data_root.join("plans");
             fs::create_dir_all(&plans_dir).unwrap();
             let interrupted = IncompletePlan {
@@ -2547,6 +2797,7 @@ mod tests {
                     draft: create_draft.clone(),
                 },
                 completed_steps: vec!["create".into(), "rename".into()],
+                backup_root: Some(custom_crashed_backup.clone()),
             };
             fs::write(
                 plans_dir.join("op-crashed.json"),
@@ -2555,14 +2806,13 @@ mod tests {
             .unwrap();
 
             // Holding the device directory lock prevents concurrent recovery and sets failed_step
-            let held = DirectoryLocks::acquire(
-                &snapshot.paths.avd_root,
-                &[create_draft.id.to_string()],
-            )
-            .unwrap();
+            let held =
+                DirectoryLocks::acquire(&snapshot.paths.avd_root, &[create_draft.id.to_string()])
+                    .unwrap();
             let (events, _rx) = mpsc::unbounded_channel();
             let lock_err = execute_recover_plans_with_backend(
                 snapshot.clone(),
+                ExecutionOptions::default(),
                 events,
                 CancellationToken::new(),
                 Arc::clone(&backend),
@@ -2576,6 +2826,7 @@ mod tests {
             let (events, _rx) = mpsc::unbounded_channel();
             let recovered = execute_recover_plans_with_backend(
                 snapshot.clone(),
+                ExecutionOptions::default(),
                 events,
                 CancellationToken::new(),
                 Arc::clone(&backend),
@@ -2589,12 +2840,141 @@ mod tests {
                 }
             );
             assert!(!plans_dir.join("op-crashed.json").exists());
+            assert!(!custom_crashed_backup.exists());
             assert!(
                 !avdfs::AvdStore::new(&snapshot.paths.avd_root, &snapshot.paths.user_root)
                     .contains_paths(&create_draft.id)
                     .unwrap()
             );
         }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn implicit_install_file_operations_backup_dir_and_missing_image_remedies() {
+        let root = temp_root("policy-and-backups");
+        let create_draft = draft("implicit");
+        let mut snapshot = snapshot(&root, &create_draft.image);
+        // Remove the system image from both snapshot and disk
+        snapshot
+            .installed_packages
+            .retain(|package| package.id != create_draft.image);
+        fs::remove_dir_all(
+            snapshot
+                .paths
+                .sdk_root
+                .join(create_draft.image.render_slash()),
+        )
+        .unwrap();
+
+        let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+            malformed_create: false,
+        });
+
+        // 1. Default policy (implicit_install = false) fails with PackageNotFound and LibraryOperation remedy
+        let missing_err = execute_create_with_context(
+            "op-missing-img".into(),
+            create_draft.clone(),
+            CustomStepContext::default(),
+            snapshot.clone(),
+            ExecutionOptions::default(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, ErrorCode::PackageNotFound);
+        assert_eq!(missing_err.reasons.len(), 1);
+        assert_eq!(
+            missing_err.reasons[0].remedies[0].kind,
+            model::RemedyKind::LibraryOperation
+        );
+        assert_eq!(
+            missing_err.reasons[0].remedies[0].operation,
+            Some(CapabilityId::PackagesInstall)
+        );
+
+        // 2. implicit_install = true with license_acceptance = Never fails when license is missing
+        let mut implicit_options = ExecutionOptions::default();
+        implicit_options.policy.implicit_install = true;
+        let license_err = execute_create_with_context(
+            "op-implicit-no-license".into(),
+            create_draft.clone(),
+            CustomStepContext::default(),
+            snapshot.clone(),
+            implicit_options.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(license_err.code, ErrorCode::PreconditionFailed);
+        assert!(!license_err.reasons.is_empty());
+
+        // 3. implicit_install = true with license_acceptance = Allow and custom backup_dir installs image and creates AVD
+        let custom_backups = root.join("custom-backups");
+        implicit_options.policy.license_acceptance = model::LicenseAcceptance::Allow;
+        implicit_options.backup_dir = Some(custom_backups.clone());
+        let created = execute_create_with_context(
+            "op-implicit-allow".into(),
+            create_draft.clone(),
+            CustomStepContext::default(),
+            snapshot.clone(),
+            implicit_options,
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            created,
+            OperationResult::PlanCompleted {
+                plan_id: format!("create:{}", create_draft.id)
+            }
+        );
+        assert!(snapshot
+            .paths
+            .sdk_root
+            .join(create_draft.image.render_slash())
+            .is_dir());
+        assert!(!custom_backups.join("op-implicit-allow").exists());
+
+        // 4. file_operations = false rejects plan execution and recovery
+        let mut no_file_ops = ExecutionOptions::default();
+        no_file_ops.policy.file_operations = false;
+        let file_err = execute_edit_with_context(
+            "op-no-files".into(),
+            EditDeviceDraft {
+                id: create_draft.id.clone(),
+                display_name: Some("Blocked".into()),
+                hardware: HardwareConfig::default(),
+                default_boot: None,
+            },
+            CustomStepContext::default(),
+            snapshot.clone(),
+            no_file_ops.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::clone(&backend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(file_err.code, ErrorCode::PreconditionFailed);
+
+        let recover_err = execute_recover_plans_with_backend(
+            snapshot,
+            no_file_ops,
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            backend,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(recover_err.code, ErrorCode::PreconditionFailed);
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -19,7 +19,7 @@ use crate::{
     operation::{finish_step as send_finished, start_step as send_started},
 };
 
-const ADB_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const ADB_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const ADB_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -30,7 +30,8 @@ const FIRST_CONSOLE_PORT: u16 = 5554;
 const LAST_CONSOLE_PORT: u16 = 5584;
 
 #[derive(Clone, Copy)]
-struct LifecycleTimeouts {
+pub(crate) struct LifecycleTimeouts {
+    pub(crate) adb_query: Duration,
     discovery: Duration,
     adb_connect: Duration,
     boot: Duration,
@@ -40,6 +41,7 @@ struct LifecycleTimeouts {
 }
 
 const PRESET_TIMEOUTS: LifecycleTimeouts = LifecycleTimeouts {
+    adb_query: ADB_QUERY_TIMEOUT,
     discovery: DISCOVERY_TIMEOUT,
     adb_connect: ADB_CONNECT_TIMEOUT,
     boot: BOOT_TIMEOUT,
@@ -47,6 +49,25 @@ const PRESET_TIMEOUTS: LifecycleTimeouts = LifecycleTimeouts {
     signal: SIGNAL_TIMEOUT,
     poll: POLL_INTERVAL,
 };
+
+impl LifecycleTimeouts {
+    pub(crate) fn from_config(timeouts: &model::Timeouts) -> Self {
+        let mut resolved = PRESET_TIMEOUTS;
+        if let Some(command_seconds) = timeouts.command_seconds {
+            resolved.adb_query = Duration::from_secs(command_seconds);
+        }
+        if let Some(boot_seconds) = timeouts.boot_seconds {
+            let boot = Duration::from_secs(boot_seconds);
+            resolved.boot = boot;
+            resolved.discovery = resolved.discovery.min(boot);
+            resolved.adb_connect = resolved.adb_connect.min(boot);
+        }
+        if let Some(stop_seconds) = timeouts.stop_seconds {
+            resolved.stop = Duration::from_secs(stop_seconds);
+        }
+        resolved
+    }
+}
 
 #[derive(Debug, Clone)]
 struct DiscoveryRecord {
@@ -164,37 +185,40 @@ impl Drop for StartedProcessGuard {
     }
 }
 
-pub(crate) async fn running(snapshot: &EnvironmentSnapshot) -> Result<Vec<RunningInstance>, Error> {
+pub(crate) async fn running(
+    snapshot: &EnvironmentSnapshot,
+    timeouts: LifecycleTimeouts,
+) -> Result<Vec<RunningInstance>, Error> {
     let cancellation = CancellationToken::new();
-    discover(&RealBackend::new(), snapshot, &cancellation)
-        .await
-        .map(|instances| {
-            instances
-                .into_iter()
-                .map(DiscoveredInstance::into_public)
-                .collect()
-        })
+    discover(
+        &RealBackend::new(),
+        snapshot,
+        timeouts.adb_query,
+        &cancellation,
+    )
+    .await
+    .map(|instances| {
+        instances
+            .into_iter()
+            .map(DiscoveredInstance::into_public)
+            .collect()
+    })
 }
 
 pub(crate) async fn boot_status(
     snapshot: &EnvironmentSnapshot,
     id: &AvdId,
+    timeouts: LifecycleTimeouts,
 ) -> Result<BootStatus, Error> {
     let cancellation = CancellationToken::new();
-    boot_status_with_backend(
-        &RealBackend::new(),
-        snapshot,
-        id,
-        &cancellation,
-        PRESET_TIMEOUTS,
-    )
-    .await
+    boot_status_with_backend(&RealBackend::new(), snapshot, id, &cancellation, timeouts).await
 }
 
 pub(crate) async fn start(
     id: AvdId,
     options: StartOptions,
     snapshot: EnvironmentSnapshot,
+    timeouts: LifecycleTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -205,7 +229,7 @@ pub(crate) async fn start(
         events,
         cancellation,
         Arc::new(RealBackend::new()),
-        PRESET_TIMEOUTS,
+        timeouts,
     )
     .await
 }
@@ -215,6 +239,7 @@ pub(crate) async fn stop(
     snapshot: EnvironmentSnapshot,
     use_adb: bool,
     metrics: model::AndroidCliMetrics,
+    timeouts: LifecycleTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -225,7 +250,7 @@ pub(crate) async fn stop(
         &events,
         &cancellation,
         &RealBackend::new(),
-        PRESET_TIMEOUTS,
+        timeouts,
     )
     .await?;
     Ok(OperationResult::DeviceStopped { id })
@@ -235,6 +260,7 @@ pub(crate) async fn stop_all(
     snapshot: EnvironmentSnapshot,
     use_adb: bool,
     metrics: model::AndroidCliMetrics,
+    timeouts: LifecycleTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -245,7 +271,7 @@ pub(crate) async fn stop_all(
         &events,
         &cancellation,
         &RealBackend::new(),
-        PRESET_TIMEOUTS,
+        timeouts,
     )
     .await?;
     Ok(OperationResult::DevicesStopped { ids })
@@ -266,15 +292,17 @@ pub(crate) async fn is_instance_ready(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serial: &Serial,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
-    readiness(backend, snapshot, serial.as_str(), cancellation).await
+    readiness(backend, snapshot, serial.as_str(), adb_query, cancellation).await
 }
 
 pub(crate) async fn is_running(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     id: &AvdId,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
     let records = discovery_records(snapshot, backend).await?;
@@ -282,7 +310,7 @@ pub(crate) async fn is_running(
         return Ok(true);
     }
     Ok(
-        discover_with_records(backend, snapshot, &records, cancellation)
+        discover_with_records(backend, snapshot, &records, adb_query, cancellation)
             .await?
             .iter()
             .any(|instance| &instance.id == id),
@@ -293,9 +321,10 @@ pub(crate) async fn resolve_running_target(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     id: &AvdId,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<RunningTarget, Error> {
-    let probe = probe_runtime(backend, snapshot, cancellation).await?;
+    let probe = probe_runtime(backend, snapshot, adb_query, cancellation).await?;
     let (instances, unattached) = probe.for_device(id);
     let total = instances.len() + unattached.len();
     Ok(match total {
@@ -313,9 +342,10 @@ pub(crate) async fn resolve_running_target(
 async fn discover(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<DiscoveredInstance>, Error> {
-    Ok(probe_runtime(backend, snapshot, cancellation)
+    Ok(probe_runtime(backend, snapshot, adb_query, cancellation)
         .await?
         .instances)
 }
@@ -323,16 +353,19 @@ async fn discover(
 async fn probe_runtime(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<RuntimeProbe, Error> {
     let records = discovery_records(snapshot, backend).await?;
-    let instances = discover_with_records(backend, snapshot, &records, cancellation).await?;
+    let instances =
+        discover_with_records(backend, snapshot, &records, adb_query, cancellation).await?;
     Ok(RuntimeProbe { instances, records })
 }
 
 async fn adb_devices(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<drivers::adb::Device>, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
@@ -342,7 +375,7 @@ async fn adb_devices(
             drivers::Invocation::adb(adb, ["devices".into(), "-l".into()])
                 .with_environment(&environment),
             cancellation,
-            ADB_QUERY_TIMEOUT,
+            adb_query,
         )
         .await?;
     drivers::adb::parse_devices(&output)
@@ -352,9 +385,10 @@ async fn discover_with_records(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     records: &[DiscoveryRecord],
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<DiscoveredInstance>, Error> {
-    let devices = adb_devices(backend, snapshot, cancellation).await?;
+    let devices = adb_devices(backend, snapshot, adb_query, cancellation).await?;
     let mut instances = Vec::new();
     for device in devices
         .into_iter()
@@ -367,7 +401,7 @@ async fn discover_with_records(
         let identity = if let Some(record) = record {
             Some((record.id, Field::present(record.pid), record.elapsed))
         } else if device.state == "device" {
-            resolve_name(backend, snapshot, &device.serial, cancellation)
+            resolve_name(backend, snapshot, &device.serial, adb_query, cancellation)
                 .await?
                 .map(|id| (id, Field::Unavailable, None))
         } else {
@@ -398,6 +432,7 @@ async fn resolve_name(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serial: &str,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Option<AvdId>, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
@@ -416,7 +451,7 @@ async fn resolve_name(
             )
             .with_environment(&environment),
             cancellation,
-            ADB_QUERY_TIMEOUT,
+            adb_query,
         )
         .await;
     match property {
@@ -442,7 +477,7 @@ async fn resolve_name(
             )
             .with_environment(&environment),
             cancellation,
-            Duration::from_secs(2),
+            adb_query.min(Duration::from_secs(2)),
         )
         .await;
     match console {
@@ -459,7 +494,7 @@ async fn boot_status_with_backend(
     cancellation: &CancellationToken,
     timeouts: LifecycleTimeouts,
 ) -> Result<BootStatus, Error> {
-    let probe = probe_runtime(backend, snapshot, cancellation).await?;
+    let probe = probe_runtime(backend, snapshot, timeouts.adb_query, cancellation).await?;
     let (instances, unattached_records) = probe.for_device(id);
     if instances.is_empty() && unattached_records.is_empty() {
         return Ok(BootStatus::Offline);
@@ -478,7 +513,15 @@ async fn boot_status_with_backend(
 
     for instance in instances {
         if instance.state == "device" {
-            if readiness(backend, snapshot, instance.serial.as_str(), cancellation).await? {
+            if readiness(
+                backend,
+                snapshot,
+                instance.serial.as_str(),
+                timeouts.adb_query,
+                cancellation,
+            )
+            .await?
+            {
                 continue;
             }
             if instance.elapsed.is_some_and(|age| age >= timeouts.boot) {
@@ -509,6 +552,7 @@ async fn readiness(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serial: &str,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
     let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
@@ -527,7 +571,7 @@ async fn readiness(
             )
             .with_environment(&environment),
             cancellation,
-            ADB_QUERY_TIMEOUT,
+            adb_query,
         )
         .await;
     let boot = match boot {
@@ -553,7 +597,7 @@ async fn readiness(
             )
             .with_environment(&environment),
             cancellation,
-            ADB_QUERY_TIMEOUT,
+            adb_query,
         )
         .await;
     match packages {
@@ -573,7 +617,14 @@ async fn start_with_backend(
     timeouts: LifecycleTimeouts,
 ) -> Result<OperationResult, Error> {
     if !options.multi_instance
-        && is_running(backend.as_ref(), &snapshot, &id, &cancellation).await?
+        && is_running(
+            backend.as_ref(),
+            &snapshot,
+            &id,
+            timeouts.adb_query,
+            &cancellation,
+        )
+        .await?
     {
         if options.is_default() {
             return wait_for_running_instance(
@@ -613,7 +664,15 @@ async fn start_with_backend(
     .await?;
 
     let mut reserved_port = if options.multi_instance {
-        Some(allocate_console_port(backend.as_ref(), &snapshot, &cancellation).await?)
+        Some(
+            allocate_console_port(
+                backend.as_ref(),
+                &snapshot,
+                timeouts.adb_query,
+                &cancellation,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -686,7 +745,13 @@ async fn start_with_backend(
 
         if let StartPhase::Adb(ref serial) | StartPhase::Boot(ref serial) = phase {
             let serial = serial.clone();
-            let devices = adb_devices(backend.as_ref(), &snapshot, &cancellation).await?;
+            let devices = adb_devices(
+                backend.as_ref(),
+                &snapshot,
+                timeouts.adb_query,
+                &cancellation,
+            )
+            .await?;
             if let Some(device) = devices
                 .into_iter()
                 .find(|device| device.serial == serial.as_str())
@@ -697,8 +762,14 @@ async fn start_with_backend(
                     phase = StartPhase::Boot(serial.clone());
                 }
                 if device.state == "device"
-                    && readiness(backend.as_ref(), &snapshot, serial.as_str(), &cancellation)
-                        .await?
+                    && readiness(
+                        backend.as_ref(),
+                        &snapshot,
+                        serial.as_str(),
+                        timeouts.adb_query,
+                        &cancellation,
+                    )
+                    .await?
                 {
                     send_finished(&events, "wait_boot", "Android is ready");
                     process_guard.disarm();
@@ -761,9 +832,10 @@ fn emulator_args(id: &AvdId, options: &StartOptions, port: Option<u16>) -> Vec<S
 async fn allocate_console_port(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<ReservedPort, Error> {
-    let devices = adb_devices(backend, snapshot, cancellation).await?;
+    let devices = adb_devices(backend, snapshot, adb_query, cancellation).await?;
     let records = discovery_records(snapshot, backend).await?;
     let used_ports = devices
         .iter()
@@ -829,14 +901,21 @@ async fn wait_for_running_instance(
         if cancellation.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled, "emulator start cancelled"));
         }
-        let probe = probe_runtime(backend, snapshot, cancellation).await?;
+        let probe = probe_runtime(backend, snapshot, timeouts.adb_query, cancellation).await?;
         if let Some(instance) = probe
             .instances
             .into_iter()
             .find(|instance| &instance.id == id)
         {
             if instance.state == "device"
-                && readiness(backend, snapshot, instance.serial.as_str(), cancellation).await?
+                && readiness(
+                    backend,
+                    snapshot,
+                    instance.serial.as_str(),
+                    timeouts.adb_query,
+                    cancellation,
+                )
+                .await?
             {
                 send_finished(events, "wait_boot", "Android is ready");
                 return Ok(OperationResult::DeviceStarted {
@@ -869,7 +948,7 @@ async fn stop_matching(
     timeouts: LifecycleTimeouts,
 ) -> Result<Vec<AvdId>, Error> {
     let (ids, serials, records) = if strategy.use_adb {
-        let probe = probe_runtime(backend, snapshot, cancellation).await?;
+        let probe = probe_runtime(backend, snapshot, timeouts.adb_query, cancellation).await?;
         let instances = probe
             .instances
             .into_iter()
@@ -894,7 +973,15 @@ async fn stop_matching(
             .map(|instance| instance.serial.as_str().to_owned())
             .collect::<Vec<_>>();
         send_started(events, "stop", "request emulator shutdown through adb");
-        request_adb_kill(backend, snapshot, &serials, events, cancellation).await?;
+        request_adb_kill(
+            backend,
+            snapshot,
+            &serials,
+            timeouts.adb_query,
+            events,
+            cancellation,
+        )
+        .await?;
         send_finished(events, "stop", "shutdown request sent");
         (ids, serials, records)
     } else {
@@ -919,6 +1006,7 @@ async fn stop_matching(
             &ids,
             events,
             cancellation,
+            timeouts.stop,
         )
         .await?;
         send_finished(events, "stop", "shutdown request completed");
@@ -982,6 +1070,7 @@ async fn request_adb_kill(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serials: &[String],
+    adb_query: Duration,
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
 ) -> Result<(), Error> {
@@ -999,7 +1088,7 @@ async fn request_adb_kill(
                 )
                 .with_environment(&environment),
                 cancellation,
-                ADB_QUERY_TIMEOUT,
+                adb_query,
             )
             .await;
         match output {
@@ -1027,6 +1116,7 @@ async fn request_android_cli_stop(
     ids: &[AvdId],
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
+    stop_timeout: Duration,
 ) -> Result<(), Error> {
     let android = tool_path(snapshot, &snapshot.tool_names.android)?;
     let environment = drivers::ToolEnvironment::from(&snapshot.paths);
@@ -1041,7 +1131,7 @@ async fn request_android_cli_stop(
                 )
                 .with_environment(&environment),
                 cancellation,
-                STOP_TIMEOUT,
+                stop_timeout,
             )
             .await;
         match output {
@@ -1087,6 +1177,7 @@ async fn wait_then_force(
         serials,
         &pids,
         timeouts.stop,
+        timeouts.adb_query,
         timeouts.poll,
         cancellation,
     )
@@ -1118,6 +1209,7 @@ async fn wait_then_force(
         serials,
         &pids,
         timeouts.signal,
+        timeouts.adb_query,
         timeouts.poll,
         cancellation,
     )
@@ -1139,6 +1231,7 @@ async fn wait_then_force(
         serials,
         &pids,
         timeouts.signal,
+        timeouts.adb_query,
         timeouts.poll,
         cancellation,
     )
@@ -1188,12 +1281,14 @@ fn is_emulator_process(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_stopped(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serials: &[String],
     pids: &[u32],
     timeout: Duration,
+    adb_query: Duration,
     poll: Duration,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
@@ -1212,7 +1307,7 @@ async fn wait_stopped(
         let serials_stopped = if serials.is_empty() {
             true
         } else {
-            let devices = adb_devices(backend, snapshot, cancellation).await?;
+            let devices = adb_devices(backend, snapshot, adb_query, cancellation).await?;
             serials
                 .iter()
                 .all(|serial| devices.iter().all(|device| &device.serial != serial))
@@ -1605,6 +1700,7 @@ mod tests {
 
     fn fast_timeouts() -> LifecycleTimeouts {
         LifecycleTimeouts {
+            adb_query: Duration::from_millis(20),
             discovery: Duration::from_millis(20),
             adb_connect: Duration::from_millis(20),
             boot: Duration::from_millis(20),
@@ -1634,9 +1730,14 @@ mod tests {
                 ..FakeState::default()
             },
         );
-        let instances = discover(backend.as_ref(), &snapshot, &CancellationToken::new())
-            .await
-            .unwrap();
+        let instances = discover(
+            backend.as_ref(),
+            &snapshot,
+            ADB_QUERY_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].id, id);
@@ -1657,9 +1758,14 @@ mod tests {
                 ..FakeState::default()
             },
         );
-        let instances = discover(backend.as_ref(), &snapshot, &CancellationToken::new())
-            .await
-            .unwrap();
+        let instances = discover(
+            backend.as_ref(),
+            &snapshot,
+            ADB_QUERY_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].id, id);
@@ -1901,9 +2007,14 @@ mod tests {
         .unwrap();
         let backend = backend(&root, &id, FakeState::default());
 
-        let instances = discover(backend.as_ref(), &snapshot, &CancellationToken::new())
-            .await
-            .unwrap();
+        let instances = discover(
+            backend.as_ref(),
+            &snapshot,
+            ADB_QUERY_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(instances.is_empty());
 
         let (events, _receiver) = mpsc::unbounded_channel();
@@ -2189,11 +2300,15 @@ mod tests {
             },
         );
 
-        assert!(
-            is_running(backend.as_ref(), &snapshot, &id, &CancellationToken::new())
-                .await
-                .unwrap()
-        );
+        assert!(is_running(
+            backend.as_ref(),
+            &snapshot,
+            &id,
+            ADB_QUERY_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap());
         let (events, _receiver) = mpsc::unbounded_channel();
         let error = start_with_backend(
             id,
@@ -2211,14 +2326,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::DeviceRunning);
 
-        let port_one =
-            allocate_console_port(backend.as_ref(), &snapshot, &CancellationToken::new())
-                .await
-                .unwrap();
-        let port_two =
-            allocate_console_port(backend.as_ref(), &snapshot, &CancellationToken::new())
-                .await
-                .unwrap();
+        let port_one = allocate_console_port(
+            backend.as_ref(),
+            &snapshot,
+            ADB_QUERY_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let port_two = allocate_console_port(
+            backend.as_ref(),
+            &snapshot,
+            ADB_QUERY_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_ne!(port_one.0, 5554);
         assert_ne!(port_two.0, 5554);
         assert_ne!(port_one.0, port_two.0);

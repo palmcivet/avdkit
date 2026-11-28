@@ -164,7 +164,7 @@ pub struct Diagnostic {
     pub exit_status: Option<i32>,
 }
 
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum CapabilityId {
     Environment,
     Capabilities,
@@ -206,10 +206,26 @@ pub enum ReasonCode {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RemedyKind {
+    LibraryOperation,
+    Manual,
+    Unknown,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Remedy {
+    pub message: String,
+    pub command: Option<String>,
+    pub kind: RemedyKind,
+    pub operation: Option<CapabilityId>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Reason {
     pub code: ReasonCode,
     pub message: String,
+    pub remedies: Vec<Remedy>,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -580,6 +596,14 @@ pub struct KitConfig {
     pub policy: Policy,
     pub tool_preference: Vec<String>,
     pub command_timeout_seconds: Option<u64>,
+    #[uniffi(default = None)]
+    pub boot_timeout_seconds: Option<u64>,
+    #[uniffi(default = None)]
+    pub stop_timeout_seconds: Option<u64>,
+    #[uniffi(default = None)]
+    pub snapshot_timeout_seconds: Option<u64>,
+    #[uniffi(default = None)]
+    pub package_timeout_seconds: Option<u64>,
     pub backup_dir: Option<String>,
 }
 
@@ -634,7 +658,10 @@ impl Kit {
             .map_err(BindingError::from)
     }
 
-    pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, BindingError> {
+    pub async fn list_available(
+        &self,
+        filter: PackageFilter,
+    ) -> Result<Vec<Package>, BindingError> {
         self.inner
             .list_available(filter.into())
             .await
@@ -1073,11 +1100,33 @@ impl From<core::ReasonCode> for ReasonCode {
     }
 }
 
+impl From<core::RemedyKind> for RemedyKind {
+    fn from(value: core::RemedyKind) -> Self {
+        match value {
+            core::RemedyKind::LibraryOperation => Self::LibraryOperation,
+            core::RemedyKind::Manual => Self::Manual,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl From<core::Remedy> for Remedy {
+    fn from(value: core::Remedy) -> Self {
+        Self {
+            message: value.message,
+            command: value.command,
+            kind: value.kind.into(),
+            operation: value.operation.map(CapabilityId::from),
+        }
+    }
+}
+
 impl From<core::Reason> for Reason {
     fn from(value: core::Reason) -> Self {
         Self {
             code: value.code.into(),
             message: value.message,
+            remedies: value.remedies.into_iter().map(Remedy::from).collect(),
         }
     }
 }
@@ -1642,6 +1691,10 @@ impl From<core::KitConfig> for KitConfig {
             },
             tool_preference: value.tool_preference.entries,
             command_timeout_seconds: value.timeouts.command_seconds,
+            boot_timeout_seconds: value.timeouts.boot_seconds,
+            stop_timeout_seconds: value.timeouts.stop_seconds,
+            snapshot_timeout_seconds: value.timeouts.snapshot_seconds,
+            package_timeout_seconds: value.timeouts.package_seconds,
             backup_dir: value
                 .backup_dir
                 .map(|path| path.to_string_lossy().into_owned()),
@@ -1667,6 +1720,10 @@ impl TryFrom<KitConfig> for core::KitConfig {
             },
             timeouts: core::Timeouts {
                 command_seconds: value.command_timeout_seconds,
+                boot_seconds: value.boot_timeout_seconds,
+                stop_seconds: value.stop_timeout_seconds,
+                snapshot_seconds: value.snapshot_timeout_seconds,
+                package_seconds: value.package_timeout_seconds,
             },
             backup_dir: value.backup_dir.map(PathBuf::from),
         })
@@ -1720,6 +1777,47 @@ mod tests {
         let ffi = default_kit_config();
         let core: core::KitConfig = ffi.try_into().unwrap();
         assert_eq!(core, core::KitConfig::default());
+
+        let custom_core = core::KitConfig {
+            sdk_root: Some(PathBuf::from("/opt/sdk")),
+            policy: core::Policy {
+                implicit_install: true,
+                explicit_install: false,
+                license_acceptance: core::LicenseAcceptance::Allow,
+                file_operations: false,
+                android_cli_metrics: core::AndroidCliMetrics::NoMetrics,
+            },
+            tool_preference: core::ToolPreference {
+                entries: vec!["android_cli".into(), "avd_files".into()],
+            },
+            timeouts: core::Timeouts {
+                command_seconds: Some(45),
+                boot_seconds: Some(180),
+                stop_seconds: Some(15),
+                snapshot_seconds: Some(120),
+                package_seconds: Some(900),
+            },
+            backup_dir: Some(PathBuf::from("/tmp/backups")),
+        };
+        let custom_ffi = KitConfig::from(custom_core.clone());
+        let round_trip: core::KitConfig = custom_ffi.try_into().unwrap();
+        assert_eq!(round_trip, custom_core);
+
+        let reason = Reason::from(core::Reason::with_remedies(
+            core::ReasonCode::ToolNotFound,
+            "emulator was not found",
+            vec![core::Remedy::library_operation(
+                "install emulator",
+                Some("android sdk install emulator".into()),
+                core::CapabilityId::PackagesInstall,
+            )],
+        ));
+        assert_eq!(reason.remedies.len(), 1);
+        assert_eq!(reason.remedies[0].kind, RemedyKind::LibraryOperation);
+        assert_eq!(
+            reason.remedies[0].operation,
+            Some(CapabilityId::PackagesInstall)
+        );
     }
 
     #[test]

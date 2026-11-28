@@ -53,6 +53,14 @@ pub fn login_shell(environment: &BTreeMap<String, String>) -> Option<LoginShell>
     })
 }
 
+/// Returns a platform-specific manual shell command to install the Android CLI, when known.
+pub fn android_cli_install_command(platform: Platform) -> Option<&'static str> {
+    match platform {
+        Platform::MacOs => Some("brew install --cask android-cli"),
+        _ => None,
+    }
+}
+
 pub fn describe() -> Description {
     let environment = process_environment();
     let mut description = describe_with_environment(&environment);

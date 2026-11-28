@@ -8,13 +8,13 @@ use std::{
 
 use model::{
     AndroidCliMetrics, EnvironmentSnapshot, Error, ErrorCode, Event, LicenseAcceptance,
-    OperationResult, Package, PackageFilter, PackageId, Policy,
+    OperationResult, Package, PackageFilter, PackageId, Policy, Reason, ReasonCode,
 };
 use process::CancellationToken;
 use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
-    backend::{blocking, tool_path, Backend, RealBackend, COMMAND_TIMEOUT, PACKAGE_TIMEOUT},
+    backend::{blocking, tool_path, Backend, RealBackend},
     executor::{DirectoryLocks, ProcessWriteLock},
     operation::{check_cancelled, failed_step as failed, finish_step, start_step},
 };
@@ -25,14 +25,23 @@ const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 pub(crate) async fn list_available(
     snapshot: &EnvironmentSnapshot,
     metrics: AndroidCliMetrics,
+    command_timeout: Duration,
     filter: &PackageFilter,
 ) -> Result<Vec<Package>, Error> {
-    list_available_with_backend(snapshot, metrics, filter, &RealBackend::new()).await
+    list_available_with_backend(
+        snapshot,
+        metrics,
+        command_timeout,
+        filter,
+        &RealBackend::new(),
+    )
+    .await
 }
 
 async fn list_available_with_backend(
     snapshot: &EnvironmentSnapshot,
     metrics: AndroidCliMetrics,
+    command_timeout: Duration,
     filter: &PackageFilter,
     backend: &dyn Backend,
 ) -> Result<Vec<Package>, Error> {
@@ -47,7 +56,7 @@ async fn list_available_with_backend(
     .with_environment(&environment);
     let cancellation = CancellationToken::new();
     let output = backend
-        .execute(invocation, &cancellation, COMMAND_TIMEOUT)
+        .execute(invocation, &cancellation, command_timeout)
         .await?;
     let packages = drivers::android::parse_sdk_list(&output)?;
     let host_abi = snapshot.host.android_abi.as_value().map(String::as_str);
@@ -61,6 +70,7 @@ pub(crate) async fn execute_install(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
+    package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -68,6 +78,7 @@ pub(crate) async fn execute_install(
         package,
         snapshot,
         policy,
+        package_timeout,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -78,14 +89,16 @@ pub(crate) async fn execute_install(
 pub(crate) async fn execute_remove(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
-    metrics: AndroidCliMetrics,
+    policy: Policy,
+    package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
     execute_remove_with_backend(
         package,
         snapshot,
-        metrics,
+        policy,
+        package_timeout,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -97,6 +110,7 @@ pub(crate) async fn execute_update(
     package: Option<PackageId>,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
+    package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -104,11 +118,98 @@ pub(crate) async fn execute_update(
         package,
         snapshot,
         policy,
+        package_timeout,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
     )
     .await
+}
+
+fn require_explicit_install(policy: &Policy) -> Result<(), Error> {
+    if policy.explicit_install {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::PreconditionFailed,
+            "explicit SDK package management is disabled by policy.explicit_install",
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn install_missing_package(
+    package: &PackageId,
+    snapshot: &EnvironmentSnapshot,
+    policy: &Policy,
+    package_timeout: Duration,
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+    backend: &dyn Backend,
+) -> Result<(), Error> {
+    package.validate().map_err(Error::from)?;
+    let guard =
+        acquire_package_guard(snapshot, Some(policy.license_acceptance), cancellation).await?;
+    install_package_with_guard(
+        &guard,
+        package,
+        snapshot,
+        policy.android_cli_metrics,
+        package_timeout,
+        events,
+        cancellation,
+        backend,
+    )
+    .await?;
+    drop(guard);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_package_with_guard(
+    guard: &PackageOperationGuard,
+    package: &PackageId,
+    snapshot: &EnvironmentSnapshot,
+    metrics: AndroidCliMetrics,
+    package_timeout: Duration,
+    events: &mpsc::UnboundedSender<Event>,
+    cancellation: &CancellationToken,
+    backend: &dyn Backend,
+) -> Result<(), Error> {
+    let package_path = package.render_slash();
+    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
+    let invocation = drivers::Invocation::android(
+        guard.android.clone(),
+        &snapshot.paths.sdk_root,
+        metrics,
+        ["sdk".into(), "install".into(), package_path.clone()],
+    )
+    .with_environment(&environment);
+
+    let output = run_with_progress(
+        backend,
+        invocation,
+        &snapshot.paths.sdk_root,
+        package_timeout,
+        events,
+        cancellation,
+    )
+    .await?;
+    drivers::android::require_success(&output, "Android CLI failed to install the SDK package")?;
+
+    let installed_on_disk = blocking({
+        let dir = snapshot.paths.sdk_root.join(&package_path);
+        move || Ok(dir.is_dir())
+    })
+    .await?;
+    if !installed_on_disk {
+        return Err(Error::new(
+            ErrorCode::Internal,
+            format!("SDK package {package_path} was not materialized on disk after install"),
+        ));
+    }
+    let _ = events.send(Event::Progress { ratio: Some(1.0) });
+    Ok(())
 }
 
 struct PackageOperationGuard {
@@ -127,11 +228,17 @@ async fn acquire_package_guard(
     let process_lock = ProcessWriteLock::acquire(vec![process_key])?;
     let android = tool_path(snapshot, &snapshot.tool_names.android)?;
     if let Some(policy) = license_policy {
-        require_license_accepted(&snapshot.paths.sdk_root, policy)?;
+        check_license_accepted(&snapshot.paths.sdk_root, policy)?;
     }
     let directory_locks = blocking({
         let root = snapshot.paths.sdk_root.clone();
-        move || DirectoryLocks::acquire(&root, &[PACKAGE_LOCK_KEY.into()])
+        move || {
+            let locks = DirectoryLocks::acquire(&root, &[PACKAGE_LOCK_KEY.into()])?;
+            if license_policy == Some(LicenseAcceptance::Allow) {
+                ::environment::ensure_android_sdk_license_accepted(&root)?;
+            }
+            Ok(locks)
+        }
     })
     .await?;
     check_cancelled(cancellation)?;
@@ -146,11 +253,13 @@ async fn execute_install_with_backend(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
+    package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
     package.validate().map_err(Error::from)?;
+    require_explicit_install(&policy)?;
     let guard =
         acquire_package_guard(&snapshot, Some(policy.license_acceptance), &cancellation).await?;
 
@@ -161,45 +270,19 @@ async fn execute_install_with_backend(
         format!("install SDK package {package_path}"),
     );
 
-    let environment = drivers::ToolEnvironment::from(&snapshot.paths);
-    let invocation = drivers::Invocation::android(
-        guard.android.clone(),
-        &snapshot.paths.sdk_root,
+    install_package_with_guard(
+        &guard,
+        &package,
+        &snapshot,
         policy.android_cli_metrics,
-        ["sdk".into(), "install".into(), package_path.clone()],
-    )
-    .with_environment(&environment);
-
-    let output = run_with_progress(
-        backend.as_ref(),
-        invocation,
-        &snapshot.paths.sdk_root,
+        package_timeout,
         &events,
         &cancellation,
+        backend.as_ref(),
     )
     .await
     .map_err(|error| failed(error, "install"))?;
 
-    drivers::android::require_success(&output, "Android CLI failed to install the SDK package")
-        .map_err(|error| failed(error, "install"))?;
-
-    let installed_on_disk = blocking({
-        let dir = snapshot.paths.sdk_root.join(&package_path);
-        move || Ok(dir.is_dir())
-    })
-    .await
-    .map_err(|error| failed(error, "install"))?;
-    if !installed_on_disk {
-        return Err(failed(
-            Error::new(
-                ErrorCode::Internal,
-                format!("SDK package {package_path} was not materialized on disk after install"),
-            ),
-            "install",
-        ));
-    }
-
-    let _ = events.send(Event::Progress { ratio: Some(1.0) });
     finish_step(&events, "install", "SDK package installed");
     drop(guard);
     Ok(OperationResult::PackageInstalled { package })
@@ -208,12 +291,14 @@ async fn execute_install_with_backend(
 async fn execute_remove_with_backend(
     package: PackageId,
     snapshot: EnvironmentSnapshot,
-    metrics: AndroidCliMetrics,
+    policy: Policy,
+    package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
     package.validate().map_err(Error::from)?;
+    require_explicit_install(&policy)?;
     let guard = acquire_package_guard(&snapshot, None, &cancellation).await?;
 
     let package_path = package.render_slash();
@@ -227,14 +312,14 @@ async fn execute_remove_with_backend(
     let invocation = drivers::Invocation::android(
         guard.android.clone(),
         &snapshot.paths.sdk_root,
-        metrics,
+        policy.android_cli_metrics,
         ["sdk".into(), "remove".into(), package_path.clone()],
     )
     .with_environment(&environment);
 
     let observer = log_observer(&events, None, None);
     let output = backend
-        .execute_streaming(invocation, &cancellation, PACKAGE_TIMEOUT, observer)
+        .execute_streaming(invocation, &cancellation, package_timeout, observer)
         .await
         .map_err(|error| failed(error, "remove"))?;
 
@@ -270,6 +355,7 @@ async fn execute_update_with_backend(
     package: Option<PackageId>,
     snapshot: EnvironmentSnapshot,
     policy: Policy,
+    package_timeout: Duration,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
@@ -277,6 +363,7 @@ async fn execute_update_with_backend(
     if let Some(package) = &package {
         package.validate().map_err(Error::from)?;
     }
+    require_explicit_install(&policy)?;
     let guard =
         acquire_package_guard(&snapshot, Some(policy.license_acceptance), &cancellation).await?;
 
@@ -303,6 +390,7 @@ async fn execute_update_with_backend(
         backend.as_ref(),
         invocation,
         &snapshot.paths.sdk_root,
+        package_timeout,
         &events,
         &cancellation,
     )
@@ -318,19 +406,25 @@ async fn execute_update_with_backend(
     Ok(OperationResult::PackagesUpdated { package })
 }
 
-fn require_license_accepted(sdk_root: &Path, policy: LicenseAcceptance) -> Result<(), Error> {
+pub(crate) fn check_license_accepted(
+    sdk_root: &Path,
+    policy: LicenseAcceptance,
+) -> Result<(), Error> {
     match policy {
         LicenseAcceptance::Never => {
             if ::environment::android_sdk_license_accepted(sdk_root) {
                 Ok(())
             } else {
-                Err(Error::new(
-                    ErrorCode::PreconditionFailed,
-                    format!(
-                        "Android SDK license {} has not been accepted",
-                        ::environment::ANDROID_SDK_LICENSE_ID
-                    ),
-                ))
+                let message = format!(
+                    "Android SDK license {} has not been accepted",
+                    ::environment::ANDROID_SDK_LICENSE_ID
+                );
+                let reason = Reason::with_remedies(
+                    ReasonCode::ToolNotReady,
+                    message.clone(),
+                    vec![::environment::android_sdk_license_remedy(sdk_root)],
+                );
+                Err(Error::new(ErrorCode::PreconditionFailed, message).with_reasons(vec![reason]))
             }
         }
         LicenseAcceptance::Allow => Ok(()),
@@ -341,6 +435,7 @@ async fn run_with_progress(
     backend: &dyn Backend,
     invocation: drivers::Invocation,
     sdk_root: &Path,
+    package_timeout: Duration,
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
 ) -> Result<process::Output, Error> {
@@ -370,7 +465,7 @@ async fn run_with_progress(
         Some(Arc::clone(&last_ratio)),
     );
     let result = backend
-        .execute_streaming(invocation, cancellation, PACKAGE_TIMEOUT, observer)
+        .execute_streaming(invocation, cancellation, package_timeout, observer)
         .await;
     monitor_stop.cancel();
     let _ = monitor_handle.await;
@@ -748,6 +843,7 @@ mod tests {
         let default_packages = list_available_with_backend(
             &snapshot,
             AndroidCliMetrics::Inherit,
+            crate::backend::COMMAND_TIMEOUT,
             &PackageFilter::default(),
             &backend,
         )
@@ -761,6 +857,7 @@ mod tests {
         let filtered = list_available_with_backend(
             &snapshot,
             AndroidCliMetrics::Inherit,
+            crate::backend::COMMAND_TIMEOUT,
             &PackageFilter {
                 kind: Some(PackageKind::SystemImage),
                 api: Some("35".into()),
@@ -785,14 +882,14 @@ mod tests {
     async fn install_rejects_unaccepted_license_and_reports_progress_when_accepted() {
         let root = temp_root("install");
         let snapshot = snapshot(&root);
-        let package =
-            PackageId::parse("system-images/android-35/google_apis/arm64-v8a").unwrap();
+        let package = PackageId::parse("system-images/android-35/google_apis/arm64-v8a").unwrap();
         let (events, mut rx) = mpsc::unbounded_channel();
 
         let err = execute_install_with_backend(
             package.clone(),
             snapshot.clone(),
             Policy::default(),
+            crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
             Arc::new(FakePackageBackend),
@@ -800,21 +897,68 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::PreconditionFailed);
+        assert_eq!(err.reasons.len(), 1);
+        assert_eq!(err.reasons[0].code, ReasonCode::ToolNotReady);
+        assert_eq!(err.reasons[0].remedies.len(), 1);
+        assert_eq!(err.reasons[0].remedies[0].kind, model::RemedyKind::Manual);
         assert!(rx.try_recv().is_err());
 
-        accept_license(&snapshot.paths.sdk_root);
+        // LicenseAcceptance::Allow writes the license hash and succeeds without prior acceptance
+        let allow_policy = Policy {
+            license_acceptance: LicenseAcceptance::Allow,
+            ..Policy::default()
+        };
         let (events, mut rx) = mpsc::unbounded_channel();
         let result = execute_install_with_backend(
             package.clone(),
             snapshot.clone(),
-            Policy::default(),
+            allow_policy,
+            crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
             Arc::new(FakePackageBackend),
         )
         .await
         .unwrap();
-        assert_eq!(result, OperationResult::PackageInstalled { package });
+        assert_eq!(
+            result,
+            OperationResult::PackageInstalled {
+                package: package.clone()
+            }
+        );
+        assert!(::environment::android_sdk_license_accepted(
+            &snapshot.paths.sdk_root
+        ));
+
+        // explicit_install = false rejects explicit install, update, and remove
+        let disabled_policy = Policy {
+            explicit_install: false,
+            ..Policy::default()
+        };
+        let disabled_err = execute_install_with_backend(
+            package.clone(),
+            snapshot.clone(),
+            disabled_policy.clone(),
+            crate::backend::PACKAGE_TIMEOUT,
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(disabled_err.code, ErrorCode::PreconditionFailed);
+        let disabled_remove_err = execute_remove_with_backend(
+            package,
+            snapshot.clone(),
+            disabled_policy,
+            crate::backend::PACKAGE_TIMEOUT,
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(FakePackageBackend),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(disabled_remove_err.code, ErrorCode::PreconditionFailed);
 
         let collected = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
         assert!(collected.iter().any(|event| matches!(
@@ -836,8 +980,7 @@ mod tests {
     async fn remove_cleans_up_empty_parent_directories_under_sdk_root() {
         let root = temp_root("remove");
         let snapshot = snapshot(&root);
-        let package =
-            PackageId::parse("system-images/android-35/google_apis/arm64-v8a").unwrap();
+        let package = PackageId::parse("system-images/android-35/google_apis/arm64-v8a").unwrap();
         let pkg_dir = snapshot.paths.sdk_root.join(package.render_slash());
         fs::create_dir_all(&pkg_dir).unwrap();
         fs::write(pkg_dir.join("source.properties"), "Pkg.Revision=9.0.0\n").unwrap();
@@ -848,7 +991,8 @@ mod tests {
         let result = execute_remove_with_backend(
             package.clone(),
             snapshot.clone(),
-            AndroidCliMetrics::Inherit,
+            Policy::default(),
+            crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
             Arc::new(FakePackageBackend),
@@ -877,6 +1021,7 @@ mod tests {
             None,
             snapshot.clone(),
             Policy::default(),
+            crate::backend::PACKAGE_TIMEOUT,
             events,
             CancellationToken::new(),
             Arc::new(FakePackageBackend),

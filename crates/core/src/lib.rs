@@ -15,7 +15,10 @@ mod routing;
 mod runtime;
 mod snapshots;
 
-use std::sync::{Arc, RwLock};
+use std::{
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 pub use executor::CustomStepRunner;
 pub use model::{
@@ -24,12 +27,13 @@ pub use model::{
     CpuArchitecture, CreateDeviceDraft, DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft,
     EditDeviceDraft, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
     EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig,
-    Host, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError, MoveDeviceDraft,
-    OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan, PlanIntent, PlanKind,
-    PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile, ProfileId, Reason,
-    ReasonCode, Remedy, RemedyKind, Revision, RunningInstance, ScreenOrientation, Serial, Snapshot,
-    SnapshotId, StartOptions, Timeouts, ToolNames, ToolPreference, ToolSource, ToolState,
-    ToolStatus, ValueSource, PRODUCT_NAME,
+    Host, ImplementationId, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError,
+    MoveDeviceDraft, OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan,
+    PlanIntent, PlanKind, PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile,
+    ProfileId, Reason, ReasonCode, Remedy, RemedyKind, Revision, RunningInstance,
+    ScreenOrientation, Serial, Snapshot, SnapshotId, StartOptions, Timeouts, ToolNames,
+    ToolPreference, ToolSource, ToolState, ToolStatus, ValueSource, KNOWN_IMPLEMENTATIONS,
+    PRODUCT_NAME,
 };
 pub use operation::Operation;
 use routing::{Implementation, Router};
@@ -48,8 +52,12 @@ impl Kit {
     /// runs on the runtime's blocking pool.
     pub fn new(config: KitConfig) -> Result<Self, Error> {
         config.validate()?;
-        let snapshot = probe_environment_sync(config.sdk_root.clone())?;
-        let report = report_from_snapshot(snapshot);
+        let snapshot = probe_environment_sync(
+            config.sdk_root.clone(),
+            command_timeout_for(&config),
+            config.policy.android_cli_metrics,
+        )?;
+        let report = report_from_snapshot(snapshot, &config.policy, &config.tool_preference);
         Ok(Self {
             config,
             report: Arc::new(RwLock::new(report)),
@@ -59,8 +67,13 @@ impl Kit {
     /// Constructs a facade without blocking an async worker on discovery I/O.
     pub async fn new_async(config: KitConfig) -> Result<Self, Error> {
         config.validate()?;
-        let snapshot = ::environment::discovery::probe(config.sdk_root.clone()).await?;
-        let report = report_from_snapshot(snapshot);
+        let snapshot = ::environment::discovery::probe_with_options(
+            config.sdk_root.clone(),
+            command_timeout_for(&config),
+            config.policy.android_cli_metrics,
+        )
+        .await?;
+        let report = report_from_snapshot(snapshot, &config.policy, &config.tool_preference);
         Ok(Self {
             config,
             report: Arc::new(RwLock::new(report)),
@@ -88,8 +101,14 @@ impl Kit {
 
     /// Re-runs environment discovery on the async runtime's blocking pool.
     pub async fn refresh(&self) -> Result<EnvironmentReport, Error> {
-        let snapshot = ::environment::discovery::probe(self.config.sdk_root.clone()).await?;
-        let report = report_from_snapshot(snapshot);
+        let snapshot = ::environment::discovery::probe_with_options(
+            self.config.sdk_root.clone(),
+            self.command_timeout(),
+            self.config.policy.android_cli_metrics,
+        )
+        .await?;
+        let report =
+            report_from_snapshot(snapshot, &self.config.policy, &self.config.tool_preference);
         *self.write_report()? = report.clone();
         Ok(report)
     }
@@ -105,7 +124,13 @@ impl Kit {
     pub async fn list_available(&self, filter: PackageFilter) -> Result<Vec<Package>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::PackagesListAvailable)?;
         debug_assert_eq!(implementation, Implementation::AndroidCli.as_str());
-        packages::list_available(&snapshot, self.config.policy.android_cli_metrics, &filter).await
+        packages::list_available(
+            &snapshot,
+            self.config.policy.android_cli_metrics,
+            self.command_timeout(),
+            &filter,
+        )
+        .await
     }
 
     /// Starts an SDK package installation operation.
@@ -118,14 +143,22 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
+        let package_timeout = self.package_timeout();
+        let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
-            Box::pin(packages::execute_install(
-                package,
-                snapshot,
-                policy,
-                events,
-                cancellation,
-            ))
+            Box::pin(async move {
+                let result = packages::execute_install(
+                    package,
+                    snapshot,
+                    policy,
+                    package_timeout,
+                    events,
+                    cancellation,
+                )
+                .await?;
+                kit.refresh_cached_sdk().await;
+                Ok(result)
+            })
         })
     }
 
@@ -138,15 +171,23 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        let metrics = self.config.policy.android_cli_metrics;
+        let policy = self.config.policy.clone();
+        let package_timeout = self.package_timeout();
+        let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
-            Box::pin(packages::execute_remove(
-                package,
-                snapshot,
-                metrics,
-                events,
-                cancellation,
-            ))
+            Box::pin(async move {
+                let result = packages::execute_remove(
+                    package,
+                    snapshot,
+                    policy,
+                    package_timeout,
+                    events,
+                    cancellation,
+                )
+                .await?;
+                kit.refresh_cached_sdk().await;
+                Ok(result)
+            })
         })
     }
 
@@ -162,14 +203,22 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         let policy = self.config.policy.clone();
+        let package_timeout = self.package_timeout();
+        let kit = self.clone();
         Operation::spawn(move |_operation_id, events, cancellation| {
-            Box::pin(packages::execute_update(
-                package,
-                snapshot,
-                policy,
-                events,
-                cancellation,
-            ))
+            Box::pin(async move {
+                let result = packages::execute_update(
+                    package,
+                    snapshot,
+                    policy,
+                    package_timeout,
+                    events,
+                    cancellation,
+                )
+                .await?;
+                kit.refresh_cached_sdk().await;
+                Ok(result)
+            })
         })
     }
 
@@ -213,7 +262,10 @@ impl Kit {
             ["emulator".into(), "create".into(), "--list-profiles".into()],
         )
         .with_environment(&environment);
-        let output = drivers::execute(&process::Runner::default(), invocation).await?;
+        let runner = process::Runner {
+            default_timeout: self.command_timeout(),
+        };
+        let output = drivers::execute(&runner, invocation).await?;
         Ok(profiles_from_ids(drivers::android::parse_profiles(
             &output,
         )?))
@@ -267,12 +319,15 @@ impl Kit {
             Ok(snapshot) => snapshot,
             Err(error) => return Operation::failed(error),
         };
-        if let Err(error) = Router.require_plan_recovery(&snapshot) {
+        let router = Router::with_config(&self.config.policy, &self.config.tool_preference);
+        if let Err(error) = router.require_plan_recovery(&snapshot) {
             return Operation::failed(error);
         }
+        let options = self.execution_options();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(executor::execute_recover_plans(
                 snapshot,
+                options,
                 events,
                 cancellation,
             ))
@@ -308,26 +363,36 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        let metrics = self.config.policy.android_cli_metrics;
+        let options = self.execution_options();
+        let refresh_after_create = self.config.policy.implicit_install;
+        let kit = self.clone();
         let custom = executor::CustomStepContext {
             steps: custom_steps,
             runner: custom_runner,
         };
         Operation::spawn(move |operation_id, events, cancellation| match intent {
-            PlanIntent::CreateDevice { draft } => Box::pin(executor::execute_create(
-                operation_id,
-                draft,
-                custom,
-                snapshot,
-                metrics,
-                events,
-                cancellation,
-            )),
+            PlanIntent::CreateDevice { draft } => Box::pin(async move {
+                let result = executor::execute_create(
+                    operation_id,
+                    draft,
+                    custom,
+                    snapshot,
+                    options,
+                    events,
+                    cancellation,
+                )
+                .await;
+                if refresh_after_create {
+                    kit.refresh_cached_sdk().await;
+                }
+                result
+            }),
             PlanIntent::EditDevice { draft } => Box::pin(executor::execute_edit(
                 operation_id,
                 draft,
                 custom,
                 snapshot,
+                options,
                 events,
                 cancellation,
             )),
@@ -336,6 +401,7 @@ impl Kit {
                 draft,
                 custom,
                 snapshot,
+                options,
                 events,
                 cancellation,
             )),
@@ -344,6 +410,7 @@ impl Kit {
                 draft,
                 custom,
                 snapshot,
+                options,
                 events,
                 cancellation,
             )),
@@ -357,12 +424,12 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
-        let metrics = self.config.policy.android_cli_metrics;
+        let options = self.execution_options();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(executor::execute_delete(
                 id,
                 snapshot,
-                metrics,
+                options,
                 events,
                 cancellation,
             ))
@@ -373,13 +440,15 @@ impl Kit {
     pub async fn running(&self) -> Result<Vec<RunningInstance>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::RuntimeRunning)?;
         debug_assert_eq!(implementation, Implementation::RuntimeDiscovery.as_str());
-        runtime::running(&snapshot).await
+        let timeouts = runtime::LifecycleTimeouts::from_config(&self.config.timeouts);
+        runtime::running(&snapshot, timeouts).await
     }
 
     /// Returns the current boot state of an AVD.
     pub async fn boot_status(&self, id: &AvdId) -> Result<BootStatus, Error> {
         let (snapshot, _) = self.snapshot_for(CapabilityId::RuntimeBootStatus)?;
-        runtime::boot_status(&snapshot, id).await
+        let timeouts = runtime::LifecycleTimeouts::from_config(&self.config.timeouts);
+        runtime::boot_status(&snapshot, id, timeouts).await
     }
 
     /// Starts an emulator operation.
@@ -396,8 +465,16 @@ impl Kit {
             Ok(selected) => selected,
             Err(error) => return Operation::failed(error),
         };
+        let timeouts = runtime::LifecycleTimeouts::from_config(&self.config.timeouts);
         Operation::spawn(move |_operation_id, events, cancellation| {
-            Box::pin(runtime::start(id, options, snapshot, events, cancellation))
+            Box::pin(runtime::start(
+                id,
+                options,
+                snapshot,
+                timeouts,
+                events,
+                cancellation,
+            ))
         })
     }
 
@@ -407,12 +484,14 @@ impl Kit {
             Ok(prepared) => prepared,
             Err(error) => return Operation::failed(error),
         };
+        let timeouts = runtime::LifecycleTimeouts::from_config(&self.config.timeouts);
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(runtime::stop(
                 id,
                 snapshot,
                 use_adb,
                 metrics,
+                timeouts,
                 events,
                 cancellation,
             ))
@@ -425,11 +504,13 @@ impl Kit {
             Ok(prepared) => prepared,
             Err(error) => return Operation::failed(error),
         };
+        let timeouts = runtime::LifecycleTimeouts::from_config(&self.config.timeouts);
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(runtime::stop_all(
                 snapshot,
                 use_adb,
                 metrics,
+                timeouts,
                 events,
                 cancellation,
             ))
@@ -450,11 +531,13 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot.as_str());
+        let timeouts = self.snapshot_timeouts();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(snapshots::execute_save(
                 id,
                 snapshot,
                 env_snapshot,
+                timeouts,
                 events,
                 cancellation,
             ))
@@ -468,11 +551,13 @@ impl Kit {
             Err(error) => return Operation::failed(error),
         };
         debug_assert_eq!(implementation, Implementation::AdbEmuSnapshot.as_str());
+        let timeouts = self.snapshot_timeouts();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(snapshots::execute_load(
                 id,
                 snapshot,
                 env_snapshot,
+                timeouts,
                 events,
                 cancellation,
             ))
@@ -489,6 +574,7 @@ impl Kit {
         let use_adb = implementation == Implementation::AdbEmuSnapshot.as_str();
         debug_assert!(use_adb || implementation == Implementation::AvdFiles.as_str());
         let allow_file_operations = self.config.policy.file_operations;
+        let timeouts = self.snapshot_timeouts();
         Operation::spawn(move |_operation_id, events, cancellation| {
             Box::pin(snapshots::execute_delete(
                 id,
@@ -496,6 +582,7 @@ impl Kit {
                 env_snapshot,
                 use_adb,
                 allow_file_operations,
+                timeouts,
                 events,
                 cancellation,
             ))
@@ -509,6 +596,64 @@ impl Kit {
         let (snapshot, implementation) = self.snapshot_for(capability)?;
         let use_adb = implementation == Implementation::AdbEmuKill.as_str();
         Ok((snapshot, use_adb, self.config.policy.android_cli_metrics))
+    }
+
+    fn command_timeout(&self) -> Duration {
+        command_timeout_for(&self.config)
+    }
+
+    fn adb_query_timeout(&self) -> Duration {
+        self.config
+            .timeouts
+            .command_seconds
+            .map_or(runtime::ADB_QUERY_TIMEOUT, Duration::from_secs)
+    }
+
+    fn snapshot_timeouts(&self) -> snapshots::SnapshotTimeouts {
+        snapshots::SnapshotTimeouts {
+            snapshot: self
+                .config
+                .timeouts
+                .snapshot_seconds
+                .map_or(backend::SNAPSHOT_TIMEOUT, Duration::from_secs),
+            adb_query: self.adb_query_timeout(),
+        }
+    }
+
+    fn package_timeout(&self) -> Duration {
+        self.config
+            .timeouts
+            .package_seconds
+            .map_or(backend::PACKAGE_TIMEOUT, Duration::from_secs)
+    }
+
+    fn execution_options(&self) -> executor::ExecutionOptions {
+        executor::ExecutionOptions {
+            policy: self.config.policy.clone(),
+            command_timeout: self.command_timeout(),
+            adb_query_timeout: self.adb_query_timeout(),
+            package_timeout: self.package_timeout(),
+            backup_dir: self.config.backup_dir.clone(),
+        }
+    }
+
+    async fn refresh_cached_sdk(&self) {
+        let Ok(mut snapshot) = self.read_snapshot() else {
+            return;
+        };
+        let Ok(updated) = tokio::task::spawn_blocking(move || {
+            ::environment::discovery::refresh_sdk_state(&mut snapshot);
+            snapshot
+        })
+        .await
+        else {
+            return;
+        };
+        let report =
+            report_from_snapshot(updated, &self.config.policy, &self.config.tool_preference);
+        if let Ok(mut guard) = self.write_report() {
+            *guard = report;
+        }
     }
 
     fn read_report(&self) -> Result<EnvironmentReport, Error> {
@@ -553,9 +698,20 @@ impl Kit {
     }
 }
 
-fn report_from_snapshot(snapshot: EnvironmentSnapshot) -> EnvironmentReport {
+fn command_timeout_for(config: &KitConfig) -> Duration {
+    config
+        .timeouts
+        .command_seconds
+        .map_or(backend::COMMAND_TIMEOUT, Duration::from_secs)
+}
+
+fn report_from_snapshot(
+    snapshot: EnvironmentSnapshot,
+    policy: &Policy,
+    tool_preference: &ToolPreference,
+) -> EnvironmentReport {
     EnvironmentReport {
-        capabilities: Router.matrix(&snapshot),
+        capabilities: Router::with_config(policy, tool_preference).matrix(&snapshot),
         snapshot,
     }
 }
@@ -569,6 +725,8 @@ fn blocking_task_error(error: tokio::task::JoinError) -> Error {
 
 fn probe_environment_sync(
     sdk_root: Option<std::path::PathBuf>,
+    command_timeout: Duration,
+    metrics: AndroidCliMetrics,
 ) -> Result<EnvironmentSnapshot, Error> {
     let probe = move || {
         tokio::runtime::Builder::new_current_thread()
@@ -580,7 +738,11 @@ fn probe_environment_sync(
                     format!("create environment probe runtime: {error}"),
                 )
             })?
-            .block_on(::environment::discovery::probe(sdk_root))
+            .block_on(::environment::discovery::probe_with_options(
+                sdk_root,
+                command_timeout,
+                metrics,
+            ))
     };
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::spawn(probe)
@@ -645,12 +807,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_default_configuration() {
+    fn accepts_supported_non_default_configuration_and_rejects_invalid_inputs() {
         let mut config = KitConfig::default();
         config.policy.implicit_install = true;
-        let error = Kit::new(config).unwrap_err();
-        assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
-        assert_eq!(error.reasons[0].code, ReasonCode::NotImplemented);
+        config.policy.explicit_install = false;
+        config.policy.license_acceptance = LicenseAcceptance::Allow;
+        config.policy.file_operations = false;
+        config.policy.android_cli_metrics = AndroidCliMetrics::NoMetrics;
+        config.tool_preference.entries = vec!["android_cli".into(), "avd_files".into()];
+        config.timeouts.command_seconds = Some(45);
+        config.timeouts.boot_seconds = Some(180);
+        config.timeouts.stop_seconds = Some(15);
+        config.timeouts.snapshot_seconds = Some(120);
+        config.timeouts.package_seconds = Some(900);
+        config.backup_dir = Some("/tmp/avdkit-custom-backups".into());
+        let strict_kit = Kit::new(config).unwrap();
+        let caps = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(strict_kit.capabilities())
+            .unwrap();
+        assert!(caps
+            .iter()
+            .find(|cap| cap.id == CapabilityId::DevicesPlanEdit)
+            .is_some_and(|cap| matches!(cap.state, CapabilityState::Unavailable { .. })));
+
+        let mut invalid = KitConfig::default();
+        invalid.tool_preference.entries = vec!["invalid_impl".into()];
+        let error = Kit::new(invalid).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
     }
 
     #[test]

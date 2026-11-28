@@ -122,6 +122,12 @@ impl Error {
         }
     }
 
+    /// Attaches structured reasons to this error.
+    pub fn with_reasons(mut self, reasons: Vec<Reason>) -> Self {
+        self.reasons = reasons;
+        self
+    }
+
     /// Creates a capability-unavailable error with structured reasons.
     pub fn capability_unavailable(message: impl Into<String>, reasons: Vec<Reason>) -> Self {
         Self {

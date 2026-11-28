@@ -177,6 +177,9 @@ pub struct IncompletePlan {
     pub intent: PlanIntent,
     /// Identifiers of steps that finished before interruption.
     pub completed_steps: Vec<String>,
+    /// Optional backup directory recorded by the interrupted operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_root: Option<PathBuf>,
 }
 
 /// Successful final value of a long-running operation.

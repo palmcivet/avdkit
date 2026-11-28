@@ -1,8 +1,9 @@
-use std::path::{Component, Path};
+use std::path::Path;
 
 use model::{
-    Compensation, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft, Error, ErrorCode,
-    MoveDeviceDraft, Plan, PlanIntent, PlanKind, PlanStep, PlanStepKind,
+    validate_clean_directory_path, Compensation, CreateDeviceDraft, DuplicateDeviceDraft,
+    EditDeviceDraft, Error, ErrorCode, MoveDeviceDraft, Plan, PlanIntent, PlanKind, PlanStep,
+    PlanStepKind,
 };
 
 pub fn compile_create(draft: &CreateDeviceDraft) -> Result<Plan, Error> {
@@ -210,7 +211,10 @@ pub fn validate_plan(plan: &Plan) -> Result<(PlanIntent, Vec<PlanStep>), Error> 
         PlanIntent::DuplicateDevice { draft } => compile_duplicate(draft)?,
         _ => return Err(Error::not_implemented("this plan intent")),
     };
-    if plan.id != expected.id || plan.kind != expected.kind || plan.steps.len() < expected.steps.len() {
+    if plan.id != expected.id
+        || plan.kind != expected.kind
+        || plan.steps.len() < expected.steps.len()
+    {
         return Err(Error::new(
             ErrorCode::InvalidInput,
             "plan structure does not match its compiled intent",
@@ -274,28 +278,7 @@ fn validate_display_name(display_name: &str) -> Result<(), Error> {
 }
 
 fn validate_target_directory(path: &Path) -> Result<(), Error> {
-    if !path.is_absolute() {
-        return Err(Error::new(
-            ErrorCode::InvalidInput,
-            "target AVD directory must be an absolute path",
-        ));
-    }
-    if path.file_name().is_none() {
-        return Err(Error::new(
-            ErrorCode::InvalidInput,
-            "target AVD directory must not be the filesystem root",
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
-        return Err(Error::new(
-            ErrorCode::InvalidInput,
-            "target AVD directory must not contain relative path components",
-        ));
-    }
-    Ok(())
+    validate_clean_directory_path(path, "target AVD directory")
 }
 
 #[cfg(test)]

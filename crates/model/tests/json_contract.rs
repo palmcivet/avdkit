@@ -151,4 +151,29 @@ fn snapshot_models_and_results_match_json_contract() {
             "snapshot": "ci_ready"
         })
     );
+
+    let reason = Reason::with_remedies(
+        avdkit_model::ReasonCode::ToolNotFound,
+        "emulator was not found",
+        vec![avdkit_model::Remedy::library_operation(
+            "install the Android SDK `emulator` package",
+            Some("android --sdk=/sdk sdk install emulator".into()),
+            CapabilityId::PackagesInstall,
+        )],
+    );
+    assert_eq!(
+        serde_json::to_value(&reason).unwrap(),
+        serde_json::json!({
+            "code": "tool_not_found",
+            "message": "emulator was not found",
+            "remedies": [
+                {
+                    "message": "install the Android SDK `emulator` package",
+                    "command": "android --sdk=/sdk sdk install emulator",
+                    "kind": "library_operation",
+                    "operation": "packages_install"
+                }
+            ]
+        })
+    );
 }

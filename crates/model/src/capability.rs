@@ -213,6 +213,19 @@ impl Reason {
         }
     }
 
+    /// Creates a reason with structured remedies.
+    pub fn with_remedies(
+        code: ReasonCode,
+        message: impl Into<String>,
+        remedies: Vec<Remedy>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            remedies,
+        }
+    }
+
     /// Creates the standard not-implemented reason.
     pub fn not_implemented() -> Self {
         Self::new(
@@ -233,6 +246,16 @@ pub enum RemedyKind {
     Manual,
 }
 
+impl RemedyKind {
+    /// Returns the stable snake-case kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LibraryOperation => "library_operation",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// A possible action that resolves an unavailable capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remedy {
@@ -244,4 +267,30 @@ pub struct Remedy {
     pub kind: RemedyKind,
     /// Library operation that applies the remedy, when available.
     pub operation: Option<CapabilityId>,
+}
+
+impl Remedy {
+    /// Creates a manual remedy performed outside the library.
+    pub fn manual(message: impl Into<String>, command: Option<String>) -> Self {
+        Self {
+            message: message.into(),
+            command,
+            kind: RemedyKind::Manual,
+            operation: None,
+        }
+    }
+
+    /// Creates a remedy that points to another library operation.
+    pub fn library_operation(
+        message: impl Into<String>,
+        command: Option<String>,
+        operation: CapabilityId,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            command,
+            kind: RemedyKind::LibraryOperation,
+            operation: Some(operation),
+        }
+    }
 }

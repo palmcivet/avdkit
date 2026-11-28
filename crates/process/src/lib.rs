@@ -404,7 +404,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_output_segments_and_retains_full_output() {
-        let observed = Arc::new( std::sync::Mutex::new(Vec::<(LogStream, String)>::new()));
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<(LogStream, String)>::new()));
         let observed_for_cb = Arc::clone(&observed);
         let cancellation = CancellationToken::new();
         let output = Runner::default()

@@ -714,6 +714,8 @@ public protocol KitProtocol: AnyObject {
     
     func deleteDevice(id: String) async throws  -> Operation
     
+    func deleteSnapshot(id: String, snapshot: String) async throws  -> Operation
+    
     func environment() async throws  -> EnvironmentReport
     
     func executePlan(plan: Plan) async throws  -> Operation
@@ -729,6 +731,10 @@ public protocol KitProtocol: AnyObject {
     func listDevices() async throws  -> [Device]
     
     func listInstalled() async throws  -> [Package]
+    
+    func listSnapshots(id: String) async throws  -> [Snapshot]
+    
+    func loadSnapshot(id: String, snapshot: String) async throws  -> Operation
     
     func planCreate(draft: CreateDeviceDraft) throws  -> Plan
     
@@ -748,9 +754,13 @@ public protocol KitProtocol: AnyObject {
     
     func running() async throws  -> [RunningInstance]
     
+    func saveSnapshot(id: String, snapshot: String) async throws  -> Operation
+    
     func start(id: String, options: StartOptions) async throws  -> Operation
     
     func stop(id: String) async throws  -> Operation
+    
+    func stopAll() async throws  -> Operation
     
     func update(package: PackageId?) async  -> Operation
     
@@ -853,6 +863,23 @@ open func deleteDevice(id: String)async throws  -> Operation  {
                 uniffi_avdkit_ffi_fn_method_kit_delete_device(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(id)
+                )
+            },
+            pollFunc: ffi_avdkit_ffi_rust_future_poll_pointer,
+            completeFunc: ffi_avdkit_ffi_rust_future_complete_pointer,
+            freeFunc: ffi_avdkit_ffi_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeOperation_lift,
+            errorHandler: FfiConverterTypeBindingError.lift
+        )
+}
+    
+open func deleteSnapshot(id: String, snapshot: String)async throws  -> Operation  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_avdkit_ffi_fn_method_kit_delete_snapshot(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(id),FfiConverterString.lower(snapshot)
                 )
             },
             pollFunc: ffi_avdkit_ffi_rust_future_poll_pointer,
@@ -1000,6 +1027,40 @@ open func listInstalled()async throws  -> [Package]  {
         )
 }
     
+open func listSnapshots(id: String)async throws  -> [Snapshot]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_avdkit_ffi_fn_method_kit_list_snapshots(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(id)
+                )
+            },
+            pollFunc: ffi_avdkit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_avdkit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_avdkit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeSnapshot.lift,
+            errorHandler: FfiConverterTypeBindingError.lift
+        )
+}
+    
+open func loadSnapshot(id: String, snapshot: String)async throws  -> Operation  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_avdkit_ffi_fn_method_kit_load_snapshot(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(id),FfiConverterString.lower(snapshot)
+                )
+            },
+            pollFunc: ffi_avdkit_ffi_rust_future_poll_pointer,
+            completeFunc: ffi_avdkit_ffi_rust_future_complete_pointer,
+            freeFunc: ffi_avdkit_ffi_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeOperation_lift,
+            errorHandler: FfiConverterTypeBindingError.lift
+        )
+}
+    
 open func planCreate(draft: CreateDeviceDraft)throws  -> Plan  {
     return try  FfiConverterTypePlan_lift(try rustCallWithError(FfiConverterTypeBindingError_lift) {
     uniffi_avdkit_ffi_fn_method_kit_plan_create(self.uniffiClonePointer(),
@@ -1119,6 +1180,23 @@ open func running()async throws  -> [RunningInstance]  {
         )
 }
     
+open func saveSnapshot(id: String, snapshot: String)async throws  -> Operation  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_avdkit_ffi_fn_method_kit_save_snapshot(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(id),FfiConverterString.lower(snapshot)
+                )
+            },
+            pollFunc: ffi_avdkit_ffi_rust_future_poll_pointer,
+            completeFunc: ffi_avdkit_ffi_rust_future_complete_pointer,
+            freeFunc: ffi_avdkit_ffi_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeOperation_lift,
+            errorHandler: FfiConverterTypeBindingError.lift
+        )
+}
+    
 open func start(id: String, options: StartOptions)async throws  -> Operation  {
     return
         try  await uniffiRustCallAsync(
@@ -1143,6 +1221,23 @@ open func stop(id: String)async throws  -> Operation  {
                 uniffi_avdkit_ffi_fn_method_kit_stop(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(id)
+                )
+            },
+            pollFunc: ffi_avdkit_ffi_rust_future_poll_pointer,
+            completeFunc: ffi_avdkit_ffi_rust_future_complete_pointer,
+            freeFunc: ffi_avdkit_ffi_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeOperation_lift,
+            errorHandler: FfiConverterTypeBindingError.lift
+        )
+}
+    
+open func stopAll()async throws  -> Operation  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_avdkit_ffi_fn_method_kit_stop_all(
+                    self.uniffiClonePointer()
+                    
                 )
             },
             pollFunc: ffi_avdkit_ffi_rust_future_poll_pointer,
@@ -2579,15 +2674,23 @@ public struct KitConfig {
     public var policy: Policy
     public var toolPreference: [String]
     public var commandTimeoutSeconds: UInt64?
+    public var bootTimeoutSeconds: UInt64?
+    public var stopTimeoutSeconds: UInt64?
+    public var snapshotTimeoutSeconds: UInt64?
+    public var packageTimeoutSeconds: UInt64?
     public var backupDir: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sdkRoot: String?, policy: Policy, toolPreference: [String], commandTimeoutSeconds: UInt64?, backupDir: String?) {
+    public init(sdkRoot: String?, policy: Policy, toolPreference: [String], commandTimeoutSeconds: UInt64?, bootTimeoutSeconds: UInt64? = nil, stopTimeoutSeconds: UInt64? = nil, snapshotTimeoutSeconds: UInt64? = nil, packageTimeoutSeconds: UInt64? = nil, backupDir: String?) {
         self.sdkRoot = sdkRoot
         self.policy = policy
         self.toolPreference = toolPreference
         self.commandTimeoutSeconds = commandTimeoutSeconds
+        self.bootTimeoutSeconds = bootTimeoutSeconds
+        self.stopTimeoutSeconds = stopTimeoutSeconds
+        self.snapshotTimeoutSeconds = snapshotTimeoutSeconds
+        self.packageTimeoutSeconds = packageTimeoutSeconds
         self.backupDir = backupDir
     }
 }
@@ -2611,6 +2714,18 @@ extension KitConfig: Equatable, Hashable {
         if lhs.commandTimeoutSeconds != rhs.commandTimeoutSeconds {
             return false
         }
+        if lhs.bootTimeoutSeconds != rhs.bootTimeoutSeconds {
+            return false
+        }
+        if lhs.stopTimeoutSeconds != rhs.stopTimeoutSeconds {
+            return false
+        }
+        if lhs.snapshotTimeoutSeconds != rhs.snapshotTimeoutSeconds {
+            return false
+        }
+        if lhs.packageTimeoutSeconds != rhs.packageTimeoutSeconds {
+            return false
+        }
         if lhs.backupDir != rhs.backupDir {
             return false
         }
@@ -2622,6 +2737,10 @@ extension KitConfig: Equatable, Hashable {
         hasher.combine(policy)
         hasher.combine(toolPreference)
         hasher.combine(commandTimeoutSeconds)
+        hasher.combine(bootTimeoutSeconds)
+        hasher.combine(stopTimeoutSeconds)
+        hasher.combine(snapshotTimeoutSeconds)
+        hasher.combine(packageTimeoutSeconds)
         hasher.combine(backupDir)
     }
 }
@@ -2639,6 +2758,10 @@ public struct FfiConverterTypeKitConfig: FfiConverterRustBuffer {
                 policy: FfiConverterTypePolicy.read(from: &buf), 
                 toolPreference: FfiConverterSequenceString.read(from: &buf), 
                 commandTimeoutSeconds: FfiConverterOptionUInt64.read(from: &buf), 
+                bootTimeoutSeconds: FfiConverterOptionUInt64.read(from: &buf), 
+                stopTimeoutSeconds: FfiConverterOptionUInt64.read(from: &buf), 
+                snapshotTimeoutSeconds: FfiConverterOptionUInt64.read(from: &buf), 
+                packageTimeoutSeconds: FfiConverterOptionUInt64.read(from: &buf), 
                 backupDir: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -2648,6 +2771,10 @@ public struct FfiConverterTypeKitConfig: FfiConverterRustBuffer {
         FfiConverterTypePolicy.write(value.policy, into: &buf)
         FfiConverterSequenceString.write(value.toolPreference, into: &buf)
         FfiConverterOptionUInt64.write(value.commandTimeoutSeconds, into: &buf)
+        FfiConverterOptionUInt64.write(value.bootTimeoutSeconds, into: &buf)
+        FfiConverterOptionUInt64.write(value.stopTimeoutSeconds, into: &buf)
+        FfiConverterOptionUInt64.write(value.snapshotTimeoutSeconds, into: &buf)
+        FfiConverterOptionUInt64.write(value.packageTimeoutSeconds, into: &buf)
         FfiConverterOptionString.write(value.backupDir, into: &buf)
     }
 }
@@ -3445,12 +3572,14 @@ public func FfiConverterTypeProfile_lower(_ value: Profile) -> RustBuffer {
 public struct Reason {
     public var code: ReasonCode
     public var message: String
+    public var remedies: [Remedy]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(code: ReasonCode, message: String) {
+    public init(code: ReasonCode, message: String, remedies: [Remedy]) {
         self.code = code
         self.message = message
+        self.remedies = remedies
     }
 }
 
@@ -3467,12 +3596,16 @@ extension Reason: Equatable, Hashable {
         if lhs.message != rhs.message {
             return false
         }
+        if lhs.remedies != rhs.remedies {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(code)
         hasher.combine(message)
+        hasher.combine(remedies)
     }
 }
 
@@ -3486,13 +3619,15 @@ public struct FfiConverterTypeReason: FfiConverterRustBuffer {
         return
             try Reason(
                 code: FfiConverterTypeReasonCode.read(from: &buf), 
-                message: FfiConverterString.read(from: &buf)
+                message: FfiConverterString.read(from: &buf), 
+                remedies: FfiConverterSequenceTypeRemedy.read(from: &buf)
         )
     }
 
     public static func write(_ value: Reason, into buf: inout [UInt8]) {
         FfiConverterTypeReasonCode.write(value.code, into: &buf)
         FfiConverterString.write(value.message, into: &buf)
+        FfiConverterSequenceTypeRemedy.write(value.remedies, into: &buf)
     }
 }
 
@@ -3509,6 +3644,92 @@ public func FfiConverterTypeReason_lift(_ buf: RustBuffer) throws -> Reason {
 #endif
 public func FfiConverterTypeReason_lower(_ value: Reason) -> RustBuffer {
     return FfiConverterTypeReason.lower(value)
+}
+
+
+public struct Remedy {
+    public var message: String
+    public var command: String?
+    public var kind: RemedyKind
+    public var operation: CapabilityId?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(message: String, command: String?, kind: RemedyKind, operation: CapabilityId?) {
+        self.message = message
+        self.command = command
+        self.kind = kind
+        self.operation = operation
+    }
+}
+
+#if compiler(>=6)
+extension Remedy: Sendable {}
+#endif
+
+
+extension Remedy: Equatable, Hashable {
+    public static func ==(lhs: Remedy, rhs: Remedy) -> Bool {
+        if lhs.message != rhs.message {
+            return false
+        }
+        if lhs.command != rhs.command {
+            return false
+        }
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        if lhs.operation != rhs.operation {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(message)
+        hasher.combine(command)
+        hasher.combine(kind)
+        hasher.combine(operation)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRemedy: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Remedy {
+        return
+            try Remedy(
+                message: FfiConverterString.read(from: &buf), 
+                command: FfiConverterOptionString.read(from: &buf), 
+                kind: FfiConverterTypeRemedyKind.read(from: &buf), 
+                operation: FfiConverterOptionTypeCapabilityId.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: Remedy, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.message, into: &buf)
+        FfiConverterOptionString.write(value.command, into: &buf)
+        FfiConverterTypeRemedyKind.write(value.kind, into: &buf)
+        FfiConverterOptionTypeCapabilityId.write(value.operation, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRemedy_lift(_ buf: RustBuffer) throws -> Remedy {
+    return try FfiConverterTypeRemedy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRemedy_lower(_ value: Remedy) -> RustBuffer {
+    return FfiConverterTypeRemedy.lower(value)
 }
 
 
@@ -3590,16 +3811,90 @@ public func FfiConverterTypeRunningInstance_lower(_ value: RunningInstance) -> R
 }
 
 
+public struct Snapshot {
+    public var id: String
+    public var sizeBytes: U64Field
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, sizeBytes: U64Field) {
+        self.id = id
+        self.sizeBytes = sizeBytes
+    }
+}
+
+#if compiler(>=6)
+extension Snapshot: Sendable {}
+#endif
+
+
+extension Snapshot: Equatable, Hashable {
+    public static func ==(lhs: Snapshot, rhs: Snapshot) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.sizeBytes != rhs.sizeBytes {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(sizeBytes)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Snapshot {
+        return
+            try Snapshot(
+                id: FfiConverterString.read(from: &buf), 
+                sizeBytes: FfiConverterTypeU64Field.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: Snapshot, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterTypeU64Field.write(value.sizeBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSnapshot_lift(_ buf: RustBuffer) throws -> Snapshot {
+    return try FfiConverterTypeSnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSnapshot_lower(_ value: Snapshot) -> RustBuffer {
+    return FfiConverterTypeSnapshot.lower(value)
+}
+
+
 public struct StartOptions {
     public var cold: Bool
+    public var noSnapshotSave: Bool
+    public var snapshot: String?
     public var wipeData: Bool
     public var headless: Bool
     public var multiInstance: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(cold: Bool, wipeData: Bool, headless: Bool, multiInstance: Bool) {
+    public init(cold: Bool = false, noSnapshotSave: Bool = false, snapshot: String? = nil, wipeData: Bool = false, headless: Bool = false, multiInstance: Bool = false) {
         self.cold = cold
+        self.noSnapshotSave = noSnapshotSave
+        self.snapshot = snapshot
         self.wipeData = wipeData
         self.headless = headless
         self.multiInstance = multiInstance
@@ -3616,6 +3911,12 @@ extension StartOptions: Equatable, Hashable {
         if lhs.cold != rhs.cold {
             return false
         }
+        if lhs.noSnapshotSave != rhs.noSnapshotSave {
+            return false
+        }
+        if lhs.snapshot != rhs.snapshot {
+            return false
+        }
         if lhs.wipeData != rhs.wipeData {
             return false
         }
@@ -3630,6 +3931,8 @@ extension StartOptions: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(cold)
+        hasher.combine(noSnapshotSave)
+        hasher.combine(snapshot)
         hasher.combine(wipeData)
         hasher.combine(headless)
         hasher.combine(multiInstance)
@@ -3646,6 +3949,8 @@ public struct FfiConverterTypeStartOptions: FfiConverterRustBuffer {
         return
             try StartOptions(
                 cold: FfiConverterBool.read(from: &buf), 
+                noSnapshotSave: FfiConverterBool.read(from: &buf), 
+                snapshot: FfiConverterOptionString.read(from: &buf), 
                 wipeData: FfiConverterBool.read(from: &buf), 
                 headless: FfiConverterBool.read(from: &buf), 
                 multiInstance: FfiConverterBool.read(from: &buf)
@@ -3654,6 +3959,8 @@ public struct FfiConverterTypeStartOptions: FfiConverterRustBuffer {
 
     public static func write(_ value: StartOptions, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.cold, into: &buf)
+        FfiConverterBool.write(value.noSnapshotSave, into: &buf)
+        FfiConverterOptionString.write(value.snapshot, into: &buf)
         FfiConverterBool.write(value.wipeData, into: &buf)
         FfiConverterBool.write(value.headless, into: &buf)
         FfiConverterBool.write(value.multiInstance, into: &buf)
@@ -3931,6 +4238,76 @@ public func FfiConverterTypeU32Field_lift(_ buf: RustBuffer) throws -> U32Field 
 #endif
 public func FfiConverterTypeU32Field_lower(_ value: U32Field) -> RustBuffer {
     return FfiConverterTypeU32Field.lower(value)
+}
+
+
+public struct U64Field {
+    public var state: FieldState
+    public var value: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(state: FieldState, value: UInt64?) {
+        self.state = state
+        self.value = value
+    }
+}
+
+#if compiler(>=6)
+extension U64Field: Sendable {}
+#endif
+
+
+extension U64Field: Equatable, Hashable {
+    public static func ==(lhs: U64Field, rhs: U64Field) -> Bool {
+        if lhs.state != rhs.state {
+            return false
+        }
+        if lhs.value != rhs.value {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(state)
+        hasher.combine(value)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeU64Field: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> U64Field {
+        return
+            try U64Field(
+                state: FfiConverterTypeFieldState.read(from: &buf), 
+                value: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: U64Field, into buf: inout [UInt8]) {
+        FfiConverterTypeFieldState.write(value.state, into: &buf)
+        FfiConverterOptionUInt64.write(value.value, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeU64Field_lift(_ buf: RustBuffer) throws -> U64Field {
+    return try FfiConverterTypeU64Field.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeU64Field_lower(_ value: U64Field) -> RustBuffer {
+    return FfiConverterTypeU64Field.lower(value)
 }
 
 // Note that we don't yet support `indirect` for enums.
@@ -5350,9 +5727,17 @@ public enum OperationResult {
     )
     case deviceStopped(id: String
     )
+    case devicesStopped(ids: [String]
+    )
     case planCompleted(planId: String
     )
     case plansRecovered(operationIds: [String]
+    )
+    case snapshotSaved(id: String, snapshot: String
+    )
+    case snapshotLoaded(id: String, snapshot: String
+    )
+    case snapshotDeleted(id: String, snapshot: String
     )
     case unknown(json: String
     )
@@ -5391,13 +5776,25 @@ public struct FfiConverterTypeOperationResult: FfiConverterRustBuffer {
         case 6: return .deviceStopped(id: try FfiConverterString.read(from: &buf)
         )
         
-        case 7: return .planCompleted(planId: try FfiConverterString.read(from: &buf)
+        case 7: return .devicesStopped(ids: try FfiConverterSequenceString.read(from: &buf)
         )
         
-        case 8: return .plansRecovered(operationIds: try FfiConverterSequenceString.read(from: &buf)
+        case 8: return .planCompleted(planId: try FfiConverterString.read(from: &buf)
         )
         
-        case 9: return .unknown(json: try FfiConverterString.read(from: &buf)
+        case 9: return .plansRecovered(operationIds: try FfiConverterSequenceString.read(from: &buf)
+        )
+        
+        case 10: return .snapshotSaved(id: try FfiConverterString.read(from: &buf), snapshot: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 11: return .snapshotLoaded(id: try FfiConverterString.read(from: &buf), snapshot: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 12: return .snapshotDeleted(id: try FfiConverterString.read(from: &buf), snapshot: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 13: return .unknown(json: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -5438,18 +5835,41 @@ public struct FfiConverterTypeOperationResult: FfiConverterRustBuffer {
             FfiConverterString.write(id, into: &buf)
             
         
-        case let .planCompleted(planId):
+        case let .devicesStopped(ids):
             writeInt(&buf, Int32(7))
+            FfiConverterSequenceString.write(ids, into: &buf)
+            
+        
+        case let .planCompleted(planId):
+            writeInt(&buf, Int32(8))
             FfiConverterString.write(planId, into: &buf)
             
         
         case let .plansRecovered(operationIds):
-            writeInt(&buf, Int32(8))
+            writeInt(&buf, Int32(9))
             FfiConverterSequenceString.write(operationIds, into: &buf)
             
         
+        case let .snapshotSaved(id,snapshot):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterString.write(snapshot, into: &buf)
+            
+        
+        case let .snapshotLoaded(id,snapshot):
+            writeInt(&buf, Int32(11))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterString.write(snapshot, into: &buf)
+            
+        
+        case let .snapshotDeleted(id,snapshot):
+            writeInt(&buf, Int32(12))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterString.write(snapshot, into: &buf)
+            
+        
         case let .unknown(json):
-            writeInt(&buf, Int32(9))
+            writeInt(&buf, Int32(13))
             FfiConverterString.write(json, into: &buf)
             
         }
@@ -5920,6 +6340,80 @@ public func FfiConverterTypeReasonCode_lower(_ value: ReasonCode) -> RustBuffer 
 
 
 extension ReasonCode: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum RemedyKind {
+    
+    case libraryOperation
+    case manual
+    case unknown
+}
+
+
+#if compiler(>=6)
+extension RemedyKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRemedyKind: FfiConverterRustBuffer {
+    typealias SwiftType = RemedyKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RemedyKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .libraryOperation
+        
+        case 2: return .manual
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RemedyKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .libraryOperation:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .manual:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRemedyKind_lift(_ buf: RustBuffer) throws -> RemedyKind {
+    return try FfiConverterTypeRemedyKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRemedyKind_lower(_ value: RemedyKind) -> RustBuffer {
+    return FfiConverterTypeRemedyKind.lower(value)
+}
+
+
+extension RemedyKind: Equatable, Hashable {}
 
 
 
@@ -6452,6 +6946,30 @@ fileprivate struct FfiConverterOptionTypePackageId: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCapabilityId: FfiConverterRustBuffer {
+    typealias SwiftType = CapabilityId?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCapabilityId.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCapabilityId.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeDefaultBootMode: FfiConverterRustBuffer {
     typealias SwiftType = DefaultBootMode?
 
@@ -6821,6 +7339,31 @@ fileprivate struct FfiConverterSequenceTypeReason: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeRemedy: FfiConverterRustBuffer {
+    typealias SwiftType = [Remedy]
+
+    public static func write(_ value: [Remedy], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRemedy.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Remedy] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Remedy]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRemedy.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeRunningInstance: FfiConverterRustBuffer {
     typealias SwiftType = [RunningInstance]
 
@@ -6838,6 +7381,31 @@ fileprivate struct FfiConverterSequenceTypeRunningInstance: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeRunningInstance.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeSnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = [Snapshot]
+
+    public static func write(_ value: [Snapshot], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSnapshot.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Snapshot] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Snapshot]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSnapshot.read(from: &buf))
         }
         return seq
     }
@@ -6940,6 +7508,12 @@ public func defaultPackageFilter() -> PackageFilter  {
     )
 })
 }
+public func defaultStartOptions() -> StartOptions  {
+    return try!  FfiConverterTypeStartOptions_lift(try! rustCall() {
+    uniffi_avdkit_ffi_fn_func_default_start_options($0
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -6968,6 +7542,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_avdkit_ffi_checksum_func_default_package_filter() != 50124) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_avdkit_ffi_checksum_func_default_start_options() != 50903) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_avdkit_ffi_checksum_method_customstephandler_run_step() != 24074) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6978,6 +7555,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_avdkit_ffi_checksum_method_kit_delete_device() != 7445) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_avdkit_ffi_checksum_method_kit_delete_snapshot() != 18145) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_avdkit_ffi_checksum_method_kit_environment() != 55383) {
@@ -7002,6 +7582,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_avdkit_ffi_checksum_method_kit_list_installed() != 1133) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_avdkit_ffi_checksum_method_kit_list_snapshots() != 21326) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_avdkit_ffi_checksum_method_kit_load_snapshot() != 47531) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_avdkit_ffi_checksum_method_kit_plan_create() != 63065) {
@@ -7031,10 +7617,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_avdkit_ffi_checksum_method_kit_running() != 22434) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_avdkit_ffi_checksum_method_kit_save_snapshot() != 821) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_avdkit_ffi_checksum_method_kit_start() != 47055) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_avdkit_ffi_checksum_method_kit_stop() != 19431) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_avdkit_ffi_checksum_method_kit_stop_all() != 32518) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_avdkit_ffi_checksum_method_kit_update() != 29178) {

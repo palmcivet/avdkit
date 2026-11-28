@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use model::{
     AvdId, EnvironmentSnapshot, Error, ErrorCode, Event, OperationResult, Serial, Snapshot,
@@ -8,7 +8,7 @@ use process::CancellationToken;
 use tokio::sync::mpsc;
 
 use crate::{
-    backend::{blocking, tool_path, Backend, RealBackend, SNAPSHOT_TIMEOUT},
+    backend::{blocking, tool_path, Backend, RealBackend},
     executor::{DirectoryLocks, ProcessWriteLock},
     operation::{check_cancelled, emit_output, failed_step as failed, finish_step, start_step},
     runtime::{self, RunningTarget},
@@ -78,10 +78,26 @@ pub(crate) async fn list(
     blocking(move || avdfs::AvdStore::new(avd_root, user_root).list_snapshots(&id)).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotTimeouts {
+    pub(crate) snapshot: Duration,
+    pub(crate) adb_query: Duration,
+}
+
+impl Default for SnapshotTimeouts {
+    fn default() -> Self {
+        Self {
+            snapshot: crate::backend::SNAPSHOT_TIMEOUT,
+            adb_query: runtime::ADB_QUERY_TIMEOUT,
+        }
+    }
+}
+
 pub(crate) async fn execute_save(
     id: AvdId,
     snapshot_id: SnapshotId,
     snapshot: EnvironmentSnapshot,
+    timeouts: SnapshotTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -90,6 +106,7 @@ pub(crate) async fn execute_save(
         id,
         snapshot_id,
         snapshot,
+        timeouts,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -101,6 +118,7 @@ pub(crate) async fn execute_load(
     id: AvdId,
     snapshot_id: SnapshotId,
     snapshot: EnvironmentSnapshot,
+    timeouts: SnapshotTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -109,6 +127,7 @@ pub(crate) async fn execute_load(
         id,
         snapshot_id,
         snapshot,
+        timeouts,
         events,
         cancellation,
         Arc::new(RealBackend::new()),
@@ -116,12 +135,14 @@ pub(crate) async fn execute_load(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_delete(
     id: AvdId,
     snapshot_id: SnapshotId,
     snapshot: EnvironmentSnapshot,
     use_adb: bool,
     allow_file_operations: bool,
+    timeouts: SnapshotTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
 ) -> Result<OperationResult, Error> {
@@ -132,6 +153,7 @@ pub(crate) async fn execute_delete(
         DeletePolicy {
             use_adb,
             allow_file_operations,
+            timeouts,
         },
         events,
         cancellation,
@@ -144,23 +166,39 @@ pub(crate) async fn execute_delete(
 struct DeletePolicy {
     use_adb: bool,
     allow_file_operations: bool,
+    timeouts: SnapshotTimeouts,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_online_with_backend(
     verb: SnapshotVerb,
     id: AvdId,
     snapshot_id: SnapshotId,
     snapshot: EnvironmentSnapshot,
+    timeouts: SnapshotTimeouts,
     events: mpsc::UnboundedSender<Event>,
     cancellation: CancellationToken,
     backend: Arc<dyn Backend>,
 ) -> Result<OperationResult, Error> {
     let locks = acquire_snapshot_locks(&snapshot, &id, &cancellation).await?;
-    let serial =
-        require_single_connected_instance(backend.as_ref(), &snapshot, &id, verb, &cancellation)
-            .await?;
+    let serial = require_single_connected_instance(
+        backend.as_ref(),
+        &snapshot,
+        &id,
+        verb,
+        timeouts.adb_query,
+        &cancellation,
+    )
+    .await?;
     if verb == SnapshotVerb::Save
-        && !runtime::is_instance_ready(backend.as_ref(), &snapshot, &serial, &cancellation).await?
+        && !runtime::is_instance_ready(
+            backend.as_ref(),
+            &snapshot,
+            &serial,
+            timeouts.adb_query,
+            &cancellation,
+        )
+        .await?
     {
         return Err(Error::new(
             ErrorCode::PreconditionFailed,
@@ -180,6 +218,7 @@ async fn execute_online_with_backend(
         &serial,
         verb,
         &snapshot_id,
+        timeouts.snapshot,
         &events,
         &cancellation,
     )
@@ -231,8 +270,14 @@ async fn execute_delete_with_backend(
     let step = SnapshotVerb::Delete.step_id();
 
     if policy.use_adb {
-        match runtime::resolve_running_target(backend.as_ref(), &snapshot, &id, &cancellation)
-            .await?
+        match runtime::resolve_running_target(
+            backend.as_ref(),
+            &snapshot,
+            &id,
+            policy.timeouts.adb_query,
+            &cancellation,
+        )
+        .await?
         {
             RunningTarget::Multiple => {
                 return Err(Error::new(
@@ -258,6 +303,7 @@ async fn execute_delete_with_backend(
                     &serial,
                     SnapshotVerb::Delete,
                     &snapshot_id,
+                    policy.timeouts.snapshot,
                     &events,
                     &cancellation,
                 )
@@ -350,9 +396,10 @@ async fn require_single_connected_instance(
     snapshot: &EnvironmentSnapshot,
     id: &AvdId,
     verb: SnapshotVerb,
+    adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Serial, Error> {
-    match runtime::resolve_running_target(backend, snapshot, id, cancellation).await? {
+    match runtime::resolve_running_target(backend, snapshot, id, adb_query, cancellation).await? {
         RunningTarget::SingleConnected(serial) => Ok(serial),
         RunningTarget::Stopped => Err(Error::new(
             ErrorCode::PreconditionFailed,
@@ -372,12 +419,14 @@ async fn require_single_connected_instance(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_adb_snapshot(
     backend: &dyn Backend,
     snapshot: &EnvironmentSnapshot,
     serial: &Serial,
     verb: SnapshotVerb,
     snapshot_id: &SnapshotId,
+    command_timeout: Duration,
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
 ) -> Result<(), Error> {
@@ -396,7 +445,7 @@ async fn run_adb_snapshot(
     let invocation = drivers::Invocation::adb(adb, args).with_environment(&environment);
 
     let output = backend
-        .execute(invocation, cancellation, SNAPSHOT_TIMEOUT)
+        .execute(invocation, cancellation, command_timeout)
         .await?;
     emit_output(events, &output);
     drivers::adb::parse_snapshot_command(&output, verb.label()).map_err(|mut error| {
@@ -617,6 +666,7 @@ mod tests {
         DeletePolicy {
             use_adb: true,
             allow_file_operations: true,
+            timeouts: SnapshotTimeouts::default(),
         }
     }
 
@@ -642,6 +692,7 @@ mod tests {
             id.clone(),
             snap.clone(),
             env_snapshot.clone(),
+            SnapshotTimeouts::default(),
             events,
             CancellationToken::new(),
             backend.clone(),
@@ -667,6 +718,7 @@ mod tests {
             id.clone(),
             snap.clone(),
             env_snapshot.clone(),
+            SnapshotTimeouts::default(),
             events,
             CancellationToken::new(),
             backend.clone(),
@@ -713,6 +765,7 @@ mod tests {
             DeletePolicy {
                 use_adb: false,
                 allow_file_operations: true,
+                timeouts: SnapshotTimeouts::default(),
             },
             mpsc::unbounded_channel().0,
             CancellationToken::new(),
@@ -741,6 +794,7 @@ mod tests {
             DeletePolicy {
                 use_adb: false,
                 allow_file_operations: false,
+                timeouts: SnapshotTimeouts::default(),
             },
             mpsc::unbounded_channel().0,
             CancellationToken::new(),
@@ -758,6 +812,7 @@ mod tests {
             DeletePolicy {
                 use_adb: false,
                 allow_file_operations: true,
+                timeouts: SnapshotTimeouts::default(),
             },
             events,
             CancellationToken::new(),
@@ -798,6 +853,7 @@ mod tests {
             id.clone(),
             snap.clone(),
             env_snapshot.clone(),
+            SnapshotTimeouts::default(),
             events,
             CancellationToken::new(),
             stopped_backend,
@@ -820,6 +876,7 @@ mod tests {
             id.clone(),
             snap.clone(),
             env_snapshot.clone(),
+            SnapshotTimeouts::default(),
             mpsc::unbounded_channel().0,
             CancellationToken::new(),
             booting_backend.clone(),
@@ -833,6 +890,7 @@ mod tests {
             id.clone(),
             snap.clone(),
             env_snapshot.clone(),
+            SnapshotTimeouts::default(),
             mpsc::unbounded_channel().0,
             CancellationToken::new(),
             booting_backend,
@@ -862,6 +920,7 @@ mod tests {
             id.clone(),
             snap.clone(),
             env_snapshot.clone(),
+            SnapshotTimeouts::default(),
             events,
             CancellationToken::new(),
             multi_backend,
@@ -889,6 +948,7 @@ mod tests {
             id,
             snap,
             env_snapshot,
+            SnapshotTimeouts::default(),
             events,
             CancellationToken::new(),
             ko_backend,

@@ -7,9 +7,10 @@ use std::{
 };
 
 use model::{
-    Diagnostic, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentSnapshot,
-    EnvironmentValue, Error, ErrorCode, Field, IncompletePlan, Package, PackageId, Reason,
-    ReasonCode, Revision, ToolSource, ToolState, ToolStatus, ValueSource,
+    AndroidCliMetrics, Diagnostic, EnvironmentDiagnostic, EnvironmentDiagnosticCode,
+    EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Field, IncompletePlan, Package,
+    PackageId, Platform, Reason, ReasonCode, Revision, ToolNames, ToolSource, ToolState,
+    ToolStatus, ValueSource,
 };
 use process::{CommandSpec, Runner};
 
@@ -40,9 +41,22 @@ struct SdkScan {
 }
 
 pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Error> {
+    probe_with_options(
+        sdk_root,
+        Duration::from_secs(30),
+        AndroidCliMetrics::Inherit,
+    )
+    .await
+}
+
+pub async fn probe_with_options(
+    sdk_root: Option<PathBuf>,
+    command_timeout: Duration,
+    metrics: AndroidCliMetrics,
+) -> Result<EnvironmentSnapshot, Error> {
     let process_environment = platform::process_environment();
     let runner = Runner {
-        default_timeout: Duration::from_secs(30),
+        default_timeout: command_timeout,
     };
     let (login_environment, mut diagnostics) =
         read_login_shell_environment(&runner, &process_environment).await;
@@ -65,20 +79,24 @@ pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Err
         &description.tools.android,
         merged_environment.get("PATH").map(String::as_str),
     );
-    let mut android_status = missing_tool(description.tools.android.clone());
+    let mut android_status = None;
     let mut android_sdk_root = None;
 
     if let Some(path) = android_path {
         let version_output = drivers::execute(
             &runner,
-            drivers::Invocation::android_discovery(path.clone(), ["--version".into()])
-                .with_variables(merged_environment.clone()),
+            drivers::Invocation::android_discovery_with_metrics(
+                path.clone(),
+                metrics,
+                ["--version".into()],
+            )
+            .with_variables(merged_environment.clone()),
         )
         .await;
         match version_output {
             Ok(output) => match drivers::android::parse_version(&output) {
                 Ok(version) => {
-                    android_status = ToolStatus {
+                    android_status = Some(ToolStatus {
                         name: description.tools.android.clone(),
                         path: Some(path.clone()),
                         version: Field::present(version),
@@ -87,11 +105,15 @@ pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Err
                         package: None,
                         reasons: Vec::new(),
                         diagnostic: None,
-                    };
+                    });
                     match drivers::execute(
                         &runner,
-                        drivers::Invocation::android_discovery(path, ["info".into(), "sdk".into()])
-                            .with_variables(merged_environment.clone()),
+                        drivers::Invocation::android_discovery_with_metrics(
+                            path,
+                            metrics,
+                            ["info".into(), "sdk".into()],
+                        )
+                        .with_variables(merged_environment.clone()),
                     )
                     .await
                     {
@@ -106,9 +128,25 @@ pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Err
                             .push(error_diagnostic("Android CLI SDK root probe failed", error)),
                     }
                 }
-                Err(error) => android_status = unavailable_android_tool(path, error),
+                Err(error) => {
+                    android_status = Some(unavailable_android_tool(
+                        path,
+                        error,
+                        description.host.platform,
+                        &description.paths.sdk_root,
+                        &description.tools,
+                    ))
+                }
             },
-            Err(error) => android_status = unavailable_android_tool(path, error),
+            Err(error) => {
+                android_status = Some(unavailable_android_tool(
+                    path,
+                    error,
+                    description.host.platform,
+                    &description.paths.sdk_root,
+                    &description.tools,
+                ))
+            }
         }
     }
 
@@ -125,8 +163,17 @@ pub async fn probe(sdk_root: Option<PathBuf>) -> Result<EnvironmentSnapshot, Err
     let sdk_root = description.paths.sdk_root.clone();
     let data_root = description.paths.data_root.clone();
     let tool_names = description.tools.clone();
+    let host_platform = description.host.platform;
+    let android_status = android_status.unwrap_or_else(|| {
+        missing_tool(
+            description.tools.android.clone(),
+            host_platform,
+            &sdk_root,
+            &description.tools,
+        )
+    });
     let (scan, incomplete_plans) = tokio::task::spawn_blocking(move || {
-        let mut scan = scan_sdk(&sdk_root, &tool_names);
+        let mut scan = scan_sdk(&sdk_root, &tool_names, host_platform);
         let incomplete_plans = scan_incomplete_plans(&data_root, &mut scan.diagnostics);
         (scan, incomplete_plans)
     })
@@ -358,31 +405,73 @@ fn locate_in_path(name: &str, path: Option<&str>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn unavailable_android_tool(path: PathBuf, error: Error) -> ToolStatus {
-    let reason = if error.code == ErrorCode::PreconditionFailed {
-        Reason::new(ReasonCode::ToolNotReady, error.message.clone())
+fn unavailable_android_tool(
+    path: PathBuf,
+    error: Error,
+    host_platform: Platform,
+    sdk_root: &Path,
+    tool_names: &ToolNames,
+) -> ToolStatus {
+    let name = path.file_name().map_or_else(
+        || tool_names.android.clone(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let fallback_remedies = crate::tool_remedies(
+        &name,
+        ReasonCode::ToolNotReady,
+        host_platform,
+        sdk_root,
+        tool_names,
+        Some(&path),
+    );
+    let reasons = if !error.reasons.is_empty() {
+        error
+            .reasons
+            .into_iter()
+            .map(|mut reason| {
+                reason.remedies = fallback_remedies.clone();
+                reason
+            })
+            .collect()
     } else {
-        Reason::new(
+        let message = if error.code == ErrorCode::PreconditionFailed {
+            error.message.clone()
+        } else {
+            "Android CLI version could not be determined".into()
+        };
+        vec![Reason::with_remedies(
             ReasonCode::ToolNotReady,
-            "Android CLI version could not be determined",
-        )
+            message,
+            fallback_remedies,
+        )]
     };
     ToolStatus {
-        name: path.file_name().map_or_else(
-            || "android".into(),
-            |name| name.to_string_lossy().into_owned(),
-        ),
+        name,
         path: Some(path),
         version: Field::Unavailable,
         state: ToolState::Unavailable,
         source: Some(ToolSource::SearchPath),
         package: None,
-        reasons: vec![reason],
+        reasons,
         diagnostic: error.diagnostic.map(|diagnostic| *diagnostic),
     }
 }
 
-fn missing_tool(name: String) -> ToolStatus {
+fn missing_tool(
+    name: String,
+    host_platform: Platform,
+    sdk_root: &Path,
+    tool_names: &ToolNames,
+) -> ToolStatus {
+    let remedies = crate::tool_remedies(
+        &name,
+        ReasonCode::ToolNotFound,
+        host_platform,
+        sdk_root,
+        tool_names,
+        None,
+    );
+    let message = format!("{name} was not found");
     ToolStatus {
         name,
         path: None,
@@ -390,15 +479,41 @@ fn missing_tool(name: String) -> ToolStatus {
         state: ToolState::Missing,
         source: None,
         package: None,
-        reasons: vec![Reason::new(
+        reasons: vec![Reason::with_remedies(
             ReasonCode::ToolNotFound,
-            "the executable was not found",
+            message,
+            remedies,
         )],
         diagnostic: None,
     }
 }
 
-fn scan_sdk(sdk_root: &Path, names: &model::ToolNames) -> SdkScan {
+/// Rescans SDK tools and installed packages on disk without spawning subprocesses.
+pub fn refresh_sdk_state(snapshot: &mut EnvironmentSnapshot) {
+    let scan = scan_sdk(
+        &snapshot.paths.sdk_root,
+        &snapshot.tool_names,
+        snapshot.host.platform,
+    );
+    snapshot
+        .tools
+        .retain(|tool| tool.name == snapshot.tool_names.android);
+    snapshot.tools.extend(scan.tools);
+    snapshot.legacy_tools = scan.legacy_tools;
+    snapshot.installed_packages = scan.packages;
+}
+
+/// Checks whether `package_id` has a readable `source.properties` file under `sdk_root`.
+pub fn has_installed_package_on_disk(sdk_root: &Path, package_id: &PackageId) -> bool {
+    let mut ignored = Vec::new();
+    let props = sdk_root
+        .join(package_id.render_slash())
+        .join("source.properties");
+    read_package(&props, &mut ignored)
+        .is_some_and(|package| package.installed && &package.id == package_id)
+}
+
+fn scan_sdk(sdk_root: &Path, names: &model::ToolNames, host_platform: Platform) -> SdkScan {
     let mut scan = SdkScan::default();
     let emulator_package = read_package(
         &sdk_root.join("emulator/source.properties"),
@@ -413,12 +528,18 @@ fn scan_sdk(sdk_root: &Path, names: &model::ToolNames) -> SdkScan {
         names.emulator.clone(),
         sdk_root.join("emulator").join(&names.emulator),
         emulator_package.clone(),
+        host_platform,
+        sdk_root,
+        names,
         &mut scan.diagnostics,
     ));
     scan.tools.push(sdk_tool(
         names.adb.clone(),
         sdk_root.join("platform-tools").join(&names.adb),
         platform_tools_package.clone(),
+        host_platform,
+        sdk_root,
+        names,
         &mut scan.diagnostics,
     ));
 
@@ -435,14 +556,32 @@ fn scan_sdk(sdk_root: &Path, names: &model::ToolNames) -> SdkScan {
             })
             .max_by(|left, right| package_revision(&left.1).cmp(&package_revision(&right.1)));
         scan.tools.push(candidate.map_or_else(
-            || missing_tool(name.clone()),
-            |(path, package)| sdk_tool(name.clone(), path, Some(package), &mut scan.diagnostics),
+            || missing_tool(name.clone(), host_platform, sdk_root, names),
+            |(path, package)| {
+                sdk_tool(
+                    name.clone(),
+                    path,
+                    Some(package),
+                    host_platform,
+                    sdk_root,
+                    names,
+                    &mut scan.diagnostics,
+                )
+            },
         ));
     }
 
     for name in [&names.sdkmanager, &names.avdmanager] {
         let path = sdk_root.join("tools/bin").join(name);
         if path.is_file() {
+            let remedies = crate::tool_remedies(
+                name,
+                ReasonCode::ToolNotReady,
+                host_platform,
+                sdk_root,
+                names,
+                Some(&path),
+            );
             scan.legacy_tools.push(ToolStatus {
                 name: name.clone(),
                 path: Some(path),
@@ -450,9 +589,10 @@ fn scan_sdk(sdk_root: &Path, names: &model::ToolNames) -> SdkScan {
                 state: ToolState::ReportOnly,
                 source: Some(ToolSource::LegacyToolsBin),
                 package: None,
-                reasons: vec![Reason::new(
+                reasons: vec![Reason::with_remedies(
                     ReasonCode::ToolNotReady,
                     "deprecated tools/bin executables are not used as implementations",
+                    remedies,
                 )],
                 diagnostic: None,
             });
@@ -526,10 +666,13 @@ fn sdk_tool(
     name: String,
     path: PathBuf,
     package: Option<Package>,
+    host_platform: Platform,
+    sdk_root: &Path,
+    tool_names: &ToolNames,
     diagnostics: &mut Vec<EnvironmentDiagnostic>,
 ) -> ToolStatus {
     if !path.is_file() {
-        return missing_tool(name);
+        return missing_tool(name, host_platform, sdk_root, tool_names);
     }
     let Some(package) = package else {
         diagnostics.push(EnvironmentDiagnostic {
@@ -537,6 +680,14 @@ fn sdk_tool(
             message: format!("{} has no readable source.properties", path.display()),
             values: Vec::new(),
         });
+        let remedies = crate::tool_remedies(
+            &name,
+            ReasonCode::ToolNotReady,
+            host_platform,
+            sdk_root,
+            tool_names,
+            Some(&path),
+        );
         return ToolStatus {
             name,
             path: Some(path),
@@ -544,9 +695,10 @@ fn sdk_tool(
             state: ToolState::Unavailable,
             source: Some(ToolSource::SdkPackage),
             package: None,
-            reasons: vec![Reason::new(
+            reasons: vec![Reason::with_remedies(
                 ReasonCode::ToolNotReady,
                 "SDK package metadata is missing or invalid",
+                remedies,
             )],
             diagnostic: None,
         };
@@ -560,9 +712,18 @@ fn sdk_tool(
     let reasons = if state == ToolState::Available {
         Vec::new()
     } else {
-        vec![Reason::new(
+        let remedies = crate::tool_remedies(
+            &name,
+            ReasonCode::ToolNotReady,
+            host_platform,
+            sdk_root,
+            tool_names,
+            Some(&path),
+        );
+        vec![Reason::with_remedies(
             ReasonCode::ToolNotReady,
             "SDK package revision is missing or invalid",
+            remedies,
         )]
     };
     ToolStatus {
@@ -907,6 +1068,7 @@ mod tests {
                 sdkmanager: "sdkmanager".into(),
                 avdmanager: "avdmanager".into(),
             },
+            Platform::MacOs,
         );
         assert_eq!(
             scan.tools
