@@ -59,7 +59,15 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 
 探测同时扫描库数据目录下的 `plans/*.json` 持久计划日志。若记录的持有进程已退出，该条目进入 `snapshot.incomplete_plans`，并产生 `incomplete_plan` 诊断，供调用方展示或通过 `recover_incomplete_plans()` 清理恢复。
 
-## 主机 ABI
+## 主机平台与 ABI
+
+平台差异只出现在 `platform` crate。公开 `Platform` 枚举只区分已识别的操作系统族：
+
+- `mac_os`：Apple macOS
+- `linux`：Linux
+- `unsupported`：其他操作系统（含编译到 Windows 等非目标主机时）
+
+非 macOS / Linux 主机一律记为 `unsupported`，领域能力返回 `platform_not_supported`。
 
 平台层在运行时读取主机架构，而不是在其他 crate 中按编译目标分支。已知架构转换为 Android ABI：
 
@@ -67,7 +75,7 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 - x86_64 对应 `x86_64`
 - 未识别架构将 ABI 标记为 `unavailable`
 
-平台支持状态仍由运行时平台与架构共同决定。未实现平台可以完成环境探测并返回能力矩阵，但领域能力包含 `platform_not_supported`。
+`Host.supported` 由运行时平台与架构共同决定。未实现的平台与架构组合仍可完成环境探测并返回能力矩阵，但领域能力包含 `platform_not_supported`。
 
 ## 领域路由与偏好覆盖
 

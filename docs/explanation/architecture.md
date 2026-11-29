@@ -77,7 +77,7 @@ flowchart LR
 
 ### 出口：`ffi`
 
-`ffi` 用 UniFFI 导出 `Kit`、公共记录与枚举、异步方法和 `Operation`。Swift 易用层适配 `AsyncThrowingStream` 与 Task 取消；构建脚本生成 macOS arm64 XCFramework。
+`ffi` 用 UniFFI 导出 `Kit`、公共记录与枚举、异步方法和 `Operation`，Swift 易用层在其上适配 `AsyncThrowingStream` 与 `Task` 取消。
 
 ## 依赖规则
 
@@ -102,9 +102,9 @@ model     → 无 workspace 依赖
 - `drivers` 不依赖 `core`，避免把领域策略写进工具解析
 - 所有出口复用 `model`，不各自发明错误和字段
 
-## 当前可运行范围
+## 功能覆盖
 
-当前真正贯通公开出口的功能是：
+公开出口贯通以下能力闭环：
 
 - 环境探测（含 Java 17+ / `JAVA_HOME` 可用性校验）、能力查询（含结构化原因与补救建议）与刷新
 - 配置与策略：SDK 根目录覆盖、`Policy`（隐式安装、显式包管理开关、许可自动接受、文件操作开关、`--no-metrics`）、`ToolPreference` 路由偏好、`Timeouts` 五类超时覆盖与 `backup_dir` 事务备份目录
@@ -115,6 +115,5 @@ model     → 无 workspace 依赖
 - AVD 删除（`avdmanager` 与 Android CLI）
 - 运行实例、开机状态、启动与停止
 - AVD 快照列表、保存、加载、删除与快速启动快照失效清理
-- Swift UniFFI 绑定和仅含 macOS arm64 切片的 XCFramework
 
 未满足前提或受策略限制的路径返回结构化的 `capability_unavailable` 或 `precondition_failed`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。

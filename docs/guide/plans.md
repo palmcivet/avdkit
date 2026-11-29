@@ -62,7 +62,7 @@ let mut operation = kit.execute_plan(plan);
 
 计划进入执行后，会在库数据目录 `plans/<operation_id>.json` 以原子替换方式维护持久计划日志（`IncompletePlan`），记录操作 ID、持有进程 PID、计划意图、已完成的步骤列表以及本次操作实际使用的 `backup_root`（`avdmanager` 直接创建无需临时档位备份，`backup_root` 为空；`android_cli` 临时档位创建、编辑与迁移记录对应的备份目录）。计划正常完成或执行完进程内回滚补偿后，该日志立即删除。
 
-如果进程因崩溃或强制终止未能完成收尾，下次构造 `Kit` 或调用 `refresh()` 时，环境探测会扫描 `plans/` 目录：凡是持有者 PID 已退出的日志都会进入 `snapshot.incomplete_plans`，并附带 `incomplete_plan` 环境诊断。日志内容保持品牌中立，改名后仍可读取。
+如果进程因崩溃或强制终止未能完成收尾，下次构造 `Kit` 或调用 `refresh()` 时，环境探测会扫描 `plans/` 目录：凡是持有者 PID 已退出的日志都会进入 `snapshot.incomplete_plans`，并附带 `incomplete_plan` 环境诊断。
 
 调用方可通过 `kit.recover_incomplete_plans()` 执行恢复操作：
 
