@@ -16,7 +16,7 @@ avdkit 在调用官方工具之前先回答三个问题：当前主机有哪些�
   → 执行
 ```
 
-**能力**来自环境快照与配置路由，描述静态前提：平台是否受支持、所需工具（及 Java 运行时等前置依赖）是否就绪、调用方策略是否开放对应权限、对应实现是否已经接入。例如 `devices_profiles` 需要 macOS arm64，并优先使用 `avdmanager`（回退 `android_cli`）；候选工具缺失或未就绪时原因为 `tool_not_found` 或 `tool_not_ready`，并附带结构化 `Remedy`。
+**能力**来自环境快照与配置路由，描述静态前提：平台是否受支持、宿主机硬件虚拟化加速是否可用、所需工具（及 Java 运行时等前置依赖）是否就绪、调用方策略是否开放对应权限、对应实现是否已经接入。例如 `devices_profiles` 需要受支持平台（macOS arm64 或 Linux arm64），并优先使用 `avdmanager`（回退 `android_cli`）；候选工具缺失或未就绪时原因为 `tool_not_found` 或 `tool_not_ready`，启动模拟器缺少 HVF/KVM 时原因为 `acceleration_unavailable`，并附带结构化 `Remedy`。
 
 **策略**来自 `KitConfig.policy`，控制库可以代表调用方产生哪些副作用（隐式安装、显式包管理、许可自动接受、AVD 文件改写、指标开关）。策略允许并不等于能力可用：把 `explicit_install` 设为允许，不会凭空安装缺失的工具；把 `explicit_install` 或 `file_operations` 设为禁止，则会在能力矩阵与执行入口同时关闭对应操作。
 
@@ -48,6 +48,7 @@ let profiles = kit.profiles().await?;
 
 - `snapshot.host`：平台、CPU 架构以及当前是否受支持
 - `snapshot.host.android_abi`：运行时探测的 Android ABI
+- `snapshot.acceleration`：宿主机硬件虚拟化加速后端（`hvf` / `kvm`）、可用状态以及不可用时的原因与补救建议
 - `snapshot.paths` 与 `sdk_root_source`：SDK、Android 用户目录、AVD 目录、运行发现目录、库数据目录以及 SDK 选择来源
 - `snapshot.environment`：参与路径选择的环境值及其来源
 - `snapshot.tools`：每个官方工具的路径、版本、状态和包来源

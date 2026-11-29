@@ -22,12 +22,13 @@ use std::{
 
 pub use executor::CustomStepRunner;
 pub use model::{
-    environment_prefix, test_avd_prefix, AndroidCliMetrics, AvdId, BootStatus, Capability,
-    CapabilityId, CapabilityMatrix, CapabilityState, Compensation, CompensationResult,
-    CpuArchitecture, CreateDeviceDraft, DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft,
-    EditDeviceDraft, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
-    EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig,
-    Host, ImplementationId, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError,
+    environment_prefix, test_avd_prefix, AccelerationBackend, AccelerationStatus,
+    AndroidCliMetrics, AvdId, BootStatus, Capability, CapabilityId, CapabilityMatrix,
+    CapabilityState, Compensation, CompensationResult, CpuArchitecture, CreateDeviceDraft,
+    DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft, EditDeviceDraft,
+    EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport, EnvironmentSnapshot,
+    EnvironmentValue, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig, Host,
+    ImplementationId, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError,
     MoveDeviceDraft, OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan,
     PlanIntent, PlanKind, PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile,
     ProfileId, Reason, ReasonCode, Remedy, RemedyKind, Revision, RunningInstance,
@@ -938,6 +939,56 @@ mod tests {
         operation.cancel();
         let error = operation.result().await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_unavailable_hardware_acceleration_immediately() {
+        let kit = kit();
+        {
+            let mut report = kit.report.write().unwrap();
+            report.snapshot.host = Host {
+                platform: Platform::Linux,
+                architecture: CpuArchitecture::Arm64,
+                android_abi: Field::present("arm64-v8a".into()),
+                supported: true,
+            };
+            report.snapshot.acceleration =
+                ::environment::acceleration_status(platform::AccelerationProbe::KvmMissing);
+            report.snapshot.tools = [model::TOOL_EMULATOR, model::TOOL_ADB]
+                .into_iter()
+                .map(|name| ToolStatus {
+                    name: name.into(),
+                    path: Some(format!("/sdk/{name}").into()),
+                    version: Field::Unavailable,
+                    state: ToolState::Available,
+                    source: Some(ToolSource::SdkPackage),
+                    package: None,
+                    reasons: Vec::new(),
+                    diagnostic: None,
+                })
+                .collect();
+            *report = report_from_snapshot(
+                report.snapshot.clone(),
+                &kit.config.policy,
+                &kit.config.tool_preference,
+            );
+        }
+
+        let id = AvdId::new(format!("{}no_accel", test_avd_prefix())).unwrap();
+        for options in [
+            StartOptions::default(),
+            StartOptions {
+                headless: true,
+                ..StartOptions::default()
+            },
+        ] {
+            let operation = kit.start(id.clone(), options);
+            assert!(operation.next_event().await.is_none());
+            let error = operation.result().await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
+            assert_eq!(error.reasons.len(), 1);
+            assert_eq!(error.reasons[0].code, ReasonCode::AccelerationUnavailable);
+        }
     }
 
     #[tokio::test]

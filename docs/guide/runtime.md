@@ -2,7 +2,7 @@
 
 运行时闭环组合 adb、平台发现文件和 emulator 进程。公开 API 不依赖 Android CLI 的对齐表格，也不把残留锁文件单独当作运行证据。
 
-当前实现的运行时闭环只覆盖 macOS arm64。其他平台可以完成环境探测，但相关能力包含 `platform_not_supported`。
+当前实现的运行时闭环覆盖 **macOS arm64** 与 **Linux arm64**。其他平台或架构可以完成环境探测，但领域能力包含 `platform_not_supported`。
 
 ```rust
 use avdkit::{SnapshotId, StartOptions};
@@ -22,7 +22,7 @@ let delete = kit.delete_snapshot(id, snap);
 
 ## 运行实例发现
 
-环境快照中的 `paths.runtime_root` 由平台层提供。macOS arm64 使用 `~/Library/Caches/TemporaryItems/avd/running`，其中 `pid_<pid>.ini` 记录 `avd.id`、`port.serial` 等值。
+环境快照中的 `paths.runtime_root` 由平台层提供：macOS 使用 `~/Library/Caches/TemporaryItems/avd/running`，Linux 优先使用 `$XDG_RUNTIME_DIR/avd/running`（未设置或为空时回退 `~/.cache/avd/running`），其中 `pid_<pid>.ini` 记录 `avd.id`、`port.serial` 等值。
 
 `running()` 先执行 `adb devices -l`，再按以下顺序确定每个 emulator serial 的 AVD ID：
 
@@ -50,6 +50,8 @@ emulator 崩溃后，发现文件可能残留，文件名中的 PID 之后可能
 开机期间的 offline、暂时 not found、命令失败或服务尚未发布都视为未就绪，而不是立即把启动操作判为工具错误。
 
 ## 脱离启动与启动选项
+
+`runtime_start` 与 `runtime_start_custom` 同时要求宿主机硬件虚拟化加速就绪（macOS `Hypervisor.framework` 或 Linux 可读写的 `/dev/kvm`）、`emulator` 与 `adb` 可用；缺少硬件加速或当前用户无 `/dev/kvm` 读写权限时，能力状态与 `start()` 立即返回 `capability_unavailable`（原因码 `acceleration_unavailable` 并附带补救建议），不会盲目拉起模拟器。
 
 默认启动直接执行 `emulator -avd <id>`（能力 `runtime_start`）；传入非默认 `StartOptions` 时检查 `runtime_start_custom` 并追加对应参数：
 

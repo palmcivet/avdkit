@@ -98,6 +98,71 @@ pub struct ToolStatus {
     pub diagnostic: Option<Diagnostic>,
 }
 
+/// Host hypervisor backend used by the Android emulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AccelerationBackend {
+    /// Apple `Hypervisor.framework` (`kern.hv_support`).
+    Hvf,
+    /// Linux Kernel-based Virtual Machine (`/dev/kvm`).
+    Kvm,
+}
+
+/// Readiness of host hardware virtualization acceleration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccelerationStatus {
+    /// Hypervisor backend expected on this host, when known.
+    pub backend: Option<AccelerationBackend>,
+    /// Whether hardware acceleration is ready for emulator execution.
+    pub available: bool,
+    /// Structured reasons and remedies when `available` is `false`.
+    pub reasons: Vec<Reason>,
+}
+
+impl AccelerationStatus {
+    fn default_unavailable_reason() -> Reason {
+        Reason::new(
+            crate::ReasonCode::AccelerationUnavailable,
+            "hardware virtualization acceleration is unavailable",
+        )
+    }
+
+    /// Constructs a ready acceleration status for `backend`.
+    pub fn available(backend: AccelerationBackend) -> Self {
+        Self {
+            backend: Some(backend),
+            available: true,
+            reasons: Vec::new(),
+        }
+    }
+
+    /// Constructs an unavailable acceleration status, guaranteeing at least one structured reason.
+    pub fn unavailable(backend: Option<AccelerationBackend>, reasons: Vec<Reason>) -> Self {
+        let reasons = if reasons.is_empty() {
+            vec![Self::default_unavailable_reason()]
+        } else {
+            reasons
+        };
+        Self {
+            backend,
+            available: false,
+            reasons,
+        }
+    }
+
+    /// Returns the unmet reasons when acceleration is unavailable, or an empty list when ready.
+    pub fn unmet_reasons(&self) -> Vec<Reason> {
+        if self.available {
+            Vec::new()
+        } else if self.reasons.is_empty() {
+            vec![Self::default_unavailable_reason()]
+        } else {
+            self.reasons.clone()
+        }
+    }
+}
+
 /// Category of a non-fatal environment probe diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +192,8 @@ pub struct EnvironmentDiagnostic {
 pub struct EnvironmentSnapshot {
     /// Host platform and architecture.
     pub host: Host,
+    /// Host hardware virtualization acceleration status.
+    pub acceleration: AccelerationStatus,
     /// Selected filesystem roots.
     pub paths: PlatformPaths,
     /// Origin of the selected SDK root.

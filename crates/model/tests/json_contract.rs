@@ -1,8 +1,8 @@
 use avdkit_model::{
-    AvdId, Capability, CapabilityId, CapabilityMatrix, CapabilityState, Compensation, Diagnostic,
-    Error, ErrorCode, Field, HardwareConfig, OperationResult, PackageId, PackageKind, Plan,
-    PlanIntent, PlanKind, PlanStep, PlanStepKind, Platform, ProfileId, Reason, Snapshot,
-    SnapshotId, StartOptions,
+    AccelerationBackend, AccelerationStatus, AvdId, Capability, CapabilityId, CapabilityMatrix,
+    CapabilityState, Compensation, Diagnostic, Error, ErrorCode, Field, HardwareConfig,
+    OperationResult, PackageId, PackageKind, Plan, PlanIntent, PlanKind, PlanStep, PlanStepKind,
+    Platform, ProfileId, Reason, ReasonCode, Remedy, Snapshot, SnapshotId, StartOptions,
 };
 use serde::Serialize;
 use thiserror as _;
@@ -187,4 +187,59 @@ fn host_platform_matches_json_contract() {
         "unsupported"
     );
     assert!(serde_json::from_str::<Platform>("\"windows\"").is_err());
+
+    let accel_available = AccelerationStatus::available(AccelerationBackend::Hvf);
+    assert!(accel_available.unmet_reasons().is_empty());
+    assert_eq!(
+        serde_json::to_value(&accel_available).unwrap(),
+        serde_json::json!({
+            "backend": "hvf",
+            "available": true,
+            "reasons": []
+        })
+    );
+    let accel_empty_unavailable =
+        AccelerationStatus::unavailable(Some(AccelerationBackend::Hvf), Vec::new());
+    assert_eq!(accel_empty_unavailable.reasons.len(), 1);
+    assert_eq!(
+        accel_empty_unavailable.reasons[0].code,
+        ReasonCode::AccelerationUnavailable
+    );
+    assert_eq!(
+        accel_empty_unavailable.unmet_reasons(),
+        accel_empty_unavailable.reasons
+    );
+
+    let accel_unavailable = AccelerationStatus::unavailable(
+        Some(AccelerationBackend::Kvm),
+        vec![Reason::with_remedies(
+            ReasonCode::AccelerationUnavailable,
+            "current user does not have read/write access to /dev/kvm",
+            vec![Remedy::manual(
+                "grant the current user read/write access to /dev/kvm",
+                Some("sudo usermod -aG kvm \"$(id -un)\"".into()),
+            )],
+        )],
+    );
+    assert_eq!(
+        serde_json::to_value(&accel_unavailable).unwrap(),
+        serde_json::json!({
+            "backend": "kvm",
+            "available": false,
+            "reasons": [
+                {
+                    "code": "acceleration_unavailable",
+                    "message": "current user does not have read/write access to /dev/kvm",
+                    "remedies": [
+                        {
+                            "message": "grant the current user read/write access to /dev/kvm",
+                            "command": "sudo usermod -aG kvm \"$(id -un)\"",
+                            "kind": "manual",
+                            "operation": null
+                        }
+                    ]
+                }
+            ]
+        })
+    );
 }

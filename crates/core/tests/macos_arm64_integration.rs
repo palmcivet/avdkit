@@ -55,13 +55,15 @@ impl IsolatedAndroidHome {
                 Path::new(&env::var("HOME").expect("HOME is required")).join(".android")
             })
             .join("cli");
-        let status = Command::new("ln")
-            .args(["-s"])
-            .arg(&cli_root)
-            .arg(root.join("user/cli"))
-            .status()
-            .expect("macOS ln is required for Android CLI state isolation");
-        assert!(status.success(), "could not link Android CLI state");
+        if cli_root.exists() {
+            let status = Command::new("ln")
+                .args(["-s"])
+                .arg(&cli_root)
+                .arg(root.join("user/cli"))
+                .status()
+                .expect("ln is required for Android CLI state isolation");
+            assert!(status.success(), "could not link Android CLI state");
+        }
         let previous_avd_home = env::var("ANDROID_AVD_HOME").ok();
         let previous_sdk_root = env::var("ANDROID_SDK_ROOT").ok();
         env::set_var("ANDROID_USER_HOME", root.join("user"));

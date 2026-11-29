@@ -13,6 +13,8 @@ pub(crate) enum Requirement {
     AvdManager,
     Emulator,
     Adb,
+    /// Host hardware virtualization acceleration (`HVF` on macOS, `KVM` on Linux).
+    HardwareAcceleration,
     /// The Android CLI ignores a separate `ANDROID_AVD_HOME`, so AVDs it
     /// creates or removes must live under the Android user directory.
     AndroidCliAvdLayout,
@@ -139,7 +141,10 @@ impl Router {
                 (vec![candidate(Impl::RuntimeDiscovery, &[Req::Adb])], true)
             }
             Id::RuntimeStart | Id::RuntimeStartCustom => (
-                vec![candidate(Impl::EmulatorBinary, &[Req::Emulator, Req::Adb])],
+                vec![candidate(
+                    Impl::EmulatorBinary,
+                    &[Req::HardwareAcceleration, Req::Emulator, Req::Adb],
+                )],
                 true,
             ),
             Id::RuntimeStop | Id::RuntimeStopAll => (
@@ -293,6 +298,9 @@ fn unmet_reasons(
         Requirement::AvdManager => model::TOOL_AVDMANAGER,
         Requirement::Emulator => model::TOOL_EMULATOR,
         Requirement::Adb => model::TOOL_ADB,
+        Requirement::HardwareAcceleration => {
+            return snapshot.acceleration.unmet_reasons();
+        }
         Requirement::AndroidCliAvdLayout => {
             let expected = snapshot.paths.user_root.join("avd");
             if snapshot.paths.avd_root == expected {
@@ -351,7 +359,7 @@ fn unmet_reasons(
                     reason.remedies = ::environment::tool_remedies(
                         name,
                         reason.code,
-                        snapshot.host.platform,
+                        &snapshot.host,
                         &snapshot.paths.sdk_root,
                         tool.path.as_deref(),
                     );
@@ -365,7 +373,7 @@ fn unmet_reasons(
             ::environment::tool_remedies(
                 name,
                 ReasonCode::ToolNotReady,
-                snapshot.host.platform,
+                &snapshot.host,
                 &snapshot.paths.sdk_root,
                 tool.path.as_deref(),
             ),
@@ -376,7 +384,7 @@ fn unmet_reasons(
             ::environment::tool_remedies(
                 name,
                 ReasonCode::ToolNotFound,
-                snapshot.host.platform,
+                &snapshot.host,
                 &snapshot.paths.sdk_root,
                 None,
             ),
@@ -388,7 +396,8 @@ fn unmet_reasons(
 mod tests {
     use super::*;
     use model::{
-        CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolSource, ToolStatus, ValueSource,
+        AccelerationBackend, AccelerationStatus, CpuArchitecture, Field, Host, Platform,
+        PlatformPaths, ToolSource, ToolStatus, ValueSource,
     };
     use std::path::PathBuf;
 
@@ -400,6 +409,7 @@ mod tests {
                 android_abi: Field::present("arm64-v8a".into()),
                 supported: true,
             },
+            acceleration: AccelerationStatus::available(AccelerationBackend::Hvf),
             paths: PlatformPaths {
                 sdk_root: PathBuf::from("/sdk"),
                 user_root: PathBuf::from("/user"),
@@ -684,6 +694,7 @@ mod tests {
     fn unsupported_platforms_keep_probe_access_and_reject_domain_routes() {
         let mut snapshot = snapshot(&["android", "adb", "emulator"]);
         snapshot.host.platform = Platform::Linux;
+        snapshot.host.architecture = CpuArchitecture::X86_64;
         snapshot.host.supported = false;
         let matrix = Router::new().matrix(&snapshot);
 
@@ -701,6 +712,53 @@ mod tests {
                     reason.code == ReasonCode::PlatformNotSupported
                 })
         ));
+    }
+
+    #[test]
+    fn linux_arm64_and_hardware_acceleration_gate_runtime_start() {
+        let mut linux = snapshot(&["avdmanager", "sdkmanager", "adb", "emulator"]);
+        linux.host.platform = Platform::Linux;
+        linux.host.architecture = CpuArchitecture::Arm64;
+        linux.host.supported = true;
+        linux.acceleration = AccelerationStatus::available(AccelerationBackend::Kvm);
+
+        for id in [
+            CapabilityId::DevicesProfiles,
+            CapabilityId::DevicesPlanCreate,
+            CapabilityId::PackagesListAvailable,
+            CapabilityId::RuntimeStart,
+            CapabilityId::RuntimeStartCustom,
+        ] {
+            assert!(matches!(
+                state(&linux, id),
+                CapabilityState::Available { .. }
+            ));
+        }
+
+        linux.acceleration =
+            ::environment::acceleration_status(platform::AccelerationProbe::KvmPermissionDenied);
+        for id in [
+            CapabilityId::DevicesPlanCreate,
+            CapabilityId::PackagesInstall,
+            CapabilityId::RuntimeRunning,
+            CapabilityId::RuntimeStop,
+        ] {
+            assert!(matches!(
+                state(&linux, id),
+                CapabilityState::Available { .. }
+            ));
+        }
+        for id in [CapabilityId::RuntimeStart, CapabilityId::RuntimeStartCustom] {
+            let CapabilityState::Unavailable { reasons } = state(&linux, id) else {
+                panic!("expected {id:?} to be unavailable without KVM");
+            };
+            assert_eq!(reasons.len(), 1);
+            assert_eq!(reasons[0].code, ReasonCode::AccelerationUnavailable);
+            assert_eq!(
+                reasons[0].remedies[0].command.as_deref(),
+                Some("sudo usermod -aG kvm \"$(id -un)\"")
+            );
+        }
     }
 
     #[test]

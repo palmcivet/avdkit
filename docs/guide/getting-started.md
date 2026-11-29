@@ -4,13 +4,13 @@
 
 ## 前置条件
 
-受支持的运行平台为 **macOS arm64**；其他平台可以编译并执行环境探测，领域能力返回 `platform_not_supported`。暂不支持 Windows。
+受支持的运行平台为 **macOS arm64** 与 **Linux arm64**（Swift 绑定面向 macOS arm64）；其他平台或架构（如 `x86_64`）可以编译并执行环境探测，领域能力返回 `platform_not_supported`。不支持 Windows。
 
 本机需要：
 
 - Rust 1.80 或更高
 - Android CLI（`android`）或 `cmdline-tools`（`sdkmanager` / `avdmanager`，需本机安装 Java 17 或更高版本）
-- Android Emulator（`emulator`）
+- Android Emulator（`emulator`）与宿主机硬件虚拟化加速（macOS `Hypervisor.framework` 或 Linux 可读写的 `/dev/kvm`）
 - platform-tools（`adb`）
 
 SDK 根目录按 `KitConfig.sdk_root`、`ANDROID_HOME`、`ANDROID_SDK_ROOT` 的固定优先级选择，详见[环境与路由](../explanation/environment.md)。

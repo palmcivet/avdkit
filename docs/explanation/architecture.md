@@ -106,7 +106,7 @@ model     → 无 workspace 依赖
 
 公开出口贯通以下能力闭环：
 
-- 环境探测（含 Java 17+ / `JAVA_HOME` 可用性校验）、能力查询（含结构化原因与补救建议）与刷新
+- 环境探测（含宿主机 HVF / `/dev/kvm` 硬件加速探测、Java 17+ / `JAVA_HOME` 可用性校验）、能力查询（含结构化原因与补救建议）与刷新
 - 配置与策略：SDK 根目录覆盖、`Policy`（隐式安装、显式包管理开关、许可自动接受、文件操作开关、`--no-metrics`）、`ToolPreference` 路由偏好、`Timeouts` 五类超时覆盖与 `backup_dir` 事务备份目录
 - SDK 包列表（已安装与远程可安装）、安装、移除与更新（支持 `android_cli` 与 `sdkmanager`）
 - 机型目录查询（`avdmanager` 完整机型目录与显示名，备选 Android CLI 预设档位）

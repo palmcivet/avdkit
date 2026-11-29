@@ -177,6 +177,8 @@ pub enum ReasonCode {
     PlatformNotSupported,
     /// A required lower-level capability is unavailable.
     CapabilityUnavailable,
+    /// Host hardware virtualization acceleration is unavailable or inaccessible.
+    AccelerationUnavailable,
 }
 
 impl ReasonCode {
@@ -188,6 +190,7 @@ impl ReasonCode {
             Self::ToolNotReady => "tool_not_ready",
             Self::PlatformNotSupported => "platform_not_supported",
             Self::CapabilityUnavailable => "capability_unavailable",
+            Self::AccelerationUnavailable => "acceleration_unavailable",
         }
     }
 }

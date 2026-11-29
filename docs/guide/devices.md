@@ -6,7 +6,7 @@
 
 ## 机型目录（`profiles`）
 
-`devices_profiles` 默认优先路由到 `avdmanager`，备选 `android_cli`（可通过 `KitConfig.tool_preference` 调整优先级）。当前实现要求主机为 macOS arm64：
+`devices_profiles` 默认优先路由到 `avdmanager`，备选 `android_cli`（可通过 `KitConfig.tool_preference` 调整优先级）。当前实现要求主机为受支持平台（macOS arm64 或 Linux arm64）：
 
 - 存在就绪的 `avdmanager`（SDK 中安装了 `cmdline-tools` 且本机具备 Java 17+）时，实现名为 `avdmanager`：
 

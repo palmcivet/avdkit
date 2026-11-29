@@ -115,6 +115,20 @@ pub struct Host {
     pub supported: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccelerationBackend {
+    Hvf,
+    Kvm,
+    Unknown,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AccelerationStatus {
+    pub backend: Option<AccelerationBackend>,
+    pub available: bool,
+    pub reasons: Vec<Reason>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PlatformPaths {
     pub sdk_root: String,
@@ -195,13 +209,14 @@ pub enum CapabilityId {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ReasonCode {
     NotImplemented,
     ToolNotFound,
     ToolNotReady,
     PlatformNotSupported,
     CapabilityUnavailable,
+    AccelerationUnavailable,
     Unknown,
 }
 
@@ -305,6 +320,7 @@ pub struct IncompletePlan {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct EnvironmentSnapshot {
     pub host: Host,
+    pub acceleration: AccelerationStatus,
     pub paths: PlatformPaths,
     pub sdk_root_source: ValueSource,
     pub environment: Vec<EnvironmentValue>,
@@ -983,6 +999,26 @@ impl From<core::Host> for Host {
     }
 }
 
+impl From<core::AccelerationBackend> for AccelerationBackend {
+    fn from(value: core::AccelerationBackend) -> Self {
+        match value {
+            core::AccelerationBackend::Hvf => Self::Hvf,
+            core::AccelerationBackend::Kvm => Self::Kvm,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl From<core::AccelerationStatus> for AccelerationStatus {
+    fn from(value: core::AccelerationStatus) -> Self {
+        Self {
+            backend: value.backend.map(AccelerationBackend::from),
+            available: value.available,
+            reasons: value.reasons.into_iter().map(Reason::from).collect(),
+        }
+    }
+}
+
 impl From<core::PlatformPaths> for PlatformPaths {
     fn from(value: core::PlatformPaths) -> Self {
         Self {
@@ -1093,6 +1129,7 @@ impl From<core::ReasonCode> for ReasonCode {
             core::ReasonCode::ToolNotReady => Self::ToolNotReady,
             core::ReasonCode::PlatformNotSupported => Self::PlatformNotSupported,
             core::ReasonCode::CapabilityUnavailable => Self::CapabilityUnavailable,
+            core::ReasonCode::AccelerationUnavailable => Self::AccelerationUnavailable,
             _ => Self::Unknown,
         }
     }
@@ -1272,6 +1309,7 @@ impl From<core::EnvironmentSnapshot> for EnvironmentSnapshot {
             serde_json::to_string(&value.diagnostics).unwrap_or_else(|_| "[]".into());
         Self {
             host: value.host.into(),
+            acceleration: value.acceleration.into(),
             paths: value.paths.into(),
             sdk_root_source: value.sdk_root_source.into(),
             environment: value
@@ -1840,6 +1878,15 @@ mod tests {
             Platform::from(core::Platform::Unsupported),
             Platform::Unsupported
         );
+        assert_eq!(
+            ReasonCode::from(core::ReasonCode::AccelerationUnavailable),
+            ReasonCode::AccelerationUnavailable
+        );
+        let accel = AccelerationStatus::from(core::AccelerationStatus::available(
+            core::AccelerationBackend::Kvm,
+        ));
+        assert_eq!(accel.backend, Some(AccelerationBackend::Kvm));
+        assert!(accel.available);
     }
 
     #[test]

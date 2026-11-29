@@ -6,7 +6,7 @@
 
 探测首先读取当前进程环境。macOS 还启动用户的登录 shell 并读取其环境，用于覆盖 GUI 应用没有继承终端配置的场景。
 
-PATH 的合并规则是保留进程路径顺序，再追加登录 shell 中尚未出现的目录。其他变量由当前进程优先；只在进程没有该值时采用登录 shell。公开快照只记录与 Android 和平台路径有关的变量，不暴露其他进程环境。
+PATH 的合并规则是保留进程路径顺序，再追加登录 shell 中尚未出现的目录。其他变量由当前进程优先；只在进程没有该值时采用登录 shell。公开快照只记录与 Android 和平台路径有关的变量（`PATH`、`HOME`、`XDG_DATA_HOME`、`XDG_RUNTIME_DIR`、`JAVA_HOME`、`ANDROID_*`、`SHELL`），不暴露其他进程环境。
 
 每个记录值带有来源：
 
@@ -75,7 +75,16 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 - x86_64 对应 `x86_64`
 - 未识别架构将 ABI 标记为 `unavailable`
 
-`Host.supported` 由运行时平台与架构共同决定。未实现的平台与架构组合仍可完成环境探测并返回能力矩阵，但领域能力包含 `platform_not_supported`。
+`Host.supported` 由运行时平台与架构共同决定：当前仅对 **macOS arm64** 与 **Linux arm64** 开放支持，`x86_64` 等未实现组合仍可完成环境探测并返回能力矩阵，但领域能力包含 `platform_not_supported`。
+
+## 宿主机硬件虚拟化加速
+
+环境探测同步检查宿主机虚拟化加速并将结果写入 `snapshot.acceleration`（`AccelerationStatus`）：
+
+- **macOS**：读取 `sysctlbyname("kern.hv_support")` 探测 `Hypervisor.framework`（后端 `hvf`）
+- **Linux**：打开 `/dev/kvm` 校验设备存在性与当前进程读写权限（后端 `kvm`）；区分设备不存在与权限不足，分别给出开启宿主机虚拟化/容器透传 `--device /dev/kvm` 或将当前用户加入 `kvm` 用户组的 `Manual` 补救建议
+
+硬件加速仅门控模拟器启动（`runtime_start` 与 `runtime_start_custom`）；无 `/dev/kvm` 的构建容器仍可执行 SDK 包管理与 AVD 文件创建/编辑操作。
 
 ## 领域路由与偏好覆盖
 
@@ -86,7 +95,7 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 - 机型目录：`avdmanager`（要求 `avdmanager`），备选 `android_cli`（要求 `android`）
 - 已安装包：`installed_sdk_files`
 - 运行发现与开机状态：`runtime_discovery`（要求 `adb`）
-- 启动：`emulator_binary`（要求 `emulator` 与 `adb`）
+- 启动：`emulator_binary`（要求宿主机硬件加速就绪、`emulator` 与 `adb`）
 - 停止：`adb_emu_kill`（要求 `adb`），备选 `android_cli`（要求 `android`）
 - 远程包查询：`android_cli`（要求 `android`），备选 `sdkmanager`（要求 `sdkmanager`）
 - 包安装、移除与更新：`android_cli`（要求 `android` 与 `policy.explicit_install`），备选 `sdkmanager`（要求 `sdkmanager` 与 `policy.explicit_install`）

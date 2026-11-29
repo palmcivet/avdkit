@@ -8,9 +8,9 @@ use std::{
 
 use model::{
     AndroidCliMetrics, Diagnostic, EnvironmentDiagnostic, EnvironmentDiagnosticCode,
-    EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Field, IncompletePlan, Package,
-    PackageId, Platform, Reason, ReasonCode, Revision, ToolSource, ToolState, ToolStatus,
-    ValueSource, TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
+    EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Field, Host, IncompletePlan, Package,
+    PackageId, Reason, ReasonCode, Revision, ToolSource, ToolState, ToolStatus, ValueSource,
+    TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
 };
 use process::{CommandSpec, Runner};
 
@@ -20,6 +20,7 @@ const RELEVANT_ENVIRONMENT: &[&str] = &[
     "PATH",
     "HOME",
     "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
     "JAVA_HOME",
     "ANDROID_SDK_ROOT",
     "ANDROID_HOME",
@@ -112,11 +113,11 @@ pub async fn probe_with_options(
 
     let sdk_root = description.paths.sdk_root.clone();
     let data_root = description.paths.data_root.clone();
-    let host_platform = description.host.platform;
-    let android_status = android_status
-        .unwrap_or_else(|| missing_tool(TOOL_ANDROID.into(), host_platform, &sdk_root));
+    let host = description.host.clone();
+    let android_status =
+        android_status.unwrap_or_else(|| missing_tool(TOOL_ANDROID.into(), &host, &sdk_root));
     let (scan, incomplete_plans) = tokio::task::spawn_blocking(move || {
-        let mut scan = scan_sdk_with_java(&sdk_root, host_platform, &java_availability);
+        let mut scan = scan_sdk_with_java(&sdk_root, &host, &java_availability);
         let incomplete_plans = scan_incomplete_plans(&data_root, &mut scan.diagnostics);
         (scan, incomplete_plans)
     })
@@ -134,6 +135,7 @@ pub async fn probe_with_options(
 
     Ok(EnvironmentSnapshot {
         host: description.host,
+        acceleration: crate::acceleration_status(description.acceleration),
         paths: description.paths,
         sdk_root_source: selection.source,
         environment: values,
@@ -422,7 +424,7 @@ async fn probe_android(
                 Some(unavailable_android_tool(
                     path,
                     error,
-                    description.host.platform,
+                    &description.host,
                     &description.paths.sdk_root,
                 )),
                 None,
@@ -433,7 +435,7 @@ async fn probe_android(
             Some(unavailable_android_tool(
                 path,
                 error,
-                description.host.platform,
+                &description.host,
                 &description.paths.sdk_root,
             )),
             None,
@@ -645,20 +647,15 @@ fn java_availability_from_snapshot(snapshot: &EnvironmentSnapshot) -> JavaAvaila
 fn unavailable_android_tool(
     path: PathBuf,
     error: Error,
-    host_platform: Platform,
+    host: &Host,
     sdk_root: &Path,
 ) -> ToolStatus {
     let name = path.file_name().map_or_else(
         || TOOL_ANDROID.to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let fallback_remedies = crate::tool_remedies(
-        &name,
-        ReasonCode::ToolNotReady,
-        host_platform,
-        sdk_root,
-        Some(&path),
-    );
+    let fallback_remedies =
+        crate::tool_remedies(&name, ReasonCode::ToolNotReady, host, sdk_root, Some(&path));
     let reasons = if !error.reasons.is_empty() {
         error
             .reasons
@@ -692,14 +689,8 @@ fn unavailable_android_tool(
     }
 }
 
-fn missing_tool(name: String, host_platform: Platform, sdk_root: &Path) -> ToolStatus {
-    let remedies = crate::tool_remedies(
-        &name,
-        ReasonCode::ToolNotFound,
-        host_platform,
-        sdk_root,
-        None,
-    );
+fn missing_tool(name: String, host: &Host, sdk_root: &Path) -> ToolStatus {
+    let remedies = crate::tool_remedies(&name, ReasonCode::ToolNotFound, host, sdk_root, None);
     let message = format!("{name} was not found");
     ToolStatus {
         name,
@@ -720,11 +711,7 @@ fn missing_tool(name: String, host_platform: Platform, sdk_root: &Path) -> ToolS
 /// Rescans SDK tools and installed packages on disk without spawning subprocesses.
 pub fn refresh_sdk_state(snapshot: &mut EnvironmentSnapshot) {
     let java_availability = java_availability_from_snapshot(snapshot);
-    let scan = scan_sdk_with_java(
-        &snapshot.paths.sdk_root,
-        snapshot.host.platform,
-        &java_availability,
-    );
+    let scan = scan_sdk_with_java(&snapshot.paths.sdk_root, &snapshot.host, &java_availability);
     snapshot.tools.retain(|tool| tool.name == TOOL_ANDROID);
     snapshot.tools.extend(scan.tools);
     snapshot.legacy_tools = scan.legacy_tools;
@@ -742,15 +729,11 @@ pub fn has_installed_package_on_disk(sdk_root: &Path, package_id: &PackageId) ->
 }
 
 #[cfg(test)]
-fn scan_sdk(sdk_root: &Path, host_platform: Platform) -> SdkScan {
-    scan_sdk_with_java(sdk_root, host_platform, &JavaAvailability::Available)
+fn scan_sdk(sdk_root: &Path, host: &Host) -> SdkScan {
+    scan_sdk_with_java(sdk_root, host, &JavaAvailability::Available)
 }
 
-fn scan_sdk_with_java(
-    sdk_root: &Path,
-    host_platform: Platform,
-    java: &JavaAvailability,
-) -> SdkScan {
+fn scan_sdk_with_java(sdk_root: &Path, host: &Host, java: &JavaAvailability) -> SdkScan {
     let mut scan = SdkScan::default();
     let emulator_package = read_package(
         &sdk_root.join("emulator/source.properties"),
@@ -765,7 +748,7 @@ fn scan_sdk_with_java(
         TOOL_EMULATOR.into(),
         sdk_root.join("emulator").join(TOOL_EMULATOR),
         emulator_package.clone(),
-        host_platform,
+        host,
         sdk_root,
         &mut scan.diagnostics,
     ));
@@ -773,7 +756,7 @@ fn scan_sdk_with_java(
         TOOL_ADB.into(),
         sdk_root.join("platform-tools").join(TOOL_ADB),
         platform_tools_package.clone(),
-        host_platform,
+        host,
         sdk_root,
         &mut scan.diagnostics,
     ));
@@ -788,13 +771,13 @@ fn scan_sdk_with_java(
             })
             .max_by(|left, right| package_revision(&left.1).cmp(&package_revision(&right.1)));
         scan.tools.push(candidate.map_or_else(
-            || missing_tool(executable.into(), host_platform, sdk_root),
+            || missing_tool(executable.into(), host, sdk_root),
             |(path, package)| {
                 let mut status = sdk_tool(
                     executable.into(),
                     path,
                     Some(package),
-                    host_platform,
+                    host,
                     sdk_root,
                     &mut scan.diagnostics,
                 );
@@ -804,7 +787,7 @@ fn scan_sdk_with_java(
                         status.reasons = vec![Reason::with_remedies(
                             ReasonCode::ToolNotReady,
                             message.clone(),
-                            crate::java_remedies(host_platform),
+                            crate::java_remedies(host),
                         )];
                     }
                 }
@@ -816,13 +799,8 @@ fn scan_sdk_with_java(
     for name in [TOOL_SDKMANAGER, TOOL_AVDMANAGER] {
         let path = sdk_root.join("tools/bin").join(name);
         if path.is_file() {
-            let remedies = crate::tool_remedies(
-                name,
-                ReasonCode::ToolNotReady,
-                host_platform,
-                sdk_root,
-                Some(&path),
-            );
+            let remedies =
+                crate::tool_remedies(name, ReasonCode::ToolNotReady, host, sdk_root, Some(&path));
             scan.legacy_tools.push(ToolStatus {
                 name: name.into(),
                 path: Some(path),
@@ -907,12 +885,12 @@ fn sdk_tool(
     name: String,
     path: PathBuf,
     package: Option<Package>,
-    host_platform: Platform,
+    host: &Host,
     sdk_root: &Path,
     diagnostics: &mut Vec<EnvironmentDiagnostic>,
 ) -> ToolStatus {
     if !path.is_file() {
-        return missing_tool(name, host_platform, sdk_root);
+        return missing_tool(name, host, sdk_root);
     }
     let Some(package) = package else {
         diagnostics.push(EnvironmentDiagnostic {
@@ -920,13 +898,8 @@ fn sdk_tool(
             message: format!("{} has no readable source.properties", path.display()),
             values: Vec::new(),
         });
-        let remedies = crate::tool_remedies(
-            &name,
-            ReasonCode::ToolNotReady,
-            host_platform,
-            sdk_root,
-            Some(&path),
-        );
+        let remedies =
+            crate::tool_remedies(&name, ReasonCode::ToolNotReady, host, sdk_root, Some(&path));
         return ToolStatus {
             name,
             path: Some(path),
@@ -951,13 +924,8 @@ fn sdk_tool(
     let reasons = if state == ToolState::Available {
         Vec::new()
     } else {
-        let remedies = crate::tool_remedies(
-            &name,
-            ReasonCode::ToolNotReady,
-            host_platform,
-            sdk_root,
-            Some(&path),
-        );
+        let remedies =
+            crate::tool_remedies(&name, ReasonCode::ToolNotReady, host, sdk_root, Some(&path));
         vec![Reason::with_remedies(
             ReasonCode::ToolNotReady,
             "SDK package revision is missing or invalid",
@@ -1180,7 +1148,7 @@ fn error_diagnostic(message: &str, error: Error) -> EnvironmentDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::PackageKind;
+    use model::{AccelerationBackend, AccelerationStatus, CpuArchitecture, PackageKind, Platform};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(1);
@@ -1199,6 +1167,7 @@ mod tests {
         let process = BTreeMap::from([
             ("PATH".into(), "/process/bin".into()),
             ("ANDROID_HOME".into(), "/process/sdk".into()),
+            ("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()),
         ]);
         let login = BTreeMap::from([
             ("PATH".into(), "/login/bin".into()),
@@ -1212,6 +1181,11 @@ mod tests {
         assert_eq!(merged["ANDROID_AVD_HOME"], "/login/avd");
         assert!(values.iter().any(|value| {
             value.name == "ANDROID_AVD_HOME" && value.source == ValueSource::LoginShell
+        }));
+        assert!(values.iter().any(|value| {
+            value.name == "XDG_RUNTIME_DIR"
+                && value.value == "/run/user/1000"
+                && value.source == ValueSource::ProcessEnvironment
         }));
         assert!(diagnostics
             .iter()
@@ -1297,7 +1271,13 @@ mod tests {
         )
         .unwrap();
 
-        let scan = scan_sdk(&root, Platform::MacOs);
+        let host = Host {
+            platform: Platform::MacOs,
+            architecture: CpuArchitecture::Arm64,
+            android_abi: Field::present("arm64-v8a".into()),
+            supported: true,
+        };
+        let scan = scan_sdk(&root, &host);
         assert_eq!(
             scan.tools
                 .iter()
@@ -1314,7 +1294,7 @@ mod tests {
 
         let scan_without_java = scan_sdk_with_java(
             &root,
-            Platform::MacOs,
+            &host,
             &JavaAvailability::Unavailable {
                 message: "Java 17 or later was not found".into(),
             },
@@ -1375,6 +1355,7 @@ mod tests {
                 android_abi: Field::present("arm64-v8a".into()),
                 supported: true,
             },
+            acceleration: AccelerationStatus::available(AccelerationBackend::Hvf),
             paths: model::PlatformPaths {
                 sdk_root: root.clone(),
                 user_root: root.join("user"),

@@ -41,9 +41,10 @@ pub use device::{
     RunningInstance, ScreenOrientation, Snapshot, StartOptions,
 };
 pub use environment::{
-    CapabilityMatrix, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
-    EnvironmentSnapshot, EnvironmentValue, ToolSource, ToolState, ToolStatus, ValueSource,
-    TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
+    AccelerationBackend, AccelerationStatus, CapabilityMatrix, EnvironmentDiagnostic,
+    EnvironmentDiagnosticCode, EnvironmentReport, EnvironmentSnapshot, EnvironmentValue,
+    ToolSource, ToolState, ToolStatus, ValueSource, TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER,
+    TOOL_EMULATOR, TOOL_SDKMANAGER,
 };
 pub use error::{CompensationResult, Diagnostic, Error, ErrorCode, ModelError};
 pub use event::{Event, LogStream};

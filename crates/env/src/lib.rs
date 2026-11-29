@@ -8,8 +8,9 @@ use std::{
 };
 
 use model::{
-    CapabilityId, Error, ErrorCode, Platform, ReasonCode, Remedy, PRODUCT_NAME, TOOL_ADB,
-    TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
+    AccelerationBackend, AccelerationStatus, CapabilityId, Error, ErrorCode, Host, Reason,
+    ReasonCode, Remedy, PRODUCT_NAME, TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR,
+    TOOL_SDKMANAGER,
 };
 
 pub mod discovery;
@@ -155,11 +156,74 @@ pub fn sdk_package_remedy(
     )
 }
 
+/// Maps a low-level platform hypervisor probe into a structured [`AccelerationStatus`].
+pub fn acceleration_status(probe: platform::AccelerationProbe) -> AccelerationStatus {
+    match probe {
+        platform::AccelerationProbe::HvfAvailable => {
+            AccelerationStatus::available(AccelerationBackend::Hvf)
+        }
+        platform::AccelerationProbe::HvfUnavailable => AccelerationStatus::unavailable(
+            Some(AccelerationBackend::Hvf),
+            vec![Reason::with_remedies(
+                ReasonCode::AccelerationUnavailable,
+                "macOS Hypervisor.framework (kern.hv_support) is unavailable",
+                vec![Remedy::manual(
+                    "run on a Mac or macOS virtual machine with Apple Hypervisor.framework enabled",
+                    None,
+                )],
+            )],
+        ),
+        platform::AccelerationProbe::KvmAvailable => {
+            AccelerationStatus::available(AccelerationBackend::Kvm)
+        }
+        platform::AccelerationProbe::KvmMissing => AccelerationStatus::unavailable(
+            Some(AccelerationBackend::Kvm),
+            vec![Reason::with_remedies(
+                ReasonCode::AccelerationUnavailable,
+                "/dev/kvm was not found; KVM hardware acceleration is unavailable",
+                vec![Remedy::manual(
+                    "enable hardware virtualization (KVM) on the host, or pass `--device /dev/kvm` when running in a container",
+                    None,
+                )],
+            )],
+        ),
+        platform::AccelerationProbe::KvmPermissionDenied => AccelerationStatus::unavailable(
+            Some(AccelerationBackend::Kvm),
+            vec![Reason::with_remedies(
+                ReasonCode::AccelerationUnavailable,
+                "current user does not have read/write access to /dev/kvm",
+                vec![Remedy::manual(
+                    "grant the current user read/write access to /dev/kvm (for example by joining the `kvm` group and re-logging in, or passing `--device /dev/kvm` when running in a container)",
+                    Some("sudo usermod -aG kvm \"$(id -un)\"".into()),
+                )],
+            )],
+        ),
+        platform::AccelerationProbe::KvmUnusable(detail) => AccelerationStatus::unavailable(
+            Some(AccelerationBackend::Kvm),
+            vec![Reason::with_remedies(
+                ReasonCode::AccelerationUnavailable,
+                format!("/dev/kvm is not usable ({detail}); KVM hardware acceleration is unavailable"),
+                vec![Remedy::manual(
+                    "verify that the Linux `kvm` kernel module is loaded and hardware virtualization is enabled on the host",
+                    None,
+                )],
+            )],
+        ),
+        platform::AccelerationProbe::UnsupportedPlatform => AccelerationStatus::unavailable(
+            None,
+            vec![Reason::new(
+                ReasonCode::PlatformNotSupported,
+                "hardware acceleration probing is not supported on this platform",
+            )],
+        ),
+    }
+}
+
 /// Builds structured remedies for a missing or unready Java runtime required by `cmdline-tools`.
-pub fn java_remedies(host_platform: Platform) -> Vec<Remedy> {
+pub fn java_remedies(host: &Host) -> Vec<Remedy> {
     vec![Remedy::manual(
-        "install Java 17 or later and ensure JAVA_HOME or `java` is on PATH",
-        platform::java_install_command(host_platform).map(str::to_owned),
+        "install Java 17 or later (for example via Homebrew on macOS or your distribution's package manager on Linux) and ensure JAVA_HOME or `java` is on PATH",
+        platform::java_install_command(host.platform).map(str::to_owned),
     )]
 }
 
@@ -167,7 +231,7 @@ pub fn java_remedies(host_platform: Platform) -> Vec<Remedy> {
 pub fn tool_remedies(
     name: &str,
     code: ReasonCode,
-    host_platform: Platform,
+    host: &Host,
     sdk_root: &Path,
     executable_path: Option<&Path>,
 ) -> Vec<Remedy> {
@@ -175,7 +239,8 @@ pub fn tool_remedies(
         return match code {
             ReasonCode::ToolNotFound => vec![Remedy::manual(
                 "install Android CLI and ensure `android` is on PATH",
-                platform::android_cli_install_command(host_platform).map(str::to_owned),
+                platform::android_cli_install_command(host.platform, host.architecture)
+                    .map(str::to_owned),
             )],
             ReasonCode::ToolNotReady => {
                 let binary = executable_path.map_or_else(
@@ -236,6 +301,7 @@ pub fn license_hash_accepted(sdk_root: &Path, license_id: &str, expected_hash: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::Platform;
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
@@ -320,10 +386,16 @@ mod tests {
             Some("android --sdk='/Volumes/Work SSD/it'\\''s sdk' sdk install emulator")
         );
 
+        let macos_host = Host {
+            platform: Platform::MacOs,
+            architecture: model::CpuArchitecture::Arm64,
+            android_abi: model::Field::present("arm64-v8a".into()),
+            supported: true,
+        };
         let macos = tool_remedies(
             TOOL_ANDROID,
             ReasonCode::ToolNotFound,
-            Platform::MacOs,
+            &macos_host,
             Path::new("/sdk"),
             None,
         );
@@ -331,13 +403,43 @@ mod tests {
             macos[0].command.as_deref(),
             Some("brew install --cask android-cli")
         );
+
+        let linux_host = Host {
+            platform: Platform::Linux,
+            architecture: model::CpuArchitecture::Arm64,
+            android_abi: model::Field::present("arm64-v8a".into()),
+            supported: true,
+        };
         let linux = tool_remedies(
             TOOL_ANDROID,
             ReasonCode::ToolNotFound,
-            Platform::Linux,
+            &linux_host,
             Path::new("/sdk"),
             None,
         );
-        assert!(linux[0].command.is_none());
+        assert_eq!(
+            linux[0].command.as_deref(),
+            Some(
+                "curl -fsSL https://dl.google.com/android/cli/latest/linux_arm64/install.sh | bash"
+            )
+        );
+        let linux_java = java_remedies(&linux_host);
+        assert!(linux_java[0].message.contains("Java 17"));
+        assert_eq!(
+            linux_java[0].command.as_deref(),
+            platform::java_install_command(Platform::Linux)
+        );
+
+        let kvm_denied = acceleration_status(platform::AccelerationProbe::KvmPermissionDenied);
+        assert!(!kvm_denied.available);
+        assert_eq!(kvm_denied.backend, Some(AccelerationBackend::Kvm));
+        assert_eq!(
+            kvm_denied.reasons[0].code,
+            ReasonCode::AccelerationUnavailable
+        );
+        assert_eq!(
+            kvm_denied.reasons[0].remedies[0].command.as_deref(),
+            Some("sudo usermod -aG kvm \"$(id -un)\"")
+        );
     }
 }

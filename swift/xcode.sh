@@ -1,6 +1,6 @@
 # Sourced by the Swift scripts. Keeps an existing DEVELOPER_DIR.
 # Otherwise selects the newest installed Xcode whose Swift tools version is at least 6.0.
-# The macOS 14 GitHub runner defaults to Xcode 15.4 (Swift 5.10); Swift 6 is a side-by-side install.
+# GitHub macOS runners may default to an older Xcode; Swift 6+ can be a side-by-side install.
 
 if [ -z "${DEVELOPER_DIR:-}" ]; then
     swift_best_dir=

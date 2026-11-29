@@ -7,10 +7,16 @@ func defaultConfigurationQueriesEnvironment() async throws {
     let report = try await kit.environment()
     #if os(macOS)
     #expect(report.snapshot.host.platform == .macOs)
+    #expect(report.snapshot.acceleration.backend == .hvf)
+    #expect(report.snapshot.acceleration.available == report.snapshot.acceleration.reasons.isEmpty)
     #elseif os(Linux)
     #expect(report.snapshot.host.platform == .linux)
+    #expect(report.snapshot.acceleration.backend == .kvm)
+    #expect(report.snapshot.acceleration.available == report.snapshot.acceleration.reasons.isEmpty)
     #else
     #expect(report.snapshot.host.platform == .unsupported)
+    #expect(!report.snapshot.acceleration.available)
+    #expect(!report.snapshot.acceleration.reasons.isEmpty)
     #endif
     #expect(!report.snapshot.paths.sdkRoot.isEmpty)
     #expect(!report.capabilities.isEmpty)

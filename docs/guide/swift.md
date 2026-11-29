@@ -33,7 +33,7 @@ let report = try await kit.environment()
 
 - `Kit` 及同步构造、异步查询、计划编译与执行（`planCreate`、`planEdit`、`planMove`、`planDuplicate`、`executePlan`、`executePlanWithCustomSteps`、`recoverIncompletePlans`）、运行时控制（`start`、`stop`、`stopAll`）、快照管理（`listSnapshots`、`saveSnapshot`、`loadSnapshot`、`deleteSnapshot`）和领域方法
 - 配置与策略（`KitConfig` 含 `sdkRoot`、`policy`、`toolPreference`、`commandTimeoutSeconds`、`bootTimeoutSeconds`、`stopTimeoutSeconds`、`snapshotTimeoutSeconds`、`packageTimeoutSeconds`、`backupDir` 与 `defaultKitConfig()`）
-- 环境（含 `IncompletePlan`）、能力与补救（`Reason`、`Remedy`、`RemedyKind`）、设备、硬件配置（`defaultHardwareConfig()`、`ScreenOrientation`、`GpuMode`、`DefaultBootMode`）、启动选项（`StartOptions` 含 `cold`、`noSnapshotSave`、`snapshot`、`wipeData`、`headless`、`multiInstance` 默认字段值与 `defaultStartOptions()`）、快照记录（`Snapshot`、`U64Field`）、包、计划、事件和结果记录与枚举（含 `snapshotSaved`、`snapshotLoaded`、`snapshotDeleted`）
+- 环境（含 `AccelerationStatus`、`AccelerationBackend` 与 `IncompletePlan`）、能力与补救（`Reason`、`Remedy`、`RemedyKind`）、设备、硬件配置（`defaultHardwareConfig()`、`ScreenOrientation`、`GpuMode`、`DefaultBootMode`）、启动选项（`StartOptions` 含 `cold`、`noSnapshotSave`、`snapshot`、`wipeData`、`headless`、`multiInstance` 默认字段值与 `defaultStartOptions()`）、快照记录（`Snapshot`、`U64Field`）、包、计划、事件和结果记录与枚举（含 `snapshotSaved`、`snapshotLoaded`、`snapshotDeleted`）
 - 自定义计划步骤扩展函数 `appendCustomStep(plan:id:description:)` 与回调协议 `CustomStepHandler`（返回的 `BindingError` 保留原始稳定错误码）
 - 稳定错误码对应的 `BindingError` 变体
 - `Operation.nextEvent()`、`cancel()` 和 `result()`
@@ -43,7 +43,7 @@ let report = try await kit.environment()
 Rust 核心中可扩展的枚举标注了 `#[non_exhaustive]`，而 Swift 枚举一旦生成就是封闭的。核心在次版本中新增的值按以下规则进入 Swift：
 
 - 有合理归类的，映射到已有分支：错误码归为 `internal`，平台归为 `unsupported`，CPU 架构和包类型归为 `other`
-- 其余枚举带有显式的 `unknown` 分支：`CapabilityId`、`ReasonCode`、`RemedyKind`、`BootStatus`、`PlanKind` 和 `PlanStepKind`
+- 其余枚举带有显式的 `unknown` 分支：`AccelerationBackend`、`CapabilityId`、`ReasonCode`、`RemedyKind`、`BootStatus`、`PlanKind` 和 `PlanStepKind`
 - `Event` 与 `OperationResult` 的 `unknown` 分支携带该值的完整 JSON
 
 当前核心的每个值都有对应的 Swift 分支，`unknown` 只用于承接更新版本核心新增的值。

@@ -977,6 +977,7 @@ mod tests {
                 android_abi: Field::present("arm64-v8a".into()),
                 supported: true,
             },
+            acceleration: model::AccelerationStatus::available(model::AccelerationBackend::Hvf),
             paths: PlatformPaths {
                 sdk_root,
                 user_root: root.join("user"),

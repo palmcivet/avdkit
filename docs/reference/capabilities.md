@@ -2,7 +2,7 @@
 
 `capabilities()` 返回所有已声明能力，而不只是当前可用项。每项带有选中的实现名，或一组结构化原因（`Reason`）和可执行补救建议（`Remedy`）。调用具体方法时仍会再次检查能力。
 
-能力矩阵使用平台支持状态、工具状态与版本、调用方策略（`explicit_install`、`file_operations`）、路由偏好（`tool_preference`）以及实现接入状态。AVD 是否运行、名称是否冲突、某次创建请求指定的镜像是否已安装等请求级动态条件不进入矩阵，由具体操作的预检判断。
+能力矩阵使用平台支持状态、宿主机硬件加速状态、工具状态与版本、调用方策略（`explicit_install`、`file_operations`）、路由偏好（`tool_preference`）以及实现接入状态。AVD 是否运行、名称是否冲突、某次创建请求指定的镜像是否已安装等请求级动态条件不进入矩阵，由具体操作的预检判断。
 
 ## 原因码与补救（`Remedy`）
 
@@ -11,6 +11,7 @@
 | `not_implemented` | 库声明了入口或配置路径，但当前工具链尚不支持 |
 | `tool_not_found` | 所需可执行文件不存在 |
 | `tool_not_ready` | 可执行文件或环境存在，但尚未就绪（如首次运行条款、包元数据损坏、许可未接受） |
+| `acceleration_unavailable` | 宿主机硬件虚拟化加速（macOS `HVF` 或 Linux `/dev/kvm`）不可用或无读写权限 |
 | `platform_not_supported` | 当前主机平台没有实现 |
 | `capability_unavailable` | 依赖的更底层能力、SDK 包或策略权限不可用 |
 
@@ -23,10 +24,12 @@
 
 | 场景 | 原因码 | `RemedyKind` | `operation` | `command` 示例 |
 | --- | --- | --- | --- | --- |
-| 缺少 `android` CLI | `tool_not_found` | `manual` | `None` | macOS 上为 `brew install --cask android-cli` |
+| 缺少 `android` CLI | `tool_not_found` | `manual` | `None` | macOS 为 `brew install --cask android-cli`；Linux arm64 为 `curl -fsSL https://dl.google.com/android/cli/latest/linux_arm64/install.sh \| bash` |
 | `android` 未完成首次运行 | `tool_not_ready` | `manual` | `None` | `<android> --version` |
 | 缺少或损坏 `emulator` / `adb` / `sdkmanager` / `avdmanager` | `tool_not_found` / `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install emulator`（或 `platform-tools`、`cmdline-tools/latest`） |
-| 已安装 `cmdline-tools` 但缺少 Java 17+ | `tool_not_ready` | `manual` | `None` | macOS 上为 `brew install --cask temurin` |
+| 已安装 `cmdline-tools` 但缺少 Java 17+ | `tool_not_ready` | `manual` | `None` | macOS 为 `brew install --cask temurin`；Linux 按本机包管理器与当前权限生成（如 `sudo apt-get update && sudo apt-get install -y openjdk-17-jdk-headless`） |
+| Linux `/dev/kvm` 无读写权限 | `acceleration_unavailable` | `manual` | `None` | `sudo usermod -aG kvm "$(id -un)"` |
+| Linux `/dev/kvm` 缺失或 macOS `HVF` 不可用 | `acceleration_unavailable` | `manual` | `None` | `None`（提示开启宿主机虚拟化或容器透传 `--device /dev/kvm`） |
 | 仅存在已废弃的 `tools/bin` | `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install cmdline-tools/latest` |
 | 创建设备缺少目标系统镜像 | `capability_unavailable` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install system-images/...` |
 | SDK 许可未接受（`license_acceptance = never`） | `tool_not_ready` | `manual` | `None` | `mkdir -p <SDK>/licenses && printf '%s\n' <HASH> >> <SDK>/licenses/android-sdk-license` |
@@ -74,8 +77,8 @@
 | `devices_delete` | 删除设备，默认优先 `avdmanager`（要求 `avdmanager` 与 `adb`），备选 `android_cli`（要求 `android`、`adb` 与标准 AVD 目录布局） |
 | `runtime_running` | `adb` 与发现文件组合查询，实现名 `runtime_discovery` |
 | `runtime_boot_status` | 开机探测（区分 `offline`、`booting`、`ready`、`stuck`），实现名 `runtime_discovery` |
-| `runtime_start` | 预设参数启动 emulator，实现名 `emulator_binary` |
-| `runtime_start_custom` | 自定义选项（`cold`、`no_snapshot_save`、`snapshot`、`wipe_data`、`headless`、`multi_instance`）启动 emulator，实现名 `emulator_binary` |
+| `runtime_start` | 预设参数启动 emulator（要求硬件加速就绪、`emulator` 与 `adb`），实现名 `emulator_binary` |
+| `runtime_start_custom` | 自定义选项（`cold`、`no_snapshot_save`、`snapshot`、`wipe_data`、`headless`、`multi_instance`）启动 emulator（要求硬件加速就绪、`emulator` 与 `adb`），实现名 `emulator_binary` |
 | `runtime_stop` | 停止单个 AVD 的运行实例，默认优先 `adb_emu_kill`，备选 `android_cli`（可由 `tool_preference` 调整） |
 | `runtime_stop_all` | 停止全部运行实例，默认优先 `adb_emu_kill`，备选 `android_cli`（可由 `tool_preference` 调整） |
 | `snapshots_list` | 扫描 AVD `snapshots/` 目录并统计体积，实现名 `avd_files` |
