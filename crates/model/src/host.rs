@@ -13,8 +13,6 @@ pub enum Platform {
     MacOs,
     /// Linux.
     Linux,
-    /// Microsoft Windows.
-    Windows,
     /// An unrecognized operating system.
     Unsupported,
 }
@@ -58,19 +56,4 @@ pub struct PlatformPaths {
     pub runtime_root: PathBuf,
     /// Library-owned data directory.
     pub data_root: PathBuf,
-}
-
-/// Platform-specific names of official Android executables.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolNames {
-    /// Android CLI executable (`android`).
-    pub android: String,
-    /// Android Debug Bridge executable.
-    pub adb: String,
-    /// Android emulator executable.
-    pub emulator: String,
-    /// SDK package manager executable.
-    pub sdkmanager: String,
-    /// AVD manager executable.
-    pub avdmanager: String,
 }

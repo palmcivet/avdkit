@@ -5,6 +5,13 @@ import Testing
 func defaultConfigurationQueriesEnvironment() async throws {
     let kit = try Kit(config: defaultKitConfig())
     let report = try await kit.environment()
+    #if os(macOS)
+    #expect(report.snapshot.host.platform == .macOs)
+    #elseif os(Linux)
+    #expect(report.snapshot.host.platform == .linux)
+    #else
+    #expect(report.snapshot.host.platform == .unsupported)
+    #endif
     #expect(!report.snapshot.paths.sdkRoot.isEmpty)
     #expect(!report.capabilities.isEmpty)
 }

@@ -93,11 +93,10 @@ pub struct U64Field {
     pub value: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum Platform {
     MacOs,
     Linux,
-    Windows,
     Unsupported,
 }
 
@@ -958,7 +957,6 @@ impl From<core::Platform> for Platform {
         match value {
             core::Platform::MacOs => Self::MacOs,
             core::Platform::Linux => Self::Linux,
-            core::Platform::Windows => Self::Windows,
             _ => Self::Unsupported,
         }
     }
@@ -1832,6 +1830,16 @@ mod tests {
         for id in core::CapabilityId::ALL {
             assert!(!matches!(CapabilityId::from(*id), CapabilityId::Unknown));
         }
+    }
+
+    #[test]
+    fn foreign_platform_mapping_covers_supported_and_unsupported_hosts() {
+        assert_eq!(Platform::from(core::Platform::MacOs), Platform::MacOs);
+        assert_eq!(Platform::from(core::Platform::Linux), Platform::Linux);
+        assert_eq!(
+            Platform::from(core::Platform::Unsupported),
+            Platform::Unsupported
+        );
     }
 
     #[test]

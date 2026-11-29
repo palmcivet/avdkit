@@ -31,9 +31,8 @@ pub use model::{
     MoveDeviceDraft, OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan,
     PlanIntent, PlanKind, PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile,
     ProfileId, Reason, ReasonCode, Remedy, RemedyKind, Revision, RunningInstance,
-    ScreenOrientation, Serial, Snapshot, SnapshotId, StartOptions, Timeouts, ToolNames,
-    ToolPreference, ToolSource, ToolState, ToolStatus, ValueSource, KNOWN_IMPLEMENTATIONS,
-    PRODUCT_NAME,
+    ScreenOrientation, Serial, Snapshot, SnapshotId, StartOptions, Timeouts, ToolPreference,
+    ToolSource, ToolState, ToolStatus, ValueSource, KNOWN_IMPLEMENTATIONS, PRODUCT_NAME,
 };
 pub use operation::Operation;
 use routing::{Implementation, Router};
@@ -264,7 +263,7 @@ impl Kit {
             default_timeout: self.command_timeout(),
         };
         if implementation == Implementation::AvdManager {
-            let executable = backend::tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
+            let executable = backend::tool_path(&snapshot, model::TOOL_AVDMANAGER)?;
             let invocation =
                 drivers::Invocation::avdmanager(executable, ["list".into(), "device".into()])
                     .with_environment(&environment);
@@ -272,7 +271,7 @@ impl Kit {
             return drivers::avdmanager::parse_devices(&output);
         }
         debug_assert_eq!(implementation, Implementation::AndroidCli);
-        let executable = backend::tool_path(&snapshot, &snapshot.tool_names.android)?;
+        let executable = backend::tool_path(&snapshot, model::TOOL_ANDROID)?;
         let invocation = drivers::Invocation::android(
             executable,
             &snapshot.paths.sdk_root,

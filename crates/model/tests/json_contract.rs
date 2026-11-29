@@ -1,8 +1,8 @@
 use avdkit_model::{
     AvdId, Capability, CapabilityId, CapabilityMatrix, CapabilityState, Compensation, Diagnostic,
     Error, ErrorCode, Field, HardwareConfig, OperationResult, PackageId, PackageKind, Plan,
-    PlanIntent, PlanKind, PlanStep, PlanStepKind, ProfileId, Reason, Snapshot, SnapshotId,
-    StartOptions,
+    PlanIntent, PlanKind, PlanStep, PlanStepKind, Platform, ProfileId, Reason, Snapshot,
+    SnapshotId, StartOptions,
 };
 use serde::Serialize;
 use thiserror as _;
@@ -176,4 +176,15 @@ fn snapshot_models_and_results_match_json_contract() {
             ]
         })
     );
+}
+
+#[test]
+fn host_platform_matches_json_contract() {
+    assert_eq!(serde_json::to_value(Platform::MacOs).unwrap(), "mac_os");
+    assert_eq!(serde_json::to_value(Platform::Linux).unwrap(), "linux");
+    assert_eq!(
+        serde_json::to_value(Platform::Unsupported).unwrap(),
+        "unsupported"
+    );
+    assert!(serde_json::from_str::<Platform>("\"windows\"").is_err());
 }

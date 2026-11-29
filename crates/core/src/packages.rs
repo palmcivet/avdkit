@@ -48,11 +48,11 @@ fn package_tool_for_implementation(
     match implementation {
         ImplementationId::SdkManager => Ok(PackageTool::SdkManager(tool_path(
             snapshot,
-            &snapshot.tool_names.sdkmanager,
+            model::TOOL_SDKMANAGER,
         )?)),
         ImplementationId::AndroidCli => Ok(PackageTool::AndroidCli(tool_path(
             snapshot,
-            &snapshot.tool_names.android,
+            model::TOOL_ANDROID,
         )?)),
         other => Err(Error::not_implemented(other.as_str())),
     }
@@ -950,8 +950,8 @@ mod tests {
     use super::*;
     use crate::backend::{BoxFuture, ChildProcess};
     use model::{
-        CpuArchitecture, Field, Host, LogStream, PackageKind, Platform, PlatformPaths, ToolNames,
-        ToolSource, ToolState, ToolStatus, ValueSource,
+        CpuArchitecture, Field, Host, LogStream, PackageKind, Platform, PlatformPaths, ToolSource,
+        ToolState, ToolStatus, ValueSource,
     };
     use process::CommandSpec;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -986,13 +986,6 @@ mod tests {
             },
             sdk_root_source: ValueSource::CallerOverride,
             environment: Vec::new(),
-            tool_names: ToolNames {
-                android: "android".into(),
-                adb: "adb".into(),
-                emulator: "emulator".into(),
-                sdkmanager: "sdkmanager".into(),
-                avdmanager: "avdmanager".into(),
-            },
             tools: vec![ToolStatus {
                 name: "android".into(),
                 path: Some(PathBuf::from("/bin/android")),

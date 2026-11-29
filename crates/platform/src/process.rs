@@ -1,34 +1,43 @@
 use std::{
     io,
+    os::unix::{fs as unix_fs, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
 /// Returns whether an I/O error indicates a cross-filesystem rename failure (`EXDEV`).
 pub fn is_cross_device_error(error: &io::Error) -> bool {
-    os::is_cross_device_error(error)
+    error.raw_os_error() == Some(libc::EXDEV)
 }
 
 /// Recreates a symbolic link at `target` pointing to the same link target as `source`.
 pub fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
-    os::copy_symlink(source, target)
+    let link_target = std::fs::read_link(source)?;
+    unix_fs::symlink(link_target, target)
 }
 
 /// Creates a symbolic link at `link` pointing to `target`.
 pub fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
-    os::create_symlink(target, link)
+    unix_fs::symlink(target, link)
 }
 
 /// Configures a child so its descendants can be terminated as one unit.
 pub fn prepare_child(command: &mut Command) {
-    os::prepare_child(command);
+    command.process_group(0);
 }
 
 /// Configures a long-lived child to run in a new session.
-///
-/// Returns [`io::ErrorKind::Unsupported`] where detaching is not implemented.
 pub fn prepare_detached_child(command: &mut Command) -> io::Result<()> {
-    os::prepare_detached_child(command)
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Signal used when stopping a detached emulator process group.
@@ -45,41 +54,101 @@ pub enum ProcessSignal {
 /// A live identifier may belong to an unrelated process after PID reuse; use
 /// [`process_executable`] before acting on a process by identifier alone.
 pub fn process_exists(pid: u32) -> io::Result<bool> {
-    os::process_exists(pid)
+    let Ok(pid) = i32::try_from(pid) else {
+        return Ok(false);
+    };
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EPERM) => Ok(true),
+        Some(libc::ESRCH) => Ok(false),
+        _ => Err(error),
+    }
 }
 
 /// Returns the executable image of a live process, or `None` when it has exited.
+#[cfg(target_os = "macos")]
 pub fn process_executable(pid: u32) -> io::Result<Option<PathBuf>> {
-    os::process_executable(pid)
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let Ok(pid) = i32::try_from(pid) else {
+        return Ok(None);
+    };
+    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let length =
+        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if length <= 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    buffer.truncate(length as usize);
+    Ok(Some(PathBuf::from(OsStr::from_bytes(&buffer))))
+}
+
+/// Returns the executable image of a live process, or `None` when it has exited.
+#[cfg(target_os = "linux")]
+pub fn process_executable(pid: u32) -> io::Result<Option<PathBuf>> {
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Returns the executable image of a live process, or `None` when it has exited.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn process_executable(_pid: u32) -> io::Result<Option<PathBuf>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Sends a signal to the process group led by `pid`, falling back to the process.
-pub fn signal_process_group(pid: u32, signal: ProcessSignal) -> io::Result<()> {
-    os::signal_process_group(pid, signal)
+pub fn signal_process_group(pid: u32, signal_kind: ProcessSignal) -> io::Result<()> {
+    let pid = i32::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "process ID is too large"))?;
+    let signal_number = match signal_kind {
+        ProcessSignal::Terminate => libc::SIGTERM,
+        ProcessSignal::Kill => libc::SIGKILL,
+    };
+    match signal(-pid, signal_number) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => signal(pid, signal_number),
+        Err(error) => Err(error),
+    }
+}
+
+fn signal(pid: i32, signal: i32) -> io::Result<()> {
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Owns the platform process group created for one child process.
 #[derive(Debug)]
 pub struct ProcessGroup {
-    id: Option<i32>,
+    id: i32,
     armed: bool,
 }
 
 impl ProcessGroup {
     pub fn for_child(pid: u32) -> Self {
-        Self {
-            id: os::group_id(pid),
-            armed: true,
-        }
+        let id = i32::try_from(pid).unwrap_or(0);
+        Self { id, armed: id > 0 }
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
         if !self.armed {
             return Ok(());
         }
-        let result = match self.id {
-            Some(id) => os::kill_group(id),
-            None => Ok(()),
+        let result = match signal(-self.id, libc::SIGKILL) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            result => result,
         };
         if result.is_ok() {
             self.armed = false;
@@ -98,181 +167,7 @@ impl Drop for ProcessGroup {
     }
 }
 
-#[cfg(unix)]
-mod os {
-    use super::ProcessSignal;
-    use std::{
-        io,
-        os::unix::{fs as unix_fs, process::CommandExt},
-        path::{Path, PathBuf},
-        process::Command,
-    };
-
-    pub fn is_cross_device_error(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(libc::EXDEV)
-    }
-
-    pub fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
-        let link_target = std::fs::read_link(source)?;
-        unix_fs::symlink(link_target, target)
-    }
-
-    pub fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
-        unix_fs::symlink(target, link)
-    }
-
-    pub fn prepare_child(command: &mut Command) {
-        command.process_group(0);
-    }
-
-    pub fn prepare_detached_child(command: &mut Command) -> io::Result<()> {
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-        Ok(())
-    }
-
-    pub fn group_id(pid: u32) -> Option<i32> {
-        i32::try_from(pid).ok()
-    }
-
-    pub fn kill_group(id: i32) -> io::Result<()> {
-        match signal(-id, libc::SIGKILL) {
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            result => result,
-        }
-    }
-
-    pub fn process_exists(pid: u32) -> io::Result<bool> {
-        let Ok(pid) = i32::try_from(pid) else {
-            return Ok(false);
-        };
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EPERM) => Ok(true),
-            Some(libc::ESRCH) => Ok(false),
-            _ => Err(error),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn process_executable(pid: u32) -> io::Result<Option<PathBuf>> {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-
-        let Ok(pid) = i32::try_from(pid) else {
-            return Ok(None);
-        };
-        let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        let length =
-            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        if length <= 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::ESRCH) => Ok(None),
-                _ => Err(error),
-            };
-        }
-        buffer.truncate(length as usize);
-        Ok(Some(PathBuf::from(OsStr::from_bytes(&buffer))))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn process_executable(pid: u32) -> io::Result<Option<PathBuf>> {
-        match std::fs::read_link(format!("/proc/{pid}/exe")) {
-            Ok(path) => Ok(Some(path)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn process_executable(_pid: u32) -> io::Result<Option<PathBuf>> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn signal_process_group(pid: u32, signal_kind: ProcessSignal) -> io::Result<()> {
-        let pid = i32::try_from(pid)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "process ID is too large"))?;
-        let signal_number = match signal_kind {
-            ProcessSignal::Terminate => libc::SIGTERM,
-            ProcessSignal::Kill => libc::SIGKILL,
-        };
-        match signal(-pid, signal_number) {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => signal(pid, signal_number),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn signal(pid: i32, signal: i32) -> io::Result<()> {
-        let result = unsafe { libc::kill(pid, signal) };
-        if result == 0 {
-            return Ok(());
-        }
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-mod os {
-    use super::ProcessSignal;
-    use std::{
-        io,
-        path::{Path, PathBuf},
-        process::Command,
-    };
-
-    pub fn is_cross_device_error(_error: &io::Error) -> bool {
-        false
-    }
-
-    pub fn copy_symlink(_source: &Path, _target: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn create_symlink(_target: &Path, _link: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    // Short-lived commands still terminate through `kill_on_drop`; only their
-    // descendants are not grouped on this platform.
-    pub fn prepare_child(_command: &mut Command) {}
-
-    pub fn prepare_detached_child(_command: &mut Command) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn group_id(_pid: u32) -> Option<i32> {
-        None
-    }
-
-    pub fn kill_group(_id: i32) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub fn process_exists(_pid: u32) -> io::Result<bool> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn process_executable(_pid: u32) -> io::Result<Option<PathBuf>> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn signal_process_group(_pid: u32, _signal: ProcessSignal) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{

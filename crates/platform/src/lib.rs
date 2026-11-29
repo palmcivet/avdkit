@@ -1,4 +1,4 @@
-//! Host-specific paths and executable names.
+//! Host-specific paths and platform capabilities.
 //!
 //! Other crates consume this description instead of branching on the target
 //! operating system themselves.
@@ -11,7 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use model::{CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolNames};
+use model::{CpuArchitecture, Field, Host, Platform, PlatformPaths};
 
 pub use process::{
     copy_symlink, create_symlink, is_cross_device_error, prepare_child, prepare_detached_child,
@@ -25,8 +25,6 @@ pub struct Description {
     pub host: Host,
     /// Default or environment-selected paths.
     pub paths: PlatformPaths,
-    /// Executable names for the host.
-    pub tools: ToolNames,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,29 +59,12 @@ pub fn android_cli_install_command(platform: Platform) -> Option<&'static str> {
     }
 }
 
-/// Returns the platform-specific executable name for Java.
-pub fn java_executable_name() -> &'static str {
-    "java"
-}
-
 /// Returns a platform-specific manual shell command to install a compatible JDK, when known.
 pub fn java_install_command(platform: Platform) -> Option<&'static str> {
     match platform {
         Platform::MacOs => Some("brew install --cask temurin"),
         _ => None,
     }
-}
-
-pub fn describe() -> Description {
-    let environment = process_environment();
-    let mut description = describe_with_environment(&environment);
-    if let Some(sdk_root) = environment
-        .get("ANDROID_HOME")
-        .or_else(|| environment.get("ANDROID_SDK_ROOT"))
-    {
-        description.paths.sdk_root = PathBuf::from(sdk_root);
-    }
-    description
 }
 
 pub fn describe_with_environment(environment: &BTreeMap<String, String>) -> Description {
@@ -112,7 +93,6 @@ pub fn describe_with_environment(environment: &BTreeMap<String, String>) -> Desc
             runtime_root: runtime_root(&host, &home, environment),
             data_root: default_data_root(&host, &home, environment),
         },
-        tools: tool_names(),
     }
 }
 
@@ -121,8 +101,6 @@ fn current_host() -> Host {
         Platform::MacOs
     } else if cfg!(target_os = "linux") {
         Platform::Linux
-    } else if cfg!(target_os = "windows") {
-        Platform::Windows
     } else {
         Platform::Unsupported
     };
@@ -199,15 +177,5 @@ fn default_data_root(
             .unwrap_or_else(|| home.join(".local/share"))
             .join(model::PRODUCT_NAME),
         _ => home.join(".local/share").join(model::PRODUCT_NAME),
-    }
-}
-
-fn tool_names() -> ToolNames {
-    ToolNames {
-        android: "android".into(),
-        adb: "adb".into(),
-        emulator: "emulator".into(),
-        sdkmanager: "sdkmanager".into(),
-        avdmanager: "avdmanager".into(),
     }
 }

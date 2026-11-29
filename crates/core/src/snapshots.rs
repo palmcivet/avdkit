@@ -430,7 +430,7 @@ async fn run_adb_snapshot(
     events: &mpsc::UnboundedSender<Event>,
     cancellation: &CancellationToken,
 ) -> Result<(), Error> {
-    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let adb = tool_path(snapshot, model::TOOL_ADB)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     let args = [
         "-s".to_owned(),
@@ -461,8 +461,8 @@ mod tests {
     use super::*;
     use crate::backend::{BoxFuture, ChildProcess};
     use model::{
-        CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolNames, ToolSource, ToolState,
-        ToolStatus, ValueSource,
+        CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolSource, ToolState, ToolStatus,
+        ValueSource,
     };
     use process::CommandSpec;
     use std::{
@@ -617,13 +617,6 @@ mod tests {
             },
             sdk_root_source: ValueSource::CallerOverride,
             environment: Vec::new(),
-            tool_names: ToolNames {
-                android: "android".into(),
-                adb: "adb".into(),
-                emulator: "emulator".into(),
-                sdkmanager: "sdkmanager".into(),
-                avdmanager: "avdmanager".into(),
-            },
             tools: vec![ToolStatus {
                 name: "adb".into(),
                 path: Some(PathBuf::from("/bin/adb")),

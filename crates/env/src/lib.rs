@@ -8,7 +8,8 @@ use std::{
 };
 
 use model::{
-    CapabilityId, Error, ErrorCode, Platform, ReasonCode, Remedy, ToolNames, PRODUCT_NAME,
+    CapabilityId, Error, ErrorCode, Platform, ReasonCode, Remedy, PRODUCT_NAME, TOOL_ADB,
+    TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
 };
 
 pub mod discovery;
@@ -168,10 +169,9 @@ pub fn tool_remedies(
     code: ReasonCode,
     host_platform: Platform,
     sdk_root: &Path,
-    tool_names: &ToolNames,
     executable_path: Option<&Path>,
 ) -> Vec<Remedy> {
-    if name == tool_names.android {
+    if name == TOOL_ANDROID {
         return match code {
             ReasonCode::ToolNotFound => vec![Remedy::manual(
                 "install Android CLI and ensure `android` is on PATH",
@@ -179,7 +179,7 @@ pub fn tool_remedies(
             )],
             ReasonCode::ToolNotReady => {
                 let binary = executable_path.map_or_else(
-                    || shell_quote(&tool_names.android),
+                    || shell_quote(TOOL_ANDROID),
                     |path| shell_quote(&path.to_string_lossy()),
                 );
                 vec![Remedy::manual(
@@ -191,14 +191,11 @@ pub fn tool_remedies(
         };
     }
 
-    let sdk_package = if name == tool_names.emulator {
-        Some("emulator")
-    } else if name == tool_names.adb {
-        Some("platform-tools")
-    } else if name == tool_names.sdkmanager || name == tool_names.avdmanager {
-        Some("cmdline-tools/latest")
-    } else {
-        None
+    let sdk_package = match name {
+        TOOL_EMULATOR => Some("emulator"),
+        TOOL_ADB => Some("platform-tools"),
+        TOOL_SDKMANAGER | TOOL_AVDMANAGER => Some("cmdline-tools/latest"),
+        _ => None,
     };
 
     match (sdk_package, code) {
@@ -323,19 +320,11 @@ mod tests {
             Some("android --sdk='/Volumes/Work SSD/it'\\''s sdk' sdk install emulator")
         );
 
-        let names = ToolNames {
-            android: "android".into(),
-            adb: "adb".into(),
-            emulator: "emulator".into(),
-            sdkmanager: "sdkmanager".into(),
-            avdmanager: "avdmanager".into(),
-        };
         let macos = tool_remedies(
-            "android",
+            TOOL_ANDROID,
             ReasonCode::ToolNotFound,
             Platform::MacOs,
             Path::new("/sdk"),
-            &names,
             None,
         );
         assert_eq!(
@@ -343,11 +332,10 @@ mod tests {
             Some("brew install --cask android-cli")
         );
         let linux = tool_remedies(
-            "android",
+            TOOL_ANDROID,
             ReasonCode::ToolNotFound,
             Platform::Linux,
             Path::new("/sdk"),
-            &names,
             None,
         );
         assert!(linux[0].command.is_none());

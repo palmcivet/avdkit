@@ -288,11 +288,11 @@ fn unmet_reasons(
     policy: &Policy,
 ) -> Vec<Reason> {
     let name = match requirement {
-        Requirement::AndroidCli => &snapshot.tool_names.android,
-        Requirement::SdkManager => &snapshot.tool_names.sdkmanager,
-        Requirement::AvdManager => &snapshot.tool_names.avdmanager,
-        Requirement::Emulator => &snapshot.tool_names.emulator,
-        Requirement::Adb => &snapshot.tool_names.adb,
+        Requirement::AndroidCli => model::TOOL_ANDROID,
+        Requirement::SdkManager => model::TOOL_SDKMANAGER,
+        Requirement::AvdManager => model::TOOL_AVDMANAGER,
+        Requirement::Emulator => model::TOOL_EMULATOR,
+        Requirement::Adb => model::TOOL_ADB,
         Requirement::AndroidCliAvdLayout => {
             let expected = snapshot.paths.user_root.join("avd");
             if snapshot.paths.avd_root == expected {
@@ -340,7 +340,7 @@ fn unmet_reasons(
             )];
         }
     };
-    match snapshot.tools.iter().find(|tool| &tool.name == name) {
+    match snapshot.tools.iter().find(|tool| tool.name == name) {
         Some(tool) if tool.state == ToolState::Available => Vec::new(),
         Some(tool) if !tool.reasons.is_empty() => tool
             .reasons
@@ -353,7 +353,6 @@ fn unmet_reasons(
                         reason.code,
                         snapshot.host.platform,
                         &snapshot.paths.sdk_root,
-                        &snapshot.tool_names,
                         tool.path.as_deref(),
                     );
                 }
@@ -368,7 +367,6 @@ fn unmet_reasons(
                 ReasonCode::ToolNotReady,
                 snapshot.host.platform,
                 &snapshot.paths.sdk_root,
-                &snapshot.tool_names,
                 tool.path.as_deref(),
             ),
         )],
@@ -380,7 +378,6 @@ fn unmet_reasons(
                 ReasonCode::ToolNotFound,
                 snapshot.host.platform,
                 &snapshot.paths.sdk_root,
-                &snapshot.tool_names,
                 None,
             ),
         )],
@@ -391,19 +388,11 @@ fn unmet_reasons(
 mod tests {
     use super::*;
     use model::{
-        CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolNames, ToolSource, ToolStatus,
-        ValueSource,
+        CpuArchitecture, Field, Host, Platform, PlatformPaths, ToolSource, ToolStatus, ValueSource,
     };
     use std::path::PathBuf;
 
     fn snapshot(tool_names_present: &[&str]) -> EnvironmentSnapshot {
-        let tool_names = ToolNames {
-            android: "android".into(),
-            adb: "adb".into(),
-            emulator: "emulator".into(),
-            sdkmanager: "sdkmanager".into(),
-            avdmanager: "avdmanager".into(),
-        };
         EnvironmentSnapshot {
             host: Host {
                 platform: Platform::MacOs,
@@ -443,7 +432,6 @@ mod tests {
             installed_packages: Vec::new(),
             incomplete_plans: Vec::new(),
             diagnostics: Vec::new(),
-            tool_names,
         }
     }
 

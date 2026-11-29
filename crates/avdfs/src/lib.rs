@@ -1386,8 +1386,8 @@ fn nonempty(value: Option<&str>) -> Option<String> {
 }
 
 fn parse_system_image(value: &str) -> Option<PackageId> {
-    let normalized = value.trim().replace('\\', "/");
-    let segments = normalized
+    let segments = value
+        .trim()
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();

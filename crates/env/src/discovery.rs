@@ -9,10 +9,12 @@ use std::{
 use model::{
     AndroidCliMetrics, Diagnostic, EnvironmentDiagnostic, EnvironmentDiagnosticCode,
     EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Field, IncompletePlan, Package,
-    PackageId, Platform, Reason, ReasonCode, Revision, ToolNames, ToolSource, ToolState,
-    ToolStatus, ValueSource,
+    PackageId, Platform, Reason, ReasonCode, Revision, ToolSource, ToolState, ToolStatus,
+    ValueSource, TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
 };
 use process::{CommandSpec, Runner};
+
+const JAVA_EXECUTABLE: &str = "java";
 
 const RELEVANT_ENVIRONMENT: &[&str] = &[
     "PATH",
@@ -110,19 +112,11 @@ pub async fn probe_with_options(
 
     let sdk_root = description.paths.sdk_root.clone();
     let data_root = description.paths.data_root.clone();
-    let tool_names = description.tools.clone();
     let host_platform = description.host.platform;
-    let android_status = android_status.unwrap_or_else(|| {
-        missing_tool(
-            description.tools.android.clone(),
-            host_platform,
-            &sdk_root,
-            &description.tools,
-        )
-    });
+    let android_status = android_status
+        .unwrap_or_else(|| missing_tool(TOOL_ANDROID.into(), host_platform, &sdk_root));
     let (scan, incomplete_plans) = tokio::task::spawn_blocking(move || {
-        let mut scan =
-            scan_sdk_with_java(&sdk_root, &tool_names, host_platform, &java_availability);
+        let mut scan = scan_sdk_with_java(&sdk_root, host_platform, &java_availability);
         let incomplete_plans = scan_incomplete_plans(&data_root, &mut scan.diagnostics);
         (scan, incomplete_plans)
     })
@@ -143,7 +137,6 @@ pub async fn probe_with_options(
         paths: description.paths,
         sdk_root_source: selection.source,
         environment: values,
-        tool_names: description.tools,
         tools,
         legacy_tools: scan.legacy_tools,
         installed_packages: scan.packages,
@@ -366,7 +359,7 @@ async fn probe_android(
 ) {
     let mut diagnostics = Vec::new();
     let Some(path) = locate_in_path(
-        &description.tools.android,
+        TOOL_ANDROID,
         merged_environment.get("PATH").map(String::as_str),
     ) else {
         return (None, None, diagnostics);
@@ -387,7 +380,7 @@ async fn probe_android(
         Ok(output) => match drivers::android::parse_version(&output) {
             Ok(version) => {
                 let status = ToolStatus {
-                    name: description.tools.android.clone(),
+                    name: TOOL_ANDROID.into(),
                     path: Some(path.clone()),
                     version: Field::present(version),
                     state: ToolState::Available,
@@ -431,7 +424,6 @@ async fn probe_android(
                     error,
                     description.host.platform,
                     &description.paths.sdk_root,
-                    &description.tools,
                 )),
                 None,
                 diagnostics,
@@ -443,7 +435,6 @@ async fn probe_android(
                 error,
                 description.host.platform,
                 &description.paths.sdk_root,
-                &description.tools,
             )),
             None,
             diagnostics,
@@ -460,7 +451,7 @@ async fn probe_java(
     Option<EnvironmentValue>,
     Vec<EnvironmentDiagnostic>,
 ) {
-    let java_exe = platform::java_executable_name();
+    let java_exe = JAVA_EXECUTABLE;
     if let Some(configured_home) = merged_environment.get("JAVA_HOME") {
         let source = value_source(values, "JAVA_HOME");
         let fail = |message: String| {
@@ -619,24 +610,6 @@ fn java_availability_from_snapshot(snapshot: &EnvironmentSnapshot) -> JavaAvaila
             message: diag.message.clone(),
         };
     }
-    for name in [
-        &snapshot.tool_names.sdkmanager,
-        &snapshot.tool_names.avdmanager,
-    ] {
-        if let Some(tool) = snapshot.tools.iter().find(|tool| &tool.name == name) {
-            if tool.state == ToolState::Available {
-                return JavaAvailability::Available;
-            }
-            if let Some(reason) = tool.reasons.iter().find(|reason| {
-                reason.code == ReasonCode::ToolNotReady
-                    && (reason.message.contains("Java") || reason.message.contains("JAVA_HOME"))
-            }) {
-                return JavaAvailability::Unavailable {
-                    message: reason.message.clone(),
-                };
-            }
-        }
-    }
     if snapshot
         .environment
         .iter()
@@ -644,10 +617,27 @@ fn java_availability_from_snapshot(snapshot: &EnvironmentSnapshot) -> JavaAvaila
     {
         return JavaAvailability::Available;
     }
+    for name in [TOOL_SDKMANAGER, TOOL_AVDMANAGER] {
+        if let Some(tool) = snapshot.tools.iter().find(|tool| tool.name == name) {
+            if tool.state == ToolState::Available {
+                return JavaAvailability::Available;
+            }
+            if let Some(reason) = tool.reasons.iter().find(|reason| {
+                reason.code == ReasonCode::ToolNotReady
+                    && reason
+                        .remedies
+                        .iter()
+                        .any(|remedy| remedy.kind == model::RemedyKind::Manual)
+            }) {
+                return JavaAvailability::Unavailable {
+                    message: reason.message.clone(),
+                };
+            }
+        }
+    }
     JavaAvailability::Unavailable {
         message: format!(
-            "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{}` on PATH) is not available",
-            platform::java_executable_name()
+            "Java {MIN_CMDLINE_TOOLS_JAVA_MAJOR} or later (JAVA_HOME or `{JAVA_EXECUTABLE}` on PATH) was not found"
         ),
     }
 }
@@ -657,10 +647,9 @@ fn unavailable_android_tool(
     error: Error,
     host_platform: Platform,
     sdk_root: &Path,
-    tool_names: &ToolNames,
 ) -> ToolStatus {
     let name = path.file_name().map_or_else(
-        || tool_names.android.clone(),
+        || TOOL_ANDROID.to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
     let fallback_remedies = crate::tool_remedies(
@@ -668,7 +657,6 @@ fn unavailable_android_tool(
         ReasonCode::ToolNotReady,
         host_platform,
         sdk_root,
-        tool_names,
         Some(&path),
     );
     let reasons = if !error.reasons.is_empty() {
@@ -704,18 +692,12 @@ fn unavailable_android_tool(
     }
 }
 
-fn missing_tool(
-    name: String,
-    host_platform: Platform,
-    sdk_root: &Path,
-    tool_names: &ToolNames,
-) -> ToolStatus {
+fn missing_tool(name: String, host_platform: Platform, sdk_root: &Path) -> ToolStatus {
     let remedies = crate::tool_remedies(
         &name,
         ReasonCode::ToolNotFound,
         host_platform,
         sdk_root,
-        tool_names,
         None,
     );
     let message = format!("{name} was not found");
@@ -740,13 +722,10 @@ pub fn refresh_sdk_state(snapshot: &mut EnvironmentSnapshot) {
     let java_availability = java_availability_from_snapshot(snapshot);
     let scan = scan_sdk_with_java(
         &snapshot.paths.sdk_root,
-        &snapshot.tool_names,
         snapshot.host.platform,
         &java_availability,
     );
-    snapshot
-        .tools
-        .retain(|tool| tool.name == snapshot.tool_names.android);
+    snapshot.tools.retain(|tool| tool.name == TOOL_ANDROID);
     snapshot.tools.extend(scan.tools);
     snapshot.legacy_tools = scan.legacy_tools;
     snapshot.installed_packages = scan.packages;
@@ -763,13 +742,12 @@ pub fn has_installed_package_on_disk(sdk_root: &Path, package_id: &PackageId) ->
 }
 
 #[cfg(test)]
-fn scan_sdk(sdk_root: &Path, names: &model::ToolNames, host_platform: Platform) -> SdkScan {
-    scan_sdk_with_java(sdk_root, names, host_platform, &JavaAvailability::Available)
+fn scan_sdk(sdk_root: &Path, host_platform: Platform) -> SdkScan {
+    scan_sdk_with_java(sdk_root, host_platform, &JavaAvailability::Available)
 }
 
 fn scan_sdk_with_java(
     sdk_root: &Path,
-    names: &model::ToolNames,
     host_platform: Platform,
     java: &JavaAvailability,
 ) -> SdkScan {
@@ -784,29 +762,24 @@ fn scan_sdk_with_java(
     );
 
     scan.tools.push(sdk_tool(
-        names.emulator.clone(),
-        sdk_root.join("emulator").join(&names.emulator),
+        TOOL_EMULATOR.into(),
+        sdk_root.join("emulator").join(TOOL_EMULATOR),
         emulator_package.clone(),
         host_platform,
         sdk_root,
-        names,
         &mut scan.diagnostics,
     ));
     scan.tools.push(sdk_tool(
-        names.adb.clone(),
-        sdk_root.join("platform-tools").join(&names.adb),
+        TOOL_ADB.into(),
+        sdk_root.join("platform-tools").join(TOOL_ADB),
         platform_tools_package.clone(),
         host_platform,
         sdk_root,
-        names,
         &mut scan.diagnostics,
     ));
 
     let command_line_packages = command_line_tool_packages(sdk_root, &mut scan.diagnostics);
-    for (name, executable) in [
-        (&names.sdkmanager, names.sdkmanager.as_str()),
-        (&names.avdmanager, names.avdmanager.as_str()),
-    ] {
+    for executable in [TOOL_SDKMANAGER, TOOL_AVDMANAGER] {
         let candidate = command_line_packages
             .iter()
             .filter_map(|(root, package)| {
@@ -815,15 +788,14 @@ fn scan_sdk_with_java(
             })
             .max_by(|left, right| package_revision(&left.1).cmp(&package_revision(&right.1)));
         scan.tools.push(candidate.map_or_else(
-            || missing_tool(name.clone(), host_platform, sdk_root, names),
+            || missing_tool(executable.into(), host_platform, sdk_root),
             |(path, package)| {
                 let mut status = sdk_tool(
-                    name.clone(),
+                    executable.into(),
                     path,
                     Some(package),
                     host_platform,
                     sdk_root,
-                    names,
                     &mut scan.diagnostics,
                 );
                 if status.state == ToolState::Available {
@@ -841,7 +813,7 @@ fn scan_sdk_with_java(
         ));
     }
 
-    for name in [&names.sdkmanager, &names.avdmanager] {
+    for name in [TOOL_SDKMANAGER, TOOL_AVDMANAGER] {
         let path = sdk_root.join("tools/bin").join(name);
         if path.is_file() {
             let remedies = crate::tool_remedies(
@@ -849,11 +821,10 @@ fn scan_sdk_with_java(
                 ReasonCode::ToolNotReady,
                 host_platform,
                 sdk_root,
-                names,
                 Some(&path),
             );
             scan.legacy_tools.push(ToolStatus {
-                name: name.clone(),
+                name: name.into(),
                 path: Some(path),
                 version: Field::Unavailable,
                 state: ToolState::ReportOnly,
@@ -938,11 +909,10 @@ fn sdk_tool(
     package: Option<Package>,
     host_platform: Platform,
     sdk_root: &Path,
-    tool_names: &ToolNames,
     diagnostics: &mut Vec<EnvironmentDiagnostic>,
 ) -> ToolStatus {
     if !path.is_file() {
-        return missing_tool(name, host_platform, sdk_root, tool_names);
+        return missing_tool(name, host_platform, sdk_root);
     }
     let Some(package) = package else {
         diagnostics.push(EnvironmentDiagnostic {
@@ -955,7 +925,6 @@ fn sdk_tool(
             ReasonCode::ToolNotReady,
             host_platform,
             sdk_root,
-            tool_names,
             Some(&path),
         );
         return ToolStatus {
@@ -987,7 +956,6 @@ fn sdk_tool(
             ReasonCode::ToolNotReady,
             host_platform,
             sdk_root,
-            tool_names,
             Some(&path),
         );
         vec![Reason::with_remedies(
@@ -1329,17 +1297,7 @@ mod tests {
         )
         .unwrap();
 
-        let scan = scan_sdk(
-            &root,
-            &model::ToolNames {
-                android: "android".into(),
-                adb: "adb".into(),
-                emulator: "emulator".into(),
-                sdkmanager: "sdkmanager".into(),
-                avdmanager: "avdmanager".into(),
-            },
-            Platform::MacOs,
-        );
+        let scan = scan_sdk(&root, Platform::MacOs);
         assert_eq!(
             scan.tools
                 .iter()
@@ -1356,13 +1314,6 @@ mod tests {
 
         let scan_without_java = scan_sdk_with_java(
             &root,
-            &model::ToolNames {
-                android: "android".into(),
-                adb: "adb".into(),
-                emulator: "emulator".into(),
-                sdkmanager: "sdkmanager".into(),
-                avdmanager: "avdmanager".into(),
-            },
             Platform::MacOs,
             &JavaAvailability::Unavailable {
                 message: "Java 17 or later was not found".into(),
@@ -1437,13 +1388,6 @@ mod tests {
                 value: "/broken/java".into(),
                 source: ValueSource::ProcessEnvironment,
             }],
-            tool_names: model::ToolNames {
-                android: "android".into(),
-                adb: "adb".into(),
-                emulator: "emulator".into(),
-                sdkmanager: "sdkmanager".into(),
-                avdmanager: "avdmanager".into(),
-            },
             tools: Vec::new(),
             legacy_tools: Vec::new(),
             installed_packages: Vec::new(),

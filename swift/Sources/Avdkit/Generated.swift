@@ -6174,7 +6174,6 @@ public enum Platform {
     
     case macOs
     case linux
-    case windows
     case unsupported
 }
 
@@ -6197,9 +6196,7 @@ public struct FfiConverterTypePlatform: FfiConverterRustBuffer {
         
         case 2: return .linux
         
-        case 3: return .windows
-        
-        case 4: return .unsupported
+        case 3: return .unsupported
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -6217,12 +6214,8 @@ public struct FfiConverterTypePlatform: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
         
         
-        case .windows:
-            writeInt(&buf, Int32(3))
-        
-        
         case .unsupported:
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(3))
         
         }
     }

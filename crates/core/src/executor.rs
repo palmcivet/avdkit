@@ -470,7 +470,7 @@ async fn execute_delete_with_backend(
     start_step(&events, "delete", "delete the Android virtual device");
     let environment = drivers::ToolEnvironment::from(&snapshot);
     let invocation = if use_avdmanager {
-        let avdmanager = tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
+        let avdmanager = tool_path(&snapshot, model::TOOL_AVDMANAGER)?;
         drivers::Invocation::avdmanager(
             avdmanager,
             [
@@ -482,7 +482,7 @@ async fn execute_delete_with_backend(
         )
         .with_environment(&environment)
     } else {
-        let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
+        let android = tool_path(&snapshot, model::TOOL_ANDROID)?;
         drivers::Invocation::android(
             android,
             &snapshot.paths.sdk_root,
@@ -634,7 +634,7 @@ async fn execute_create_with_context(
 
     let environment = drivers::ToolEnvironment::from(&snapshot);
     let invocation = if use_avdmanager {
-        let avdmanager = tool_path(&snapshot, &snapshot.tool_names.avdmanager)?;
+        let avdmanager = tool_path(&snapshot, model::TOOL_AVDMANAGER)?;
         let target_dir = snapshot.paths.avd_root.join(format!("{}.avd", draft.id));
         drivers::Invocation::avdmanager(
             avdmanager,
@@ -654,7 +654,7 @@ async fn execute_create_with_context(
         .with_environment(&environment)
         .with_stdin("no\n")
     } else {
-        let android = tool_path(&snapshot, &snapshot.tool_names.android)?;
+        let android = tool_path(&snapshot, model::TOOL_ANDROID)?;
         drivers::Invocation::android(
             android,
             &snapshot.paths.sdk_root,
@@ -1699,12 +1699,12 @@ async fn preflight(
     cancellation: &CancellationToken,
 ) -> Result<Vec<PackageId>, Error> {
     if use_avdmanager {
-        tool_path(snapshot, &snapshot.tool_names.avdmanager)?;
+        tool_path(snapshot, model::TOOL_AVDMANAGER)?;
     } else {
-        tool_path(snapshot, &snapshot.tool_names.android)?;
+        tool_path(snapshot, model::TOOL_ANDROID)?;
     }
-    tool_path(snapshot, &snapshot.tool_names.emulator)?;
-    tool_path(snapshot, &snapshot.tool_names.adb)?;
+    tool_path(snapshot, model::TOOL_EMULATOR)?;
+    tool_path(snapshot, model::TOOL_ADB)?;
 
     for (kind, name) in [
         (PackageKind::Emulator, "emulator"),
@@ -2180,8 +2180,8 @@ mod tests {
     use crate::backend::{BoxFuture, ChildProcess};
     use model::{
         AndroidCliMetrics, CapabilityId, CpuArchitecture, Field, HardwareConfig, Host, Package,
-        PackageId, Platform, PlatformPaths, ProfileId, Revision, ToolNames, ToolSource, ToolState,
-        ToolStatus, ValueSource,
+        PackageId, Platform, PlatformPaths, ProfileId, Revision, ToolSource, ToolState, ToolStatus,
+        ValueSource,
     };
     use process::CommandSpec;
     use std::{
@@ -2410,13 +2410,6 @@ mod tests {
     fn snapshot(root: &Path, image: &PackageId) -> EnvironmentSnapshot {
         let sdk_root = root.join("sdk");
         fs::create_dir_all(sdk_root.join(image.render_slash())).unwrap();
-        let tool_names = ToolNames {
-            android: "android".into(),
-            adb: "adb".into(),
-            emulator: "emulator".into(),
-            sdkmanager: "sdkmanager".into(),
-            avdmanager: "avdmanager".into(),
-        };
         let packages = [
             PackageId {
                 kind: PackageKind::Emulator,
@@ -2460,7 +2453,6 @@ mod tests {
             },
             sdk_root_source: ValueSource::CallerOverride,
             environment: Vec::new(),
-            tool_names,
             tools: ["android", "adb", "emulator"]
                 .into_iter()
                 .map(|name| ToolStatus {

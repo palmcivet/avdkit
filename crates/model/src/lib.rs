@@ -21,7 +21,7 @@ pub mod error;
 pub mod event;
 /// Explicit three-state fields.
 pub mod field;
-/// Host platform, architecture, paths, and tool names.
+/// Host platform, architecture, and paths.
 pub mod host;
 /// Validated identifiers and revisions.
 pub mod ids;
@@ -43,11 +43,12 @@ pub use device::{
 pub use environment::{
     CapabilityMatrix, EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport,
     EnvironmentSnapshot, EnvironmentValue, ToolSource, ToolState, ToolStatus, ValueSource,
+    TOOL_ADB, TOOL_ANDROID, TOOL_AVDMANAGER, TOOL_EMULATOR, TOOL_SDKMANAGER,
 };
 pub use error::{CompensationResult, Diagnostic, Error, ErrorCode, ModelError};
 pub use event::{Event, LogStream};
 pub use field::Field;
-pub use host::{CpuArchitecture, Host, Platform, PlatformPaths, ToolNames};
+pub use host::{CpuArchitecture, Host, Platform, PlatformPaths};
 pub use ids::{AvdId, PackageId, PackageKind, ProfileId, Revision, Serial, SnapshotId};
 pub use plan::{
     Compensation, CreateDeviceDraft, DuplicateDeviceDraft, EditDeviceDraft, IncompletePlan,

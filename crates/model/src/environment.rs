@@ -7,11 +7,22 @@ use crate::{
     device::Package,
     error::Diagnostic,
     field::Field,
-    host::{Host, PlatformPaths, ToolNames},
+    host::{Host, PlatformPaths},
     ids::Revision,
     plan::IncompletePlan,
     Reason,
 };
+
+/// Official Android CLI executable name (`android`).
+pub const TOOL_ANDROID: &str = "android";
+/// Official Android Debug Bridge executable name (`adb`).
+pub const TOOL_ADB: &str = "adb";
+/// Official Android emulator executable name (`emulator`).
+pub const TOOL_EMULATOR: &str = "emulator";
+/// Official SDK package manager executable name (`sdkmanager`).
+pub const TOOL_SDKMANAGER: &str = "sdkmanager";
+/// Official AVD manager executable name (`avdmanager`).
+pub const TOOL_AVDMANAGER: &str = "avdmanager";
 
 /// Origin of a discovered environment value or selected path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,8 +133,6 @@ pub struct EnvironmentSnapshot {
     pub sdk_root_source: ValueSource,
     /// Environment values considered by discovery.
     pub environment: Vec<EnvironmentValue>,
-    /// Executable names for this platform.
-    pub tool_names: ToolNames,
     /// Discovery state of each relevant executable.
     pub tools: Vec<ToolStatus>,
     /// Deprecated executables that are reported but never routed.

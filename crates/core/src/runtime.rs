@@ -368,7 +368,7 @@ async fn adb_devices(
     adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<drivers::adb::Device>, Error> {
-    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let adb = tool_path(snapshot, model::TOOL_ADB)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     let output = backend
         .execute(
@@ -435,7 +435,7 @@ async fn resolve_name(
     adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Option<AvdId>, Error> {
-    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let adb = tool_path(snapshot, model::TOOL_ADB)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     let property = backend
         .execute(
@@ -555,7 +555,7 @@ async fn readiness(
     adb_query: Duration,
     cancellation: &CancellationToken,
 ) -> Result<bool, Error> {
-    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let adb = tool_path(snapshot, model::TOOL_ADB)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     let boot = backend
         .execute(
@@ -678,7 +678,7 @@ async fn start_with_backend(
     };
     let allocated_port = reserved_port.as_ref().map(|reserved| reserved.0);
 
-    let emulator = tool_path(&snapshot, &snapshot.tool_names.emulator)?;
+    let emulator = tool_path(&snapshot, model::TOOL_EMULATOR)?;
     let environment = drivers::ToolEnvironment::from(&snapshot);
     let log_folder =
         allocated_port.map_or_else(|| id.as_str().to_owned(), |port| format!("{id}-{port}"));
@@ -1077,7 +1077,7 @@ async fn request_adb_kill(
     if serials.is_empty() {
         return Ok(());
     }
-    let adb = tool_path(snapshot, &snapshot.tool_names.adb)?;
+    let adb = tool_path(snapshot, model::TOOL_ADB)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     for serial in serials {
         let output = backend
@@ -1118,7 +1118,7 @@ async fn request_android_cli_stop(
     cancellation: &CancellationToken,
     stop_timeout: Duration,
 ) -> Result<(), Error> {
-    let android = tool_path(snapshot, &snapshot.tool_names.android)?;
+    let android = tool_path(snapshot, model::TOOL_ANDROID)?;
     let environment = drivers::ToolEnvironment::from(snapshot);
     for id in ids {
         let output = backend
@@ -1198,7 +1198,6 @@ async fn wait_then_force(
     let mut forced_ids = Vec::new();
     signal_emulators(
         backend,
-        snapshot,
         records,
         platform::ProcessSignal::Terminate,
         &mut forced_ids,
@@ -1220,7 +1219,6 @@ async fn wait_then_force(
     }
     signal_emulators(
         backend,
-        snapshot,
         records,
         platform::ProcessSignal::Kill,
         &mut forced_ids,
@@ -1249,13 +1247,12 @@ async fn wait_then_force(
 
 fn signal_emulators(
     backend: &dyn Backend,
-    snapshot: &EnvironmentSnapshot,
     records: &[DiscoveryRecord],
     signal: platform::ProcessSignal,
     forced_ids: &mut Vec<AvdId>,
 ) -> Result<(), Error> {
     for record in records {
-        if is_emulator_process(backend, snapshot, record.pid)? {
+        if is_emulator_process(backend, record.pid)? {
             backend.signal(record.pid, signal)?;
             forced_ids.push(record.id.clone());
         }
@@ -1265,20 +1262,14 @@ fn signal_emulators(
 
 /// Guards against PID reuse: a discovery file can outlive its emulator, and its
 /// PID may later belong to an unrelated process.
-fn is_emulator_process(
-    backend: &dyn Backend,
-    snapshot: &EnvironmentSnapshot,
-    pid: u32,
-) -> Result<bool, Error> {
+fn is_emulator_process(backend: &dyn Backend, pid: u32) -> Result<bool, Error> {
     let Some(executable) = backend.process_executable(pid)? else {
         return Ok(false);
     };
     Ok(executable
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name == snapshot.tool_names.emulator || name.starts_with("qemu-system-")
-        }))
+        .is_some_and(|name| name == model::TOOL_EMULATOR || name.starts_with("qemu-system-")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1299,7 +1290,7 @@ async fn wait_stopped(
         }
         let mut processes_stopped = true;
         for pid in pids {
-            if is_emulator_process(backend, snapshot, *pid)? {
+            if is_emulator_process(backend, *pid)? {
                 processes_stopped = false;
                 break;
             }
@@ -1330,7 +1321,7 @@ async fn discovery_records(
     let records = blocking(move || read_discovery_records(&root)).await?;
     let mut live = Vec::with_capacity(records.len());
     for record in records {
-        if is_emulator_process(backend, snapshot, record.pid)? {
+        if is_emulator_process(backend, record.pid)? {
             live.push(record);
         }
     }
@@ -1427,8 +1418,8 @@ mod tests {
     use super::*;
     use crate::backend::{BoxFuture, ChildProcess};
     use model::{
-        AndroidCliMetrics, CpuArchitecture, Host, Platform, PlatformPaths, ToolNames, ToolSource,
-        ToolState, ToolStatus, ValueSource,
+        AndroidCliMetrics, CpuArchitecture, Host, Platform, PlatformPaths, ToolSource, ToolState,
+        ToolStatus, ValueSource,
     };
     use process::CommandSpec;
     use std::{
@@ -1634,13 +1625,6 @@ mod tests {
     }
 
     fn snapshot(root: &Path) -> EnvironmentSnapshot {
-        let tool_names = ToolNames {
-            android: "android".into(),
-            adb: "adb".into(),
-            emulator: "emulator".into(),
-            sdkmanager: "sdkmanager".into(),
-            avdmanager: "avdmanager".into(),
-        };
         EnvironmentSnapshot {
             host: Host {
                 platform: Platform::MacOs,
@@ -1657,7 +1641,6 @@ mod tests {
             },
             sdk_root_source: ValueSource::CallerOverride,
             environment: Vec::new(),
-            tool_names,
             tools: ["android", "adb", "emulator"]
                 .into_iter()
                 .map(|name| ToolStatus {
