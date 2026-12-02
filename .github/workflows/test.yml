@@ -34,4 +34,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - run: swift/build.sh
+      - run: swift/Scripts/build.sh

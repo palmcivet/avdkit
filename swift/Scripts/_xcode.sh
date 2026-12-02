@@ -1,4 +1,4 @@
-# Sourced by the Swift scripts. Keeps an existing DEVELOPER_DIR.
+# Keeps an existing DEVELOPER_DIR.
 # Otherwise selects the newest installed Xcode whose Swift tools version is at least 6.0.
 # GitHub macOS runners may default to an older Xcode; Swift 6+ can be a side-by-side install.
 

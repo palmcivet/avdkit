@@ -1,7 +1,25 @@
 #!/bin/sh
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+usage() {
+    cat <<'EOF'
+usage: swift/Scripts/build.sh
+
+Build Swift bindings and the aarch64-apple-darwin XCFramework, run the
+Swift package tests, and run the cancellation check.
+EOF
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    usage
+    exit 0
+fi
+if [ "$#" -ne 0 ]; then
+    usage >&2
+    exit 1
+fi
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 TARGET="$ROOT/target"
 TRIPLE="aarch64-apple-darwin"
 RELEASE="$TARGET/$TRIPLE/release"
@@ -13,8 +31,8 @@ LIBRARY="$RELEASE/libavdkit_ffi.a"
 DYLIB="$RELEASE/libavdkit_ffi.dylib"
 GENERATOR="$TARGET/release/swift-bindgen"
 
-# shellcheck source=xcode.sh
-. "$ROOT/swift/xcode.sh"
+# shellcheck source=_xcode.sh
+. "$ROOT/swift/Scripts/_xcode.sh"
 
 cd "$ROOT"
 export CARGO_TARGET_DIR="$TARGET"

@@ -1,8 +1,24 @@
 #!/bin/sh
 set -eu
 
+usage() {
+    cat <<'EOF'
+usage: swift/Scripts/release.sh <version> [--publish]
+
+Build the Swift package for MAJOR.MINOR.PATCH. The Swift release workflow
+runs this script with --publish. That creates the annotated tags v<version>
+on HEAD and <version> on release/swift, pushes them, and publishes the
+GitHub Release. Without --publish, nothing is pushed.
+EOF
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    usage
+    exit 0
+fi
+
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
-    echo "usage: swift/release.sh <version> [--publish]" >&2
+    usage >&2
     exit 1
 fi
 
@@ -10,7 +26,7 @@ version=$1
 publish=0
 if [ "$#" -eq 2 ]; then
     if [ "$2" != "--publish" ]; then
-        echo "usage: swift/release.sh <version> [--publish]" >&2
+        usage >&2
         exit 1
     fi
     publish=1
@@ -31,7 +47,7 @@ case $major$minor$patch in
         ;;
 esac
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 DIST="$ROOT/target/swift-package"
 ZIP="$ROOT/target/AvdkitFFI.xcframework.zip"
 ASSET="AvdkitFFI.xcframework.zip"
@@ -53,10 +69,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# shellcheck source=xcode.sh
-. "$ROOT/swift/xcode.sh"
-
 cd "$ROOT"
+
+current=$(git symbolic-ref --quiet HEAD || true)
+if [ "$current" = "refs/heads/${BRANCH}" ]; then
+    echo "checked out branch is ${BRANCH}; release from another branch" >&2
+    exit 1
+fi
 
 if [ -n "${GITHUB_REPOSITORY:-}" ]; then
     repo=$GITHUB_REPOSITORY
@@ -77,24 +96,21 @@ else
 fi
 
 url="https://github.com/${repo}/releases/download/${version}/${ASSET}"
-current=$(git symbolic-ref --quiet HEAD || true)
-if [ "$current" = "refs/heads/${BRANCH}" ]; then
-    echo "checked out branch is ${BRANCH}; release from another branch" >&2
-    exit 1
-fi
 
-if git rev-parse --verify --quiet "refs/tags/${version}" >/dev/null; then
-    echo "tag ${version} already exists locally" >&2
-    exit 1
-fi
-remote_tag=$(git ls-remote --tags origin "refs/tags/${version}") || {
-    echo "could not read tags from origin" >&2
-    exit 1
-}
-if [ -n "$remote_tag" ]; then
-    echo "tag ${version} already exists on origin" >&2
-    exit 1
-fi
+for name in "$version" "v${version}"; do
+    if git rev-parse --verify --quiet "refs/tags/${name}" >/dev/null; then
+        echo "tag ${name} already exists locally" >&2
+        exit 1
+    fi
+    remote_tag=$(git ls-remote --tags origin "refs/tags/${name}") || {
+        echo "could not read tags from origin" >&2
+        exit 1
+    }
+    if [ -n "$remote_tag" ]; then
+        echo "tag ${name} already exists on origin" >&2
+        exit 1
+    fi
+done
 
 if [ -z "${GIT_AUTHOR_NAME:-}" ]; then
     GIT_AUTHOR_NAME=$(git config --get user.name 2>/dev/null || true)
@@ -114,8 +130,11 @@ if [ -z "${GIT_COMMITTER_EMAIL:-}" ]; then
 fi
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
-"$ROOT/swift/build.sh"
-"$ROOT/swift/package.sh" "$url"
+# shellcheck source=_xcode.sh
+. "$ROOT/swift/Scripts/_xcode.sh"
+
+"$ROOT/swift/Scripts/build.sh"
+"$ROOT/swift/Scripts/_package.sh" "$url"
 expected=$(tr -d '[:space:]' < "$ZIP.sha256")
 
 index=$(mktemp)
@@ -165,7 +184,7 @@ fi
 
 if [ "$publish" -ne 1 ]; then
     printf 'commit %s\n' "$commit"
-    echo "tag ${version} was not pushed"
+    echo "tags v${version} and ${version} were not pushed"
     exit 0
 fi
 
@@ -174,10 +193,14 @@ if ! command -v gh >/dev/null 2>&1; then
     exit 1
 fi
 
+git tag -a "v${version}" HEAD -m "v${version}"
 git tag -a "$version" "$commit" -m "$version"
 git update-ref "refs/heads/${BRANCH}" "$commit"
-if ! git push origin "refs/heads/${BRANCH}:refs/heads/${BRANCH}" "refs/tags/${version}:refs/tags/${version}"; then
-    echo "push failed; local tag ${version} points at ${commit}" >&2
+if ! git push origin \
+    "refs/heads/${BRANCH}:refs/heads/${BRANCH}" \
+    "refs/tags/v${version}:refs/tags/v${version}" \
+    "refs/tags/${version}:refs/tags/${version}"; then
+    echo "push failed; local tags v${version} and ${version} were created" >&2
     exit 1
 fi
 

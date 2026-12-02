@@ -2,11 +2,11 @@
 set -eu
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    echo "usage: swift/package.sh <xcframework-zip-url>" >&2
+    echo "usage: swift/Scripts/_package.sh <xcframework-zip-url>" >&2
     exit 1
 fi
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 URL=$1
 TARGET="$ROOT/target"
 XCFRAMEWORK="$ROOT/swift/Artifacts/AvdkitFFI.xcframework"
@@ -15,11 +15,11 @@ CONVENIENCE="$ROOT/swift/Sources/Avdkit/Operation+AsyncSequence.swift"
 DIST="$TARGET/swift-package"
 ZIP="$TARGET/AvdkitFFI.xcframework.zip"
 
-# shellcheck source=xcode.sh
-. "$ROOT/swift/xcode.sh"
+# shellcheck source=_xcode.sh
+. "$ROOT/swift/Scripts/_xcode.sh"
 
 if [ ! -d "$XCFRAMEWORK" ] || [ ! -f "$GENERATED" ] || [ ! -f "$CONVENIENCE" ]; then
-    echo "missing Swift build output; run swift/build.sh first" >&2
+    echo "missing Swift build output; run swift/Scripts/build.sh first" >&2
     exit 1
 fi
 
