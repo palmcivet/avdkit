@@ -154,6 +154,7 @@ impl Router {
                 ],
                 true,
             ),
+            Id::RuntimeLogs => (vec![candidate(Impl::AvdFiles, &[])], true),
             Id::SnapshotsList => (vec![candidate(Impl::AvdFiles, &[])], true),
             Id::SnapshotsSave | Id::SnapshotsLoad => {
                 (vec![candidate(Impl::AdbEmuSnapshot, &[Req::Adb])], true)
@@ -568,6 +569,7 @@ mod tests {
             CapabilityId::PackagesListInstalled,
             CapabilityId::DevicesList,
             CapabilityId::DevicesGet,
+            CapabilityId::RuntimeLogs,
             CapabilityId::SnapshotsList,
         ] {
             assert!(matches!(

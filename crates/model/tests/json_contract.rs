@@ -243,3 +243,135 @@ fn host_platform_matches_json_contract() {
         })
     );
 }
+
+#[test]
+fn device_profile_corrupted_and_logs_models_match_json_contract() {
+    use avdkit_model::{
+        CorruptedDevice, CorruptedDeviceCode, DefaultBootMode, Device, EmulatorLogs, FormFactor,
+        GpuMode, Profile, ScreenOrientation,
+    };
+
+    let device = Device {
+        id: AvdId::new("phone_one").unwrap(),
+        ini_path: "/user/avd/phone_one.ini".into(),
+        avd_path: "/user/avd/phone_one.avd".into(),
+        display_name: Field::present("Pixel 9".into()),
+        profile: Field::present(ProfileId::new("pixel_9").unwrap()),
+        image: Field::present(
+            PackageId::parse("system-images/android-36/google_apis/arm64-v8a").unwrap(),
+        ),
+        target: Field::present("android-36".into()),
+        hardware: HardwareConfig {
+            ram_mib: Some(4096),
+            cpu_count: Some(6),
+            screen_width: Some(1080),
+            screen_height: Some(2424),
+            screen_density: Some(420),
+            orientation: Some(ScreenOrientation::Portrait),
+            storage_mib: Some(6144),
+            sdcard_mib: Some(512),
+            vm_heap_mib: Some(512),
+            gpu_mode: Some(GpuMode::Host),
+            device_frame: Some(true),
+        },
+        default_boot: Field::present(DefaultBootMode::Quick),
+        size_bytes: Field::present(943718400),
+    };
+    let device_json = serde_json::to_value(&device).unwrap();
+    assert_eq!(device_json["ini_path"], "/user/avd/phone_one.ini");
+    assert_eq!(device_json["avd_path"], "/user/avd/phone_one.avd");
+    assert_eq!(device_json["hardware"]["ram_mib"], 4096);
+    assert_eq!(device_json["hardware"]["gpu_mode"], "host");
+    assert_eq!(
+        device_json["default_boot"],
+        serde_json::json!({ "state": "present", "value": "quick" })
+    );
+    assert_eq!(
+        device_json["size_bytes"],
+        serde_json::json!({ "state": "present", "value": 943718400_u64 })
+    );
+    let round_trip: Device = serde_json::from_value(device_json).unwrap();
+    assert_eq!(round_trip, device);
+
+    let profile = Profile {
+        id: ProfileId::new("wearos_large_round").unwrap(),
+        display_name: Field::present("Wear OS Large Round".into()),
+        oem: Field::present("Google".into()),
+        tag: Field::present("android-wear".into()),
+        form_factor: Field::present(FormFactor::Wear),
+    };
+    assert!(profile.has_form_factor(FormFactor::Wear));
+    assert!(!profile.has_form_factor(FormFactor::Phone));
+    assert_eq!(
+        serde_json::to_value(&profile).unwrap(),
+        serde_json::json!({
+            "id": "wearos_large_round",
+            "display_name": { "state": "present", "value": "Wear OS Large Round" },
+            "oem": { "state": "present", "value": "Google" },
+            "tag": { "state": "present", "value": "android-wear" },
+            "form_factor": { "state": "present", "value": "wear" }
+        })
+    );
+
+    assert_eq!(
+        FormFactor::classify_catalog_entry("pixel_9_pro_fold", Some("Pixel 9 Pro Fold"), None),
+        Some(FormFactor::Foldable)
+    );
+    assert_eq!(
+        FormFactor::classify_catalog_entry("Nexus 7", Some("Nexus 7"), None),
+        Some(FormFactor::Tablet)
+    );
+    assert_eq!(
+        FormFactor::classify_catalog_entry(
+            "tv_1080p",
+            Some("Television (1080p)"),
+            Some("android-tv")
+        ),
+        Some(FormFactor::Tv)
+    );
+    assert_eq!(
+        FormFactor::classify_catalog_entry("future_iot", Some("IoT Node"), Some("android-iot")),
+        None
+    );
+
+    let corrupted = CorruptedDevice {
+        id: AvdId::new("broken_one").unwrap(),
+        ini_path: "/user/avd/broken_one.ini".into(),
+        avd_path: Field::Unavailable,
+        code: CorruptedDeviceCode::MissingPath,
+        message: "AVD index has no path".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&corrupted).unwrap(),
+        serde_json::json!({
+            "id": "broken_one",
+            "ini_path": "/user/avd/broken_one.ini",
+            "avd_path": { "state": "unavailable" },
+            "code": "missing_path",
+            "message": "AVD index has no path"
+        })
+    );
+
+    let logs = EmulatorLogs {
+        id: AvdId::new("phone_one").unwrap(),
+        stdout_path: Field::present("/data/logs/phone_one/stdout.log".into()),
+        stderr_path: Field::Unavailable,
+        stdout_tail: Field::present("booting\nready".into()),
+        stderr_tail: Field::Unavailable,
+    };
+    assert_eq!(
+        serde_json::to_value(&logs).unwrap()["stdout_tail"],
+        serde_json::json!({ "state": "present", "value": "booting\nready" })
+    );
+    assert_eq!(CapabilityId::RuntimeLogs.as_str(), "runtime_logs");
+    assert_eq!(ReasonCode::StaleLock.as_str(), "stale_lock");
+    assert_eq!(
+        ReasonCode::GpuInitializationFailed.as_str(),
+        "gpu_initialization_failed"
+    );
+    assert_eq!(ReasonCode::InvalidArguments.as_str(), "invalid_arguments");
+    assert_eq!(
+        ReasonCode::InsufficientDiskSpace.as_str(),
+        "insufficient_disk_space"
+    );
+}

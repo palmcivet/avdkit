@@ -88,7 +88,7 @@ ffi       → core
 core      → env, drivers, avdfs, process, platform, model
 env       → drivers, process, platform, model
 drivers   → process, model
-avdfs     → model
+avdfs     → platform, model
 process   → platform, model
 platform  → model
 model     → 无 workspace 依赖

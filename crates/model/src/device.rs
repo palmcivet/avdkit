@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -10,6 +12,10 @@ use crate::{
 pub struct Device {
     /// Stable AVD identifier.
     pub id: AvdId,
+    /// Path to the `<id>.ini` index file under the AVD root.
+    pub ini_path: PathBuf,
+    /// Path to the `.avd` data directory referenced by the index file.
+    pub avd_path: PathBuf,
     /// User-facing display name.
     pub display_name: Field<String>,
     /// Hardware profile used by the AVD.
@@ -18,6 +24,193 @@ pub struct Device {
     pub image: Field<PackageId>,
     /// Android target recorded by the AVD.
     pub target: Field<String>,
+    /// Configured guest hardware values parsed from `config.ini`.
+    #[serde(default)]
+    pub hardware: HardwareConfig,
+    /// Default startup mode configured in `config.ini`.
+    pub default_boot: Field<DefaultBootMode>,
+    /// Total disk size of the `.avd` directory in bytes.
+    pub size_bytes: Field<u64>,
+}
+
+/// Category of an isolated corrupted AVD entry under the AVD root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CorruptedDeviceCode {
+    /// The `.ini` index entry is not a readable UTF-8 regular file.
+    InvalidIndex,
+    /// The `.ini` index file defines neither `path` nor `path.rel`.
+    MissingPath,
+    /// The `.avd` data directory pointed to by the index does not exist or is not a directory.
+    MissingDirectory,
+    /// The `config.ini` entry inside the `.avd` directory exists in an unreadable state.
+    UnreadableConfig,
+}
+
+impl CorruptedDeviceCode {
+    /// Returns the stable snake-case code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidIndex => "invalid_index",
+            Self::MissingPath => "missing_path",
+            Self::MissingDirectory => "missing_directory",
+            Self::UnreadableConfig => "unreadable_config",
+        }
+    }
+}
+
+/// An AVD index entry whose metadata is corrupted and isolated from healthy device listings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorruptedDevice {
+    /// Validated AVD identifier derived from the `.ini` filename.
+    pub id: AvdId,
+    /// Path to the `<id>.ini` index file.
+    pub ini_path: PathBuf,
+    /// Resolved `.avd` directory path, when present in the index file.
+    pub avd_path: Field<PathBuf>,
+    /// Stable corruption category.
+    pub code: CorruptedDeviceCode,
+    /// Human-readable description of the corruption.
+    pub message: String,
+}
+
+/// High-level physical form factor of a device hardware profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FormFactor {
+    /// Smartphone or handheld device.
+    Phone,
+    /// Tablet or large-screen slate.
+    Tablet,
+    /// Foldable or multi-posture handheld device.
+    Foldable,
+    /// Television (`android-tv`, `google-tv`).
+    Tv,
+    /// Smartwatch / Wear OS device (`android-wear`).
+    Wear,
+    /// In-vehicle infotainment system (`android-automotive*`).
+    Automotive,
+    /// Desktop or Chromebook (`android-desktop`, `chromeos`).
+    Desktop,
+    /// Extended reality headset or smart glasses (`android-xr`, `ai-glasses`).
+    Xr,
+}
+
+impl FormFactor {
+    /// Returns the stable snake-case identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Tablet => "tablet",
+            Self::Foldable => "foldable",
+            Self::Tv => "tv",
+            Self::Wear => "wear",
+            Self::Automotive => "automotive",
+            Self::Desktop => "desktop",
+            Self::Xr => "xr",
+        }
+    }
+
+    /// Classifies a form factor from an `avdmanager` system-image `Tag` value.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower == "android-tv"
+            || lower.starts_with("android-tv-")
+            || lower == "google-tv"
+            || lower.starts_with("google-tv-")
+        {
+            Some(Self::Tv)
+        } else if lower == "android-wear" || lower.starts_with("android-wear-") || lower == "wear" {
+            Some(Self::Wear)
+        } else if lower == "android-automotive" || lower.starts_with("android-automotive-") {
+            Some(Self::Automotive)
+        } else if lower == "android-desktop"
+            || lower.starts_with("android-desktop-")
+            || lower == "chromeos"
+        {
+            Some(Self::Desktop)
+        } else if lower == "android-xr"
+            || lower.starts_with("android-xr-")
+            || lower == "ai-glasses"
+            || lower.starts_with("ai-glasses-")
+        {
+            Some(Self::Xr)
+        } else {
+            None
+        }
+    }
+
+    /// Infers a form factor from a profile identifier alone (such as Android CLI preset IDs).
+    pub fn from_profile_id(id: &str) -> Option<Self> {
+        let lower = id.trim().to_ascii_lowercase();
+        if lower.contains("fold") || lower.contains("rollable") || lower == "resizable" {
+            Some(Self::Foldable)
+        } else if lower.contains("tablet")
+            || lower.contains("freeform")
+            || matches!(
+                lower.as_str(),
+                "pixel_c" | "nexus 7" | "nexus 7 2013" | "nexus 9" | "nexus 10" | "xoom"
+            )
+        {
+            Some(Self::Tablet)
+        } else if lower.contains("desktop") {
+            Some(Self::Desktop)
+        } else if lower.contains("automotive") {
+            Some(Self::Automotive)
+        } else if lower.contains("wearos") || lower.starts_with("wear_") || lower.ends_with("_wear")
+        {
+            Some(Self::Wear)
+        } else if lower == "tv" || lower.starts_with("tv_") || lower.ends_with("_tv") {
+            Some(Self::Tv)
+        } else if lower == "xr"
+            || lower.starts_with("xr_")
+            || lower.contains("_xr")
+            || lower.contains("glasses")
+        {
+            Some(Self::Xr)
+        } else if lower.contains("phone") {
+            Some(Self::Phone)
+        } else {
+            None
+        }
+    }
+
+    /// Classifies a full `avdmanager` device definition from its `id`, `Name`, and optional `Tag`.
+    pub fn classify_catalog_entry(
+        id: &str,
+        display_name: Option<&str>,
+        tag: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(tag) = tag.map(str::trim).filter(|tag| !tag.is_empty()) {
+            return Self::from_tag(tag);
+        }
+        if let Some(by_id) = Self::from_profile_id(id) {
+            return Some(by_id);
+        }
+        let name_lower = display_name.unwrap_or_default().trim().to_ascii_lowercase();
+        if name_lower.contains("fold") || name_lower.contains("rollable") {
+            Some(Self::Foldable)
+        } else if name_lower.contains("tablet") || name_lower.contains("freeform") {
+            Some(Self::Tablet)
+        } else if name_lower.contains("automotive") {
+            Some(Self::Automotive)
+        } else if name_lower.contains("wear os") {
+            Some(Self::Wear)
+        } else if name_lower.contains("desktop") {
+            Some(Self::Desktop)
+        } else if name_lower.contains("television")
+            || name_lower.contains("android tv")
+            || name_lower.contains("google tv")
+        {
+            Some(Self::Tv)
+        } else if name_lower.contains("glasses") || name_lower.contains("headset") {
+            Some(Self::Xr)
+        } else {
+            Some(Self::Phone)
+        }
+    }
 }
 
 /// A device profile offered by an Android tool.
@@ -27,6 +220,34 @@ pub struct Profile {
     pub id: ProfileId,
     /// User-facing profile name, when supplied by the tool.
     pub display_name: Field<String>,
+    /// Device manufacturer (`OEM`), when supplied by the tool.
+    pub oem: Field<String>,
+    /// System-image tag constraint (`Tag`), when applicable and supplied by the tool.
+    pub tag: Field<String>,
+    /// Physical form factor of the profile.
+    pub form_factor: Field<FormFactor>,
+}
+
+impl Profile {
+    /// Returns whether this profile matches `expected` form factor.
+    pub fn has_form_factor(&self, expected: FormFactor) -> bool {
+        self.form_factor.as_value() == Some(&expected)
+    }
+}
+
+/// Captured emulator process log locations and bounded trailing output for an AVD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmulatorLogs {
+    /// Target AVD identifier.
+    pub id: AvdId,
+    /// Path to the captured standard output log file, when present on disk.
+    pub stdout_path: Field<PathBuf>,
+    /// Path to the captured standard error log file, when present on disk.
+    pub stderr_path: Field<PathBuf>,
+    /// Bounded trailing lines from standard output, when present on disk.
+    pub stdout_tail: Field<String>,
+    /// Bounded trailing lines from standard error, when present on disk.
+    pub stderr_tail: Field<String>,
 }
 
 /// A discovered running emulator process.

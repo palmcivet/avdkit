@@ -24,16 +24,17 @@ pub use executor::CustomStepRunner;
 pub use model::{
     environment_prefix, test_avd_prefix, AccelerationBackend, AccelerationStatus,
     AndroidCliMetrics, AvdId, BootStatus, Capability, CapabilityId, CapabilityMatrix,
-    CapabilityState, Compensation, CompensationResult, CpuArchitecture, CreateDeviceDraft,
-    DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft, EditDeviceDraft,
-    EnvironmentDiagnostic, EnvironmentDiagnosticCode, EnvironmentReport, EnvironmentSnapshot,
-    EnvironmentValue, Error, ErrorCode, Event, Field, GpuMode, HardwareConfig, Host,
-    ImplementationId, IncompletePlan, KitConfig, LicenseAcceptance, LogStream, ModelError,
-    MoveDeviceDraft, OperationResult, Package, PackageFilter, PackageId, PackageKind, Plan,
-    PlanIntent, PlanKind, PlanStep, PlanStepKind, Platform, PlatformPaths, Policy, Profile,
-    ProfileId, Reason, ReasonCode, Remedy, RemedyKind, Revision, RunningInstance,
-    ScreenOrientation, Serial, Snapshot, SnapshotId, StartOptions, Timeouts, ToolPreference,
-    ToolSource, ToolState, ToolStatus, ValueSource, KNOWN_IMPLEMENTATIONS, PRODUCT_NAME,
+    CapabilityState, Compensation, CompensationResult, CorruptedDevice, CorruptedDeviceCode,
+    CpuArchitecture, CreateDeviceDraft, DefaultBootMode, Device, Diagnostic, DuplicateDeviceDraft,
+    EditDeviceDraft, EmulatorLogs, EnvironmentDiagnostic, EnvironmentDiagnosticCode,
+    EnvironmentReport, EnvironmentSnapshot, EnvironmentValue, Error, ErrorCode, Event, Field,
+    FormFactor, GpuMode, HardwareConfig, Host, ImplementationId, IncompletePlan, KitConfig,
+    LicenseAcceptance, LogStream, ModelError, MoveDeviceDraft, OperationResult, Package,
+    PackageFilter, PackageId, PackageKind, Plan, PlanIntent, PlanKind, PlanStep, PlanStepKind,
+    Platform, PlatformPaths, Policy, Profile, ProfileId, Reason, ReasonCode, Remedy, RemedyKind,
+    Revision, RunningInstance, ScreenOrientation, Serial, Snapshot, SnapshotId, StartOptions,
+    Timeouts, ToolPreference, ToolSource, ToolState, ToolStatus, ValueSource,
+    KNOWN_IMPLEMENTATIONS, PRODUCT_NAME,
 };
 pub use operation::Operation;
 use routing::{Implementation, Router};
@@ -242,6 +243,17 @@ impl Kit {
         .map_err(blocking_task_error)?
     }
 
+    /// Scans the AVD root for isolated corrupted AVD index entries.
+    pub async fn list_corrupted_devices(&self) -> Result<Vec<CorruptedDevice>, Error> {
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesList)?;
+        debug_assert_eq!(implementation, Implementation::AvdFiles);
+        tokio::task::spawn_blocking(move || {
+            avdfs::AvdStore::new(snapshot.paths.avd_root, snapshot.paths.user_root).list_corrupted()
+        })
+        .await
+        .map_err(blocking_task_error)?
+    }
+
     /// Reads one AVD's metadata files on the async runtime's blocking pool.
     pub async fn get_device(&self, id: &AvdId) -> Result<Device, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::DevicesGet)?;
@@ -249,7 +261,7 @@ impl Kit {
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
             avdfs::AvdStore::new(snapshot.paths.avd_root, snapshot.paths.user_root)
-                .get(&id)
+                .get_with_size(&id)
                 .map(device_from_metadata)
         })
         .await
@@ -534,6 +546,17 @@ impl Kit {
         })
     }
 
+    /// Reads captured emulator stdout/stderr file locations and trailing lines for an AVD.
+    pub async fn emulator_logs(
+        &self,
+        id: &AvdId,
+        tail_lines: Option<u32>,
+    ) -> Result<EmulatorLogs, Error> {
+        let (snapshot, implementation) = self.snapshot_for(CapabilityId::RuntimeLogs)?;
+        debug_assert_eq!(implementation, Implementation::AvdFiles);
+        runtime::emulator_logs(&snapshot, id, tail_lines).await
+    }
+
     /// Lists saved snapshots for an AVD.
     pub async fn list_snapshots(&self, id: &AvdId) -> Result<Vec<Snapshot>, Error> {
         let (snapshot, implementation) = self.snapshot_for(CapabilityId::SnapshotsList)?;
@@ -779,9 +802,16 @@ fn probe_environment_sync(
 
 fn profiles_from_ids(ids: Vec<ProfileId>) -> Vec<Profile> {
     ids.into_iter()
-        .map(|id| Profile {
-            id,
-            display_name: Field::Unavailable,
+        .map(|id| {
+            let form_factor =
+                FormFactor::from_profile_id(id.as_str()).map_or(Field::Unavailable, Field::present);
+            Profile {
+                id,
+                display_name: Field::Unavailable,
+                oem: Field::Unavailable,
+                tag: Field::Unavailable,
+                form_factor,
+            }
         })
         .collect()
 }
@@ -789,12 +819,21 @@ fn profiles_from_ids(ids: Vec<ProfileId>) -> Vec<Profile> {
 fn device_from_metadata(metadata: avdfs::AvdMetadata) -> Device {
     Device {
         id: metadata.id,
+        ini_path: metadata.ini_path,
+        avd_path: metadata.directory,
         display_name: metadata
             .display_name
             .map_or(Field::Unavailable, Field::present),
         profile: metadata.profile.map_or(Field::Unavailable, Field::present),
         image: metadata.image.map_or(Field::Unavailable, Field::present),
         target: metadata.target.map_or(Field::Unavailable, Field::present),
+        hardware: metadata.hardware,
+        default_boot: metadata
+            .default_boot
+            .map_or(Field::Unavailable, Field::present),
+        size_bytes: metadata
+            .size_bytes
+            .map_or(Field::Unavailable, Field::present),
     }
 }
 
@@ -901,18 +940,27 @@ mod tests {
         let profiles = profiles_from_ids(vec![ProfileId::new("medium_phone").unwrap()]);
         assert_eq!(profiles[0].id.as_str(), "medium_phone");
         assert!(profiles[0].display_name.as_value().is_none());
+        assert!(profiles[0].oem.as_value().is_none());
+        assert!(profiles[0].tag.as_value().is_none());
+        assert_eq!(profiles[0].form_factor.as_value(), Some(&FormFactor::Phone));
     }
 
     #[test]
     fn avd_metadata_maps_missing_values_to_unavailable_fields() {
         let device = device_from_metadata(avdfs::AvdMetadata {
             id: AvdId::new("phone").unwrap(),
+            ini_path: "/unused.ini".into(),
             directory: "/unused".into(),
             display_name: Some("Phone".into()),
             profile: None,
             image: None,
             target: Some("android-36".into()),
+            hardware: HardwareConfig::default(),
+            default_boot: None,
+            size_bytes: None,
         });
+        assert_eq!(device.ini_path, std::path::PathBuf::from("/unused.ini"));
+        assert_eq!(device.avd_path, std::path::PathBuf::from("/unused"));
         assert_eq!(
             device.display_name.as_value().map(String::as_str),
             Some("Phone")
@@ -923,6 +971,9 @@ mod tests {
             device.target.as_value().map(String::as_str),
             Some("android-36")
         );
+        assert!(device.hardware.is_default());
+        assert!(device.default_boot.as_value().is_none());
+        assert!(device.size_bytes.as_value().is_none());
     }
 
     #[tokio::test]

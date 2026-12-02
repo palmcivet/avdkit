@@ -443,11 +443,21 @@ async fn execute_delete_with_backend(
     let _process_lock = ProcessWriteLock::acquire(&snapshot.paths.avd_root, &[id.to_string()])?;
     check_cancelled(&cancellation)?;
     let use_avdmanager = select_avd_tool(&snapshot, &options, CapabilityId::DevicesDelete)?;
-    let existing_directory = blocking({
+    let (existing_directory, is_corrupted) = blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
         let id = id.clone();
-        move || Ok::<_, Error>(avdfs::AvdStore::new(root, user_root).get(&id)?.directory)
+        let allow_file_cleanup = options.policy.file_operations;
+        move || {
+            let store = avdfs::AvdStore::new(&root, &user_root);
+            match store.inspect(&id, false)? {
+                Ok(metadata) => Ok::<_, Error>((Some(metadata.directory), false)),
+                Err(corrupted) if allow_file_cleanup => {
+                    Ok((corrupted.avd_path.as_value().cloned(), true))
+                }
+                Err(corrupted) => Err(Error::new(ErrorCode::PreconditionFailed, corrupted.message)),
+            }
+        }
     })
     .await?;
     ensure_not_running(
@@ -501,29 +511,43 @@ async fn execute_delete_with_backend(
         .await
         .map_err(|error| failed(error, "delete"))?;
     emit_output(&events, &output);
-    if use_avdmanager {
+    let tool_result = if use_avdmanager {
         drivers::avdmanager::require_success(&output, "avdmanager failed to delete the AVD")
-            .map_err(|error| failed(error, "delete"))?;
     } else {
         drivers::android::require_success(&output, "Android CLI failed to delete the AVD")
-            .map_err(|error| failed(error, "delete"))?;
-    }
+    };
+    let cleanup_corrupted_artifacts = match tool_result {
+        Ok(()) => is_corrupted && options.policy.file_operations,
+        Err(error)
+            if is_corrupted
+                && options.policy.file_operations
+                && error.code != ErrorCode::Cancelled =>
+        {
+            true
+        }
+        Err(error) => return Err(failed(error, "delete")),
+    };
 
     let remains = blocking({
         let root = snapshot.paths.avd_root.clone();
         let user_root = snapshot.paths.user_root.clone();
+        let data_root = snapshot.paths.data_root.clone();
         let id = id.clone();
         let existing_directory = existing_directory.clone();
         move || {
-            let standard_directory = root.join(format!("{id}.avd"));
-            if existing_directory != standard_directory && existing_directory.exists() {
-                fs::remove_dir_all(&existing_directory).map_err(|error| {
-                    io_error("remove relocated AVD directory", &existing_directory, error)
-                })?;
+            if cleanup_corrupted_artifacts {
+                avdfs::remove_created_artifacts(&root, &id)?;
             }
+            if let Some(existing_directory) = &existing_directory {
+                let standard_directory = root.join(format!("{id}.avd"));
+                if existing_directory != &standard_directory && existing_directory.exists() {
+                    avdfs::remove_path_if_present(existing_directory)?;
+                }
+            }
+            crate::runtime::remove_device_logs(&data_root, &id)?;
             Ok::<bool, Error>(
                 avdfs::AvdStore::new(root, user_root).contains_paths(&id)?
-                    || existing_directory.exists(),
+                    || existing_directory.is_some_and(|dir| dir.exists()),
             )
         }
     })
@@ -3340,6 +3364,78 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(preflight_err.code, ErrorCode::CapabilityUnavailable);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_device_cleans_up_corrupted_index_when_file_operations_allowed() {
+        struct RejectingDeleteBackend;
+
+        impl Backend for RejectingDeleteBackend {
+            no_process_control!();
+
+            fn execute<'a>(
+                &'a self,
+                invocation: drivers::Invocation,
+                cancellation: &'a CancellationToken,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, Result<process::Output, Error>> {
+                Box::pin(async move {
+                    check_cancelled(cancellation)?;
+                    match invocation.tool {
+                        drivers::Tool::Adb => Ok(process::Output {
+                            status: Some(0),
+                            stdout: "List of devices attached\n\n".into(),
+                            stderr: String::new(),
+                        }),
+                        _ => Ok(process::Output {
+                            status: Some(0),
+                            stdout: String::new(),
+                            stderr: "Device broken doesn't exist\n".into(),
+                        }),
+                    }
+                })
+            }
+        }
+
+        let root = temp_root("delete-corrupt");
+        let draft = draft("delete_corrupt");
+        let snapshot = snapshot(&root, &draft.image);
+        fs::create_dir_all(&snapshot.paths.avd_root).unwrap();
+        let corrupt_ini = snapshot.paths.avd_root.join(format!("{}.ini", draft.id));
+        let orphan_dir = snapshot.paths.avd_root.join(format!("{}.avd", draft.id));
+        let relocated_dir = root.join("relocated_corrupt.avd");
+        let log_dir = snapshot
+            .paths
+            .data_root
+            .join("logs")
+            .join(draft.id.as_str());
+        fs::create_dir_all(relocated_dir.join("config.ini")).unwrap();
+        fs::write(
+            &corrupt_ini,
+            format!("path={}\ntarget=android-36\n", relocated_dir.display()),
+        )
+        .unwrap();
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join("stdout.log"), "old log\n").unwrap();
+
+        let result = execute_delete_with_backend(
+            draft.id.clone(),
+            snapshot,
+            ExecutionOptions::default(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(RejectingDeleteBackend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, OperationResult::DeviceDeleted { id: draft.id });
+        assert!(!corrupt_ini.exists());
+        assert!(!orphan_dir.exists());
+        assert!(!relocated_dir.exists());
+        assert!(!log_dir.exists());
 
         fs::remove_dir_all(root).unwrap();
     }

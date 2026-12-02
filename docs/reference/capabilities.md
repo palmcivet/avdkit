@@ -14,6 +14,10 @@
 | `acceleration_unavailable` | 宿主机硬件虚拟化加速（macOS `HVF` 或 Linux `/dev/kvm`）不可用或无读写权限 |
 | `platform_not_supported` | 当前主机平台没有实现 |
 | `capability_unavailable` | 依赖的更底层能力、SDK 包或策略权限不可用 |
+| `stale_lock` | AVD 目录中残留的 `.lock` 文件阻止了模拟器启动 |
+| `gpu_initialization_failed` | 模拟器 GPU 或显示后端初始化失败 |
+| `invalid_arguments` | 模拟器拒绝了无效的命令行或配置参数 |
+| `insufficient_disk_space` | 宿主机文件系统剩余空间不足 |
 
 每个 `Reason` 包含 `remedies: Vec<Remedy>`。`Remedy` 通过 `kind`（`RemedyKind`）区分补救方式：
 
@@ -31,7 +35,9 @@
 | Linux `/dev/kvm` 无读写权限 | `acceleration_unavailable` | `manual` | `None` | `sudo usermod -aG kvm "$(id -un)"` |
 | Linux `/dev/kvm` 缺失或 macOS `HVF` 不可用 | `acceleration_unavailable` | `manual` | `None` | `None`（提示开启宿主机虚拟化或容器透传 `--device /dev/kvm`） |
 | 仅存在已废弃的 `tools/bin` | `tool_not_ready` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install cmdline-tools/latest` |
-| 创建设备缺少目标系统镜像 | `capability_unavailable` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install system-images/...` |
+| 创建或启动设备缺少目标系统镜像 | `capability_unavailable` | `library_operation` | `packages_install` | `android --sdk=<SDK> sdk install system-images/...` |
+| 模拟器因残留锁冲突启动失败 | `stale_lock` | `manual` | `None` | `find <AVD_DIR> -name '*.lock' -delete` |
+| 模拟器因 GPU 初始化失败退出或卡死 | `gpu_initialization_failed` | `library_operation` / `manual` | `devices_plan_edit` / `None` | `<emulator> -avd <ID> -gpu swiftshader_indirect` |
 | SDK 许可未接受（`license_acceptance = never`） | `tool_not_ready` | `manual` | `None` | `mkdir -p <SDK>/licenses && printf '%s\n' <HASH> >> <SDK>/licenses/android-sdk-license` |
 | Android CLI 下使用独立 `ANDROID_AVD_HOME` | `not_implemented` | `manual` | `None` | `export ANDROID_AVD_HOME=<USER_ROOT>/avd` |
 | `explicit_install` 或 `file_operations` 被策略关闭 | `capability_unavailable` | `manual` | `None` | `None`（提示在 `KitConfig` 中启用对应策略） |
@@ -81,6 +87,7 @@
 | `runtime_start_custom` | 自定义选项（`cold`、`no_snapshot_save`、`snapshot`、`wipe_data`、`headless`、`multi_instance`）启动 emulator（要求硬件加速就绪、`emulator` 与 `adb`），实现名 `emulator_binary` |
 | `runtime_stop` | 停止单个 AVD 的运行实例，默认优先 `adb_emu_kill`，备选 `android_cli`（可由 `tool_preference` 调整） |
 | `runtime_stop_all` | 停止全部运行实例，默认优先 `adb_emu_kill`，备选 `android_cli`（可由 `tool_preference` 调整） |
+| `runtime_logs` | 读取捕获的模拟器进程日志文件位置与有界尾部输出，实现名 `avd_files` |
 | `snapshots_list` | 扫描 AVD `snapshots/` 目录并统计体积，实现名 `avd_files` |
 | `snapshots_save` | 对已开机就绪的单实例保存命名快照，实现名 `adb_emu_snapshot` |
 | `snapshots_load` | 对已连接 `adb` 的单实例加载命名快照，实现名 `adb_emu_snapshot` |

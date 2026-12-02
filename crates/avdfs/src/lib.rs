@@ -10,8 +10,8 @@ use std::{
 };
 
 use model::{
-    AvdId, DefaultBootMode, Error, ErrorCode, Field, HardwareConfig, PackageId, PackageKind,
-    ProfileId, Snapshot, SnapshotId,
+    AvdId, CorruptedDevice, CorruptedDeviceCode, DefaultBootMode, Error, ErrorCode, Field, GpuMode,
+    HardwareConfig, PackageId, PackageKind, ProfileId, ScreenOrientation, Snapshot, SnapshotId,
 };
 
 pub const DEFAULT_BOOT_SNAPSHOT: &str = "default_boot";
@@ -100,11 +100,15 @@ impl IniDocument {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvdMetadata {
     pub id: AvdId,
+    pub ini_path: PathBuf,
     pub directory: PathBuf,
     pub display_name: Option<String>,
     pub profile: Option<ProfileId>,
     pub image: Option<PackageId>,
     pub target: Option<String>,
+    pub hardware: HardwareConfig,
+    pub default_boot: Option<DefaultBootMode>,
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,9 +126,22 @@ impl AvdStore {
     }
 
     pub fn list(&self) -> Result<Vec<AvdMetadata>, Error> {
+        Ok(self.scan_internal(true)?.0)
+    }
+
+    pub fn list_corrupted(&self) -> Result<Vec<CorruptedDevice>, Error> {
+        Ok(self.scan_internal(false)?.1)
+    }
+
+    fn scan_internal(
+        &self,
+        include_size: bool,
+    ) -> Result<(Vec<AvdMetadata>, Vec<CorruptedDevice>), Error> {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), Vec::new()))
+            }
             Err(error) => return Err(io_error("read AVD directory", &self.root, error)),
         };
         let mut indexes = entries
@@ -138,6 +155,7 @@ impl AvdStore {
         indexes.sort();
 
         let mut devices = Vec::new();
+        let mut corrupted = Vec::new();
         for index in indexes {
             let Some(stem) = index.file_stem().and_then(|value| value.to_str()) else {
                 continue;
@@ -145,31 +163,48 @@ impl AvdStore {
             let Ok(id) = AvdId::new(stem) else {
                 continue;
             };
-            devices.push(self.read_index(id, &index)?);
+            match self.inspect_index(id, &index, include_size)? {
+                Ok(metadata) => devices.push(metadata),
+                Err(entry) => corrupted.push(entry),
+            }
         }
         devices.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
-        Ok(devices)
+        corrupted.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+        Ok((devices, corrupted))
     }
 
     pub fn get(&self, id: &AvdId) -> Result<AvdMetadata, Error> {
+        match self.inspect(id, false)? {
+            Ok(metadata) => Ok(metadata),
+            Err(corrupted) => Err(Error::new(ErrorCode::PreconditionFailed, corrupted.message)),
+        }
+    }
+
+    pub fn get_with_size(&self, id: &AvdId) -> Result<AvdMetadata, Error> {
+        match self.inspect(id, true)? {
+            Ok(metadata) => Ok(metadata),
+            Err(corrupted) => Err(Error::new(ErrorCode::PreconditionFailed, corrupted.message)),
+        }
+    }
+
+    pub fn inspect(
+        &self,
+        id: &AvdId,
+        include_size: bool,
+    ) -> Result<Result<AvdMetadata, CorruptedDevice>, Error> {
         let index = self.root.join(format!("{id}.ini"));
         match fs::metadata(&index) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => {
-                return Err(Error::new(
-                    ErrorCode::PreconditionFailed,
-                    format!("AVD index {} is not a file", index.display()),
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::new(
-                    ErrorCode::DeviceNotFound,
-                    format!("Android virtual device {id} was not found"),
-                ));
-            }
-            Err(error) => return Err(io_error("inspect AVD index", &index, error)),
+            Ok(_) => self.inspect_index(id.clone(), &index, include_size),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Error::new(
+                ErrorCode::DeviceNotFound,
+                format!("Android virtual device {id} was not found"),
+            )),
+            Err(error) => Err(io_error("inspect AVD index", &index, error)),
         }
-        self.read_index(id.clone(), &index)
+    }
+
+    pub fn has_index(&self, id: &AvdId) -> Result<bool, Error> {
+        path_exists(&self.root.join(format!("{id}.ini")))
     }
 
     pub fn contains_paths(&self, id: &AvdId) -> Result<bool, Error> {
@@ -272,54 +307,157 @@ impl AvdStore {
         invalidate_quick_boot_dir(&metadata.directory)
     }
 
-    fn read_index(&self, id: AvdId, index_path: &Path) -> Result<AvdMetadata, Error> {
-        let index = read_ini(index_path, "read AVD index")?;
-        let directory = index
-            .get("path")
-            .map(PathBuf::from)
-            .or_else(|| {
-                index
-                    .get("path.rel")
-                    .map(|relative| self.user_root.join(relative))
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::PreconditionFailed,
-                    format!("AVD index {} has no path", index_path.display()),
-                )
-            })?;
+    fn inspect_index(
+        &self,
+        id: AvdId,
+        index_path: &Path,
+        include_size: bool,
+    ) -> Result<Result<AvdMetadata, CorruptedDevice>, Error> {
+        let ini_path = index_path.to_path_buf();
+        match fs::metadata(index_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Ok(Err(CorruptedDevice {
+                    id,
+                    ini_path,
+                    avd_path: Field::Unavailable,
+                    code: CorruptedDeviceCode::InvalidIndex,
+                    message: format!("AVD index {} is not a regular file", index_path.display()),
+                }));
+            }
+            Err(error) => return Err(io_error("inspect AVD index", index_path, error)),
+        }
+
+        let index = match fs::read_to_string(index_path) {
+            Ok(contents) => IniDocument::parse(&contents),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Ok(Err(CorruptedDevice {
+                    id,
+                    ini_path,
+                    avd_path: Field::Unavailable,
+                    code: CorruptedDeviceCode::InvalidIndex,
+                    message: format!("cannot read AVD index {}: {error}", index_path.display()),
+                }));
+            }
+            Err(error) => return Err(io_error("read AVD index", index_path, error)),
+        };
+
+        let Some(directory) = self.resolve_directory(&index) else {
+            return Ok(Err(CorruptedDevice {
+                id,
+                ini_path,
+                avd_path: Field::Unavailable,
+                code: CorruptedDeviceCode::MissingPath,
+                message: format!("AVD index {} has no path", index_path.display()),
+            }));
+        };
+
+        match fs::metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Ok(Err(CorruptedDevice {
+                    id,
+                    ini_path,
+                    avd_path: Field::present(directory.clone()),
+                    code: CorruptedDeviceCode::MissingDirectory,
+                    message: format!("AVD path {} is not a directory", directory.display()),
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Err(CorruptedDevice {
+                    id,
+                    ini_path,
+                    avd_path: Field::present(directory.clone()),
+                    code: CorruptedDeviceCode::MissingDirectory,
+                    message: format!("AVD directory {} does not exist", directory.display()),
+                }));
+            }
+            Err(error) => return Err(io_error("inspect AVD directory", &directory, error)),
+        }
 
         let config_path = directory.join("config.ini");
-        let config = match fs::read_to_string(&config_path) {
-            Ok(contents) => Some(IniDocument::parse(&contents)),
+        let config = match fs::metadata(&config_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_error("read AVD config", &config_path, error)),
+            Ok(metadata) if !metadata.is_file() => {
+                return Ok(Err(CorruptedDevice {
+                    id,
+                    ini_path,
+                    avd_path: Field::present(directory),
+                    code: CorruptedDeviceCode::UnreadableConfig,
+                    message: format!("AVD config {} is not a regular file", config_path.display()),
+                }));
+            }
+            Ok(_) => match fs::read_to_string(&config_path) {
+                Ok(contents) => Some(IniDocument::parse(&contents)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Ok(Err(CorruptedDevice {
+                        id,
+                        ini_path,
+                        avd_path: Field::present(directory),
+                        code: CorruptedDeviceCode::UnreadableConfig,
+                        message: format!(
+                            "cannot read AVD config {}: {error}",
+                            config_path.display()
+                        ),
+                    }));
+                }
+                Err(error) => return Err(io_error("read AVD config", &config_path, error)),
+            },
+            Err(error) => return Err(io_error("inspect AVD config", &config_path, error)),
         };
-        let display_name = config
-            .as_ref()
-            .and_then(|document| nonempty(document.get("avd.ini.displayname")));
-        let profile = config
-            .as_ref()
-            .and_then(|document| nonempty(document.get("hw.device.name")))
-            .and_then(|value| ProfileId::new(value).ok());
-        let image = config
-            .as_ref()
-            .and_then(|document| document.get("image.sysdir.1"))
-            .and_then(parse_system_image);
-        let target = nonempty(index.get("target")).or_else(|| {
-            config
-                .as_ref()
-                .and_then(|document| nonempty(document.get("target")))
-        });
 
-        Ok(AvdMetadata {
+        Ok(Ok(build_metadata(
             id,
+            ini_path,
             directory,
-            display_name,
-            profile,
-            image,
-            target,
+            &index,
+            config.as_ref(),
+            include_size,
+        )))
+    }
+
+    fn resolve_directory(&self, index: &IniDocument) -> Option<PathBuf> {
+        nonempty(index.get("path")).map(PathBuf::from).or_else(|| {
+            nonempty(index.get("path.rel")).map(|relative| self.user_root.join(relative))
         })
+    }
+}
+
+fn build_metadata(
+    id: AvdId,
+    ini_path: PathBuf,
+    directory: PathBuf,
+    index: &IniDocument,
+    config: Option<&IniDocument>,
+    include_size: bool,
+) -> AvdMetadata {
+    let display_name = config.and_then(|document| nonempty(document.get("avd.ini.displayname")));
+    let profile = config
+        .and_then(|document| nonempty(document.get("hw.device.name")))
+        .and_then(|value| ProfileId::new(value).ok());
+    let image = config
+        .and_then(|document| document.get("image.sysdir.1"))
+        .and_then(parse_system_image);
+    let target = nonempty(index.get("target"))
+        .or_else(|| config.and_then(|document| nonempty(document.get("target"))));
+    let hardware = config.map_or_else(HardwareConfig::default, parse_hardware);
+    let default_boot = config.and_then(parse_default_boot);
+    let size_bytes = include_size
+        .then(|| directory_size(&directory).ok().flatten())
+        .flatten();
+
+    AvdMetadata {
+        id,
+        ini_path,
+        directory,
+        display_name,
+        profile,
+        image,
+        target,
+        hardware,
+        default_boot,
+        size_bytes,
     }
 }
 
@@ -532,46 +670,71 @@ const RUNTIME_STATE_ENTRIES: &[&str] = &[
 ];
 
 pub fn apply_hardware(config: &mut IniDocument, hardware: &HardwareConfig) {
+    let existing = parse_hardware(config);
     if let Some(ram_mib) = hardware.ram_mib {
-        config.set("hw.ramSize", &ram_mib.to_string());
+        if existing.ram_mib != Some(ram_mib) {
+            config.set("hw.ramSize", &ram_mib.to_string());
+        }
     }
     if let Some(cpu_count) = hardware.cpu_count {
-        config.set("hw.cpu.ncore", &cpu_count.to_string());
+        if existing.cpu_count != Some(cpu_count) {
+            config.set("hw.cpu.ncore", &cpu_count.to_string());
+        }
     }
     if let Some(width) = hardware.screen_width {
-        config.set("hw.lcd.width", &width.to_string());
+        if existing.screen_width != Some(width) {
+            config.set("hw.lcd.width", &width.to_string());
+        }
     }
     if let Some(height) = hardware.screen_height {
-        config.set("hw.lcd.height", &height.to_string());
+        if existing.screen_height != Some(height) {
+            config.set("hw.lcd.height", &height.to_string());
+        }
     }
     if let Some(density) = hardware.screen_density {
-        config.set("hw.lcd.density", &density.to_string());
+        if existing.screen_density != Some(density) {
+            config.set("hw.lcd.density", &density.to_string());
+        }
     }
     if let Some(orientation) = hardware.orientation {
-        config.set("hw.initialOrientation", orientation.as_ini_str());
+        if existing.orientation != Some(orientation) {
+            config.set("hw.initialOrientation", orientation.as_ini_str());
+        }
     }
     if let Some(storage_mib) = hardware.storage_mib {
-        config.set("disk.dataPartition.size", &format!("{storage_mib}M"));
+        if existing.storage_mib != Some(storage_mib) {
+            config.set("disk.dataPartition.size", &format!("{storage_mib}M"));
+        }
     }
     if let Some(sdcard_mib) = hardware.sdcard_mib {
         if sdcard_mib == 0 {
             config.set("hw.sdCard", "no");
             config.remove("sdcard.size");
-        } else {
+        } else if existing.sdcard_mib != Some(sdcard_mib)
+            || parse_ini_bool(config.get("hw.sdCard")) != Some(true)
+        {
             config.set("hw.sdCard", "yes");
             config.set("sdcard.size", &format!("{sdcard_mib}M"));
         }
     }
     if let Some(vm_heap_mib) = hardware.vm_heap_mib {
-        config.set("vm.heapSize", &vm_heap_mib.to_string());
+        if existing.vm_heap_mib != Some(vm_heap_mib) {
+            config.set("vm.heapSize", &vm_heap_mib.to_string());
+        }
     }
     if let Some(gpu_mode) = hardware.gpu_mode {
         let (enabled, mode) = gpu_mode.ini_values();
-        config.set("hw.gpu.enabled", enabled);
-        config.set("hw.gpu.mode", mode);
+        if existing.gpu_mode != Some(gpu_mode)
+            || parse_ini_bool(config.get("hw.gpu.enabled")).is_none()
+        {
+            config.set("hw.gpu.enabled", enabled);
+            config.set("hw.gpu.mode", mode);
+        }
     }
     if let Some(device_frame) = hardware.device_frame {
-        config.set("showDeviceFrame", if device_frame { "yes" } else { "no" });
+        if existing.device_frame != Some(device_frame) {
+            config.set("showDeviceFrame", if device_frame { "yes" } else { "no" });
+        }
     }
 }
 
@@ -580,6 +743,113 @@ pub fn apply_default_boot(config: &mut IniDocument, mode: DefaultBootMode) {
     config.set("fastboot.forceColdBoot", cold);
     config.set("fastboot.forceFastBoot", fast);
     config.set("fastboot.forceChosenSnapshotBoot", chosen);
+}
+
+pub fn parse_hardware(config: &IniDocument) -> HardwareConfig {
+    let orientation = match config
+        .get("hw.initialOrientation")
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("portrait") => Some(ScreenOrientation::Portrait),
+        Some("landscape") => Some(ScreenOrientation::Landscape),
+        _ => None,
+    };
+
+    let sdcard_mib = match parse_ini_bool(config.get("hw.sdCard")) {
+        Some(false) => Some(0),
+        _ => parse_size_mib(config.get("sdcard.size"), true),
+    };
+
+    let gpu_mode = match parse_ini_bool(config.get("hw.gpu.enabled")) {
+        Some(false) => Some(GpuMode::Off),
+        _ => match config
+            .get("hw.gpu.mode")
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("auto") => Some(GpuMode::Auto),
+            Some("host") => Some(GpuMode::Host),
+            Some("swiftshader_indirect" | "swiftshader" | "mesa" | "guest") => {
+                Some(GpuMode::Software)
+            }
+            Some("off") => Some(GpuMode::Off),
+            _ => None,
+        },
+    };
+
+    HardwareConfig {
+        ram_mib: parse_size_mib(config.get("hw.ramSize"), false),
+        cpu_count: parse_positive_u32(config.get("hw.cpu.ncore")),
+        screen_width: parse_positive_u32(config.get("hw.lcd.width")),
+        screen_height: parse_positive_u32(config.get("hw.lcd.height")),
+        screen_density: parse_positive_u32(config.get("hw.lcd.density")),
+        orientation,
+        storage_mib: parse_size_mib(config.get("disk.dataPartition.size"), true),
+        sdcard_mib,
+        vm_heap_mib: parse_size_mib(config.get("vm.heapSize"), false),
+        gpu_mode,
+        device_frame: parse_ini_bool(config.get("showDeviceFrame")),
+    }
+}
+
+pub fn parse_default_boot(config: &IniDocument) -> Option<DefaultBootMode> {
+    if parse_ini_bool(config.get("fastboot.forceChosenSnapshotBoot")) == Some(true) {
+        return None;
+    }
+    if parse_ini_bool(config.get("fastboot.forceColdBoot")) == Some(true) {
+        return Some(DefaultBootMode::Cold);
+    }
+    let fast_boot = parse_ini_bool(config.get("fastboot.forceFastBoot"));
+    if fast_boot == Some(true)
+        || (fast_boot.is_none()
+            && parse_ini_bool(config.get("fastboot.forceColdBoot")) == Some(false))
+    {
+        return Some(DefaultBootMode::Quick);
+    }
+    None
+}
+
+fn parse_positive_u32(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn parse_ini_bool(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_size_mib(value: Option<&str>, default_unit_bytes: bool) -> Option<u32> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let number = trimmed[..split].parse::<u64>().ok()?;
+    let suffix = trimmed[split..].trim().to_ascii_lowercase();
+    let mib = match suffix.as_str() {
+        "" => {
+            if default_unit_bytes {
+                number / (1024 * 1024)
+            } else {
+                number
+            }
+        }
+        "b" => number / (1024 * 1024),
+        "k" | "kb" | "kib" => number / 1024,
+        "m" | "mb" | "mib" => number,
+        "g" | "gb" | "gib" => number.checked_mul(1024)?,
+        "t" | "tb" | "tib" => number.checked_mul(1024 * 1024)?,
+        _ => return None,
+    };
+    u32::try_from(mib).ok().filter(|&n| n > 0)
 }
 
 #[derive(Debug)]
@@ -638,9 +908,11 @@ impl EditTransaction {
 
     pub fn set_hardware(&mut self, hardware: &HardwareConfig) -> Result<(), Error> {
         let mut config = read_ini(&self.config_path, "read AVD config for hardware edit")?;
+        let before = config.render();
         apply_hardware(&mut config, hardware);
-        atomic_write(&self.config_path, &config.render())?;
-        if !hardware.is_default() {
+        let rendered = config.render();
+        atomic_write(&self.config_path, &rendered)?;
+        if rendered != before {
             self.hardware_changed = true;
         }
         Ok(())
@@ -1249,20 +1521,20 @@ fn directory_size(directory: &Path) -> Result<Option<u64>, Error> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("read snapshot directory", directory, error)),
+        Err(error) => return Err(io_error("read directory", directory, error)),
     };
     let mut total = 0_u64;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error("read snapshot directory entry", directory, error)),
+            Err(error) => return Err(io_error("read directory entry", directory, error)),
         };
         let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error("inspect snapshot entry", &path, error)),
+            Err(error) => return Err(io_error("inspect directory entry", &path, error)),
         };
         if file_type.is_dir() {
             if let Some(nested) = directory_size(&path)? {
@@ -1272,7 +1544,7 @@ fn directory_size(directory: &Path) -> Result<Option<u64>, Error> {
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(io_error("read snapshot file metadata", &path, error)),
+                Err(error) => return Err(io_error("read file metadata", &path, error)),
             };
             total = total.saturating_add(metadata.len());
         }
@@ -1367,7 +1639,7 @@ fn path_exists(path: &Path) -> Result<bool, Error> {
     }
 }
 
-fn remove_path_if_present(path: &Path) -> Result<(), Error> {
+pub fn remove_path_if_present(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             fs::remove_dir_all(path).map_err(|error| io_error("remove AVD directory", path, error))
@@ -1811,6 +2083,146 @@ mod tests {
         assert!(store.list_snapshots(&id).unwrap().is_empty());
         assert!(!dir.join("read-snapshot.txt").exists());
         assert!(!dir.join("snapshot.trace").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_enriched_device_metadata_and_isolates_corrupted_entries() {
+        let root = temp_root();
+        fs::create_dir_all(&root).unwrap();
+
+        let healthy_id = AvdId::new(test_id("healthy")).unwrap();
+        let healthy_dir = root.join(format!("{healthy_id}.avd"));
+        fs::create_dir_all(&healthy_dir).unwrap();
+        fs::write(
+            root.join(format!("{healthy_id}.ini")),
+            format!("path={}\ntarget=android-36\n", healthy_dir.display()),
+        )
+        .unwrap();
+        fs::write(
+            healthy_dir.join("config.ini"),
+            "avd.ini.displayname=Healthy Phone\n\
+             hw.device.name=pixel_9\n\
+             image.sysdir.1=system-images/android-36/google_apis/arm64-v8a/\n\
+             hw.ramSize=4096\n\
+             hw.cpu.ncore=6\n\
+             hw.lcd.width=1080\n\
+             hw.lcd.height=2424\n\
+             hw.lcd.density=420\n\
+             hw.initialOrientation=Portrait\n\
+             disk.dataPartition.size=6442450944\n\
+             sdcard.size=536870912\n\
+             vm.heapSize=512M\n\
+             hw.gpu.enabled=yes\n\
+             hw.gpu.mode=swiftshader_indirect\n\
+             showDeviceFrame=true\n\
+             fastboot.forceColdBoot=no\n\
+             fastboot.forceFastBoot=yes\n\
+             fastboot.forceChosenSnapshotBoot=no\n",
+        )
+        .unwrap();
+        fs::write(healthy_dir.join("userdata-qemu.img"), vec![0_u8; 128]).unwrap();
+
+        // 1. Missing path=
+        let no_path_id = test_id("corrupt_no_path");
+        fs::write(
+            root.join(format!("{no_path_id}.ini")),
+            "target=android-36\n",
+        )
+        .unwrap();
+
+        // 2. Missing .avd directory
+        let no_dir_id = test_id("corrupt_no_dir");
+        let missing_dir = root.join(format!("{no_dir_id}.avd"));
+        fs::write(
+            root.join(format!("{no_dir_id}.ini")),
+            format!("path={}\ntarget=android-36\n", missing_dir.display()),
+        )
+        .unwrap();
+
+        // 3. .ini is a directory rather than a regular file
+        let dir_index_id = test_id("corrupt_dir_index");
+        fs::create_dir_all(root.join(format!("{dir_index_id}.ini"))).unwrap();
+
+        // 4. config.ini is a directory rather than a readable file
+        let bad_cfg_id = test_id("corrupt_bad_config");
+        let bad_cfg_dir = root.join(format!("{bad_cfg_id}.avd"));
+        fs::create_dir_all(bad_cfg_dir.join("config.ini")).unwrap();
+        fs::write(
+            root.join(format!("{bad_cfg_id}.ini")),
+            format!("path={}\n", bad_cfg_dir.display()),
+        )
+        .unwrap();
+
+        let store = AvdStore::new(&root, &root);
+        let devices = store.list().unwrap();
+        assert_eq!(devices.len(), 1);
+        let healthy = &devices[0];
+        assert_eq!(healthy.id, healthy_id);
+        assert_eq!(healthy.ini_path, root.join(format!("{healthy_id}.ini")));
+        assert_eq!(healthy.directory, healthy_dir);
+        assert_eq!(healthy.hardware.ram_mib, Some(4096));
+        assert_eq!(healthy.hardware.cpu_count, Some(6));
+        assert_eq!(healthy.hardware.screen_width, Some(1080));
+        assert_eq!(healthy.hardware.screen_height, Some(2424));
+        assert_eq!(healthy.hardware.screen_density, Some(420));
+        assert_eq!(
+            healthy.hardware.orientation,
+            Some(ScreenOrientation::Portrait)
+        );
+        assert_eq!(healthy.hardware.storage_mib, Some(6144));
+        assert_eq!(healthy.hardware.sdcard_mib, Some(512));
+        assert_eq!(healthy.hardware.vm_heap_mib, Some(512));
+        assert_eq!(healthy.hardware.gpu_mode, Some(GpuMode::Software));
+        assert_eq!(healthy.hardware.device_frame, Some(true));
+        assert_eq!(healthy.default_boot, Some(DefaultBootMode::Quick));
+        assert!(healthy.size_bytes.unwrap() > 128);
+        assert!(store.get(&healthy_id).unwrap().size_bytes.is_none());
+        assert!(
+            store
+                .get_with_size(&healthy_id)
+                .unwrap()
+                .size_bytes
+                .unwrap()
+                > 128
+        );
+
+        let corrupted = store.list_corrupted().unwrap();
+        assert_eq!(corrupted.len(), 4);
+        let by_id = |target: &str| {
+            corrupted
+                .iter()
+                .find(|entry| entry.id.as_str() == target)
+                .unwrap()
+        };
+        assert_eq!(
+            by_id(&bad_cfg_id).code,
+            CorruptedDeviceCode::UnreadableConfig
+        );
+        assert_eq!(by_id(&dir_index_id).code, CorruptedDeviceCode::InvalidIndex);
+        assert_eq!(
+            by_id(&no_dir_id).code,
+            CorruptedDeviceCode::MissingDirectory
+        );
+        assert_eq!(by_id(&no_dir_id).avd_path.as_value(), Some(&missing_dir));
+        assert_eq!(by_id(&no_path_id).code, CorruptedDeviceCode::MissingPath);
+        assert!(by_id(&no_path_id).avd_path.as_value().is_none());
+
+        // All fastboot flags set to `no` does not falsely report Quick boot
+        let all_no = IniDocument::parse(
+            "fastboot.forceColdBoot=no\nfastboot.forceFastBoot=no\nfastboot.forceChosenSnapshotBoot=no\n",
+        );
+        assert_eq!(parse_default_boot(&all_no), None);
+
+        // Re-applying identical parsed hardware preserves existing INI formatting
+        let mut mesa_doc = IniDocument::parse(
+            "disk.dataPartition.size=6442450944\nhw.gpu.enabled=yes\nhw.gpu.mode=mesa\n",
+        );
+        let parsed_hw = parse_hardware(&mesa_doc);
+        apply_hardware(&mut mesa_doc, &parsed_hw);
+        assert_eq!(mesa_doc.get("disk.dataPartition.size"), Some("6442450944"));
+        assert_eq!(mesa_doc.get("hw.gpu.mode"), Some("mesa"));
 
         fs::remove_dir_all(root).unwrap();
     }

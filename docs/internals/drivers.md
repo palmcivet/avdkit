@@ -66,11 +66,11 @@ Android CLI 1.0.x 与 `sdkmanager` 20.0 均已实测在部分错误场景（如 
 
 ### avdmanager
 
-已实现 `list device` 的完整机型定义解析（提取引号内的机型 ID 与 `Name:` 显示名称，支持含空格或括号的机型 ID），以及 `create avd` / `delete avd` 的成功校验和名称冲突、AVD 不存在、系统镜像无效、机型不存在、缺少 `emulator` 包、`hardware-properties.ini` 不可读与 Java 环境未就绪的错误分类。实测行为见 [cmdline-tools](../findings/cmdline-tools.md)。
+已实现 `list device` 的完整机型定义解析（提取引号内的机型 ID、`Name:` 显示名称、`OEM :` 厂商与可选 `Tag :` 标签，支持含空格或括号的机型 ID 并推导 `FormFactor`），以及 `create avd` / `delete avd` 的成功校验和名称冲突、AVD 不存在、系统镜像无效、机型不存在、缺少 `emulator` 包、`hardware-properties.ini` 不可读与 Java 环境未就绪的错误分类。实测行为见 [cmdline-tools](../findings/cmdline-tools.md)。
 
 ### emulator
 
-已实现 `emulator -list-avds` 的名称解析。解析器允许空列表，并过滤可能混入 stdout 的 `INFO`、`WARNING` 和 `ERROR` 日志行。它只返回 AVD ID，不从输出猜测详情。设备列表与详情由 `avdfs` 读取，见[设备](../guide/devices.md)。
+已实现 `emulator -list-avds` 的名称解析与启动失败输出特征分类（识别非法参数、实例锁冲突、磁盘空间不足、系统镜像路径损坏、HVF / KVM 虚拟化加速失败及 GPU / EGL / Vulkan / gfxstream 初始化失败，同时要求子系统名称伴随明确失败谓词以排除正常启动日志）。`-list-avds` 解析器允许空列表，并过滤可能混入 stdout 的 `INFO`、`WARNING` 和 `ERROR` 日志行。设备列表与详情由 `avdfs` 读取，见[设备](../guide/devices.md)。
 
 ### adb
 

@@ -61,6 +61,8 @@ pub enum CapabilityId {
     RuntimeStop,
     /// Stop every emulator managed by the SDK.
     RuntimeStopAll,
+    /// Read captured emulator process logs for an AVD.
+    RuntimeLogs,
     /// List emulator snapshots.
     SnapshotsList,
     /// Save an emulator snapshot.
@@ -97,6 +99,7 @@ impl CapabilityId {
         Self::RuntimeStartCustom,
         Self::RuntimeStop,
         Self::RuntimeStopAll,
+        Self::RuntimeLogs,
         Self::SnapshotsList,
         Self::SnapshotsSave,
         Self::SnapshotsLoad,
@@ -129,6 +132,7 @@ impl CapabilityId {
             Self::RuntimeStartCustom => "runtime_start_custom",
             Self::RuntimeStop => "runtime_stop",
             Self::RuntimeStopAll => "runtime_stop_all",
+            Self::RuntimeLogs => "runtime_logs",
             Self::SnapshotsList => "snapshots_list",
             Self::SnapshotsSave => "snapshots_save",
             Self::SnapshotsLoad => "snapshots_load",
@@ -179,6 +183,14 @@ pub enum ReasonCode {
     CapabilityUnavailable,
     /// Host hardware virtualization acceleration is unavailable or inaccessible.
     AccelerationUnavailable,
+    /// Residual lock files in the AVD directory prevented startup.
+    StaleLock,
+    /// Emulator GPU or display backend initialization failed.
+    GpuInitializationFailed,
+    /// Emulator rejected invalid command-line or configuration arguments.
+    InvalidArguments,
+    /// Host filesystem does not have enough free disk space.
+    InsufficientDiskSpace,
 }
 
 impl ReasonCode {
@@ -191,6 +203,10 @@ impl ReasonCode {
             Self::PlatformNotSupported => "platform_not_supported",
             Self::CapabilityUnavailable => "capability_unavailable",
             Self::AccelerationUnavailable => "acceleration_unavailable",
+            Self::StaleLock => "stale_lock",
+            Self::GpuInitializationFailed => "gpu_initialization_failed",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::InsufficientDiskSpace => "insufficient_disk_space",
         }
     }
 }

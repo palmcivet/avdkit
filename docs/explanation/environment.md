@@ -57,7 +57,7 @@ Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当
 
 当 `install`、`remove`、`update` 或启用 `implicit_install` 的 `create_device` 修改了本地 SDK 包后，`Kit` 会通过 `refresh_sdk_state` 在 blocking pool 上直接重扫 SDK 目录、复用快照已有的 Java 就绪结论并重算能力矩阵，无需重新派生登录 shell、Java 或 `android --version` 子进程。
 
-探测同时扫描库数据目录下的 `plans/*.json` 持久计划日志。若记录的持有进程已退出，该条目进入 `snapshot.incomplete_plans`，并产生 `incomplete_plan` 诊断，供调用方展示或通过 `recover_incomplete_plans()` 清理恢复。
+探测同时扫描库数据目录下的 `plans/*.json` 持久计划日志。若某个日志记录的持有进程已退出，该条目进入 `snapshot.incomplete_plans`，并产生一条 `incomplete_plan` 诊断，供调用方展示并通过 `recover_incomplete_plans()` 统一回滚或清理。
 
 ## 主机平台与 ABI
 

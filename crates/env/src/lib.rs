@@ -219,6 +219,30 @@ pub fn acceleration_status(probe: platform::AccelerationProbe) -> AccelerationSt
     }
 }
 
+/// Builds structured remedies when an emulator process reports hardware acceleration failure at runtime.
+pub fn runtime_acceleration_remedies(host: &Host, matched_line: &str) -> Vec<Remedy> {
+    match host.platform {
+        model::Platform::MacOs => acceleration_status(platform::AccelerationProbe::HvfUnavailable)
+            .reasons
+            .into_iter()
+            .flat_map(|reason| reason.remedies)
+            .collect(),
+        model::Platform::Linux => {
+            let probe = if matched_line.to_ascii_lowercase().contains("permission") {
+                platform::AccelerationProbe::KvmPermissionDenied
+            } else {
+                platform::AccelerationProbe::KvmMissing
+            };
+            acceleration_status(probe)
+                .reasons
+                .into_iter()
+                .flat_map(|reason| reason.remedies)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Builds structured remedies for a missing or unready Java runtime required by `cmdline-tools`.
 pub fn java_remedies(host: &Host) -> Vec<Remedy> {
     vec![Remedy::manual(

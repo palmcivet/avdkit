@@ -70,7 +70,7 @@ emulator 崩溃后，发现文件可能残留，文件名中的 PID 之后可能
 
 平台层让 emulator 成为新会话首进程，因此启动它的调用进程、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
 
-stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD ID（多实例下为 `<id>-<port>`）分隔的日志文件，不创建无人读取的管道。启动操作依次等待：
+stdin 连接空设备，stdout 与 stderr 分别写入库数据目录 `<data_root>/logs/<id>/`（多实例下为 `<data_root>/logs/<id>/port-<port>/`）下的日志文件，不创建无人读取的管道。启动操作依次等待：
 
 1. 存活的发现文件，预设超时 15 秒
 2. adb 中对应的 serial，预设超时 60 秒
@@ -78,7 +78,24 @@ stdin 连接空设备，stdout 与 stderr 分别写入库数据目录下按 AVD 
 
 使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒（或 `boot_seconds`）；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`no_snapshot_save`、`snapshot`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
 
-本次启动的 emulator 在等待期间提前退出时，返回 `launch_failed`，日志和退出状态进入 `Diagnostic`。超时或取消会强制清理本次启动的进程组；已在运行的实例不属于本次操作，不会被清理。
+本次启动的 emulator 在等待期间提前退出或阶段超时时，执行器会结合当前所处启动阶段与捕获的 `stdout` / `stderr` 尾部特征进行归因，将日志和退出状态放入 `Diagnostic`：
+
+- 命中锁冲突特征（如 `Running multiple emulators with the same AVD`）时，会复核是否存在其他存活的同 AVD 进程：若确实存在运行实例则返回 `device_running`（建议 `runtime_stop` 或启用 `multi_instance`），若无存活进程则归因为 `launch_failed`（原因码 `stale_lock`，附带清理残留 `*.lock` 文件的命令建议）
+- 命中宿主机虚拟化故障（如 `/dev/kvm: Permission denied` 或 HVF 初始化失败）时，归因为 `launch_failed`（原因码 `acceleration_unavailable` 并附带宿主机对应的修复命令）
+- 命中 GPU / EGL / Vulkan / gfxstream 初始化失败（含进程未退出而卡死在发现或开机阶段的情形）时，归因为 `launch_failed`（原因码 `gpu_initialization_failed`，建议通过 `devices_plan_edit` 切换为软件渲染 `swiftshader_indirect`）
+- 命中非法命令行参数、磁盘空间不足或系统镜像路径损坏时，分别附加 `invalid_arguments`、`insufficient_disk_space` 或指向 `packages_install` 的 `capability_unavailable` 原因与补救建议
+- 归因遵循阶段因果约束：例如一旦模拟器已在 `adb` 连接并进入系统服务等待阶段，命令行参数、文件锁、系统镜像与硬件虚拟化加速在物理上均已就绪，不会因正常启动日志中的子系统名称被误判为早期故障
+
+超时或取消会强制清理本次启动的进程组；已在运行的实例不属于本次操作，不会被清理。
+
+## 模拟器日志查询
+
+`emulator_logs(&id, tail_lines)`（能力 `runtime_logs`，实现名 `avd_files`）读取库数据目录 `<data_root>/logs/<id>/` 下该 AVD 最近一次运行（含默认实例或 `port-<port>/` 多实例子目录）捕获的 `stdout.log` 与 `stderr.log`：
+
+- 返回 `EmulatorLogs`，包含 `stdout_path`、`stderr_path`（`Field<PathBuf>`）以及按行截断的尾部内容 `stdout_tail`、`stderr_tail`（`Field<String>`）
+- `tail_lines` 为 `None` 时默认读取最后 200 行；传入 `Some(0)` 返回 `invalid_input`
+- 目标 AVD 索引存在但尚未启动过时，路径与尾部字段均为 `unavailable`；索引与日志均不存在时返回 `device_not_found`
+- 调用 `delete_device(id)` 删除设备时会一并清理该 AVD 对应的日志目录
 
 ## 停止与强制终止
 

@@ -202,6 +202,7 @@ pub enum CapabilityId {
     RuntimeStartCustom,
     RuntimeStop,
     RuntimeStopAll,
+    RuntimeLogs,
     SnapshotsList,
     SnapshotsSave,
     SnapshotsLoad,
@@ -217,6 +218,10 @@ pub enum ReasonCode {
     PlatformNotSupported,
     CapabilityUnavailable,
     AccelerationUnavailable,
+    StaleLock,
+    GpuInitializationFailed,
+    InvalidArguments,
+    InsufficientDiskSpace,
     Unknown,
 }
 
@@ -317,6 +322,24 @@ pub struct IncompletePlan {
     pub json: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CorruptedDeviceCode {
+    InvalidIndex,
+    MissingPath,
+    MissingDirectory,
+    UnreadableConfig,
+    Unknown,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CorruptedDevice {
+    pub id: String,
+    pub ini_path: String,
+    pub avd_path: StringField,
+    pub code: CorruptedDeviceCode,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct EnvironmentSnapshot {
     pub host: Host,
@@ -337,19 +360,61 @@ pub struct EnvironmentReport {
     pub capabilities: Vec<Capability>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FormFactor {
+    Phone,
+    Tablet,
+    Foldable,
+    Tv,
+    Wear,
+    Automotive,
+    Desktop,
+    Xr,
+    Unknown,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FormFactorField {
+    pub state: FieldState,
+    pub value: Option<FormFactor>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DefaultBootModeField {
+    pub state: FieldState,
+    pub value: Option<DefaultBootMode>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Device {
     pub id: String,
+    pub ini_path: String,
+    pub avd_path: String,
     pub display_name: StringField,
     pub profile: StringField,
     pub image: StringField,
     pub target: StringField,
+    pub hardware: HardwareConfig,
+    pub default_boot: DefaultBootModeField,
+    pub size_bytes: U64Field,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Profile {
     pub id: String,
     pub display_name: StringField,
+    pub oem: StringField,
+    pub tag: StringField,
+    pub form_factor: FormFactorField,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EmulatorLogs {
+    pub id: String,
+    pub stdout_path: StringField,
+    pub stderr_path: StringField,
+    pub stdout_tail: StringField,
+    pub stderr_tail: StringField,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -692,6 +757,14 @@ impl Kit {
             .map_err(BindingError::from)
     }
 
+    pub async fn list_corrupted_devices(&self) -> Result<Vec<CorruptedDevice>, BindingError> {
+        self.inner
+            .list_corrupted_devices()
+            .await
+            .map(|values| values.into_iter().map(CorruptedDevice::from).collect())
+            .map_err(BindingError::from)
+    }
+
     pub async fn get_device(&self, id: String) -> Result<Device, BindingError> {
         let id = core::AvdId::new(id).map_err(core::Error::from)?;
         self.inner
@@ -817,6 +890,19 @@ impl Kit {
 
     pub async fn stop_all(&self) -> Result<Arc<Operation>, BindingError> {
         Ok(Operation::new(self.inner.stop_all()))
+    }
+
+    pub async fn emulator_logs(
+        &self,
+        id: String,
+        tail_lines: Option<u32>,
+    ) -> Result<EmulatorLogs, BindingError> {
+        let id = core::AvdId::new(id).map_err(core::Error::from)?;
+        self.inner
+            .emulator_logs(&id, tail_lines)
+            .await
+            .map(EmulatorLogs::from)
+            .map_err(BindingError::from)
     }
 
     pub async fn list_snapshots(&self, id: String) -> Result<Vec<Snapshot>, BindingError> {
@@ -1112,6 +1198,7 @@ impl From<core::CapabilityId> for CapabilityId {
             Id::RuntimeStartCustom => Self::RuntimeStartCustom,
             Id::RuntimeStop => Self::RuntimeStop,
             Id::RuntimeStopAll => Self::RuntimeStopAll,
+            Id::RuntimeLogs => Self::RuntimeLogs,
             Id::SnapshotsList => Self::SnapshotsList,
             Id::SnapshotsSave => Self::SnapshotsSave,
             Id::SnapshotsLoad => Self::SnapshotsLoad,
@@ -1130,6 +1217,10 @@ impl From<core::ReasonCode> for ReasonCode {
             core::ReasonCode::PlatformNotSupported => Self::PlatformNotSupported,
             core::ReasonCode::CapabilityUnavailable => Self::CapabilityUnavailable,
             core::ReasonCode::AccelerationUnavailable => Self::AccelerationUnavailable,
+            core::ReasonCode::StaleLock => Self::StaleLock,
+            core::ReasonCode::GpuInitializationFailed => Self::GpuInitializationFailed,
+            core::ReasonCode::InvalidArguments => Self::InvalidArguments,
+            core::ReasonCode::InsufficientDiskSpace => Self::InsufficientDiskSpace,
             _ => Self::Unknown,
         }
     }
@@ -1338,6 +1429,78 @@ impl From<core::EnvironmentSnapshot> for EnvironmentSnapshot {
     }
 }
 
+fn path_field(value: core::Field<PathBuf>) -> StringField {
+    let (state, value) = map_field(value, |path| path.to_string_lossy().into_owned());
+    StringField { state, value }
+}
+
+impl From<core::CorruptedDeviceCode> for CorruptedDeviceCode {
+    fn from(value: core::CorruptedDeviceCode) -> Self {
+        match value {
+            core::CorruptedDeviceCode::InvalidIndex => Self::InvalidIndex,
+            core::CorruptedDeviceCode::MissingPath => Self::MissingPath,
+            core::CorruptedDeviceCode::MissingDirectory => Self::MissingDirectory,
+            core::CorruptedDeviceCode::UnreadableConfig => Self::UnreadableConfig,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl From<core::CorruptedDevice> for CorruptedDevice {
+    fn from(value: core::CorruptedDevice) -> Self {
+        Self {
+            id: value.id.to_string(),
+            ini_path: value.ini_path.to_string_lossy().into_owned(),
+            avd_path: path_field(value.avd_path),
+            code: value.code.into(),
+            message: value.message,
+        }
+    }
+}
+
+impl From<core::FormFactor> for FormFactor {
+    fn from(value: core::FormFactor) -> Self {
+        match value {
+            core::FormFactor::Phone => Self::Phone,
+            core::FormFactor::Tablet => Self::Tablet,
+            core::FormFactor::Foldable => Self::Foldable,
+            core::FormFactor::Tv => Self::Tv,
+            core::FormFactor::Wear => Self::Wear,
+            core::FormFactor::Automotive => Self::Automotive,
+            core::FormFactor::Desktop => Self::Desktop,
+            core::FormFactor::Xr => Self::Xr,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn form_factor_field(value: core::Field<core::FormFactor>) -> FormFactorField {
+    let (state, value) = map_field(value, FormFactor::from);
+    FormFactorField { state, value }
+}
+
+fn default_boot_field(value: core::Field<core::DefaultBootMode>) -> DefaultBootModeField {
+    let (state, value) = map_field(value, |mode| match mode {
+        core::DefaultBootMode::Quick => Some(DefaultBootMode::Quick),
+        core::DefaultBootMode::Cold => Some(DefaultBootMode::Cold),
+        _ => None,
+    });
+    match (state, value.flatten()) {
+        (FieldState::Present, Some(value)) => DefaultBootModeField {
+            state: FieldState::Present,
+            value: Some(value),
+        },
+        (FieldState::Inapplicable, _) => DefaultBootModeField {
+            state: FieldState::Inapplicable,
+            value: None,
+        },
+        _ => DefaultBootModeField {
+            state: FieldState::Unavailable,
+            value: None,
+        },
+    }
+}
+
 impl From<core::EnvironmentReport> for EnvironmentReport {
     fn from(value: core::EnvironmentReport) -> Self {
         Self {
@@ -1357,6 +1520,8 @@ impl From<core::Device> for Device {
         let (image_state, image_value) = map_field(value.image, |id| id.render_semicolon());
         Self {
             id: value.id.to_string(),
+            ini_path: value.ini_path.to_string_lossy().into_owned(),
+            avd_path: value.avd_path.to_string_lossy().into_owned(),
             display_name: string_field(value.display_name),
             profile: string_field(value.profile),
             image: StringField {
@@ -1364,6 +1529,9 @@ impl From<core::Device> for Device {
                 value: image_value,
             },
             target: string_field(value.target),
+            hardware: value.hardware.into(),
+            default_boot: default_boot_field(value.default_boot),
+            size_bytes: u64_field(value.size_bytes),
         }
     }
 }
@@ -1373,6 +1541,21 @@ impl From<core::Profile> for Profile {
         Self {
             id: value.id.to_string(),
             display_name: string_field(value.display_name),
+            oem: string_field(value.oem),
+            tag: string_field(value.tag),
+            form_factor: form_factor_field(value.form_factor),
+        }
+    }
+}
+
+impl From<core::EmulatorLogs> for EmulatorLogs {
+    fn from(value: core::EmulatorLogs) -> Self {
+        Self {
+            id: value.id.to_string(),
+            stdout_path: path_field(value.stdout_path),
+            stderr_path: path_field(value.stderr_path),
+            stdout_tail: string_field(value.stdout_tail),
+            stderr_tail: string_field(value.stderr_tail),
         }
     }
 }
@@ -1433,6 +1616,36 @@ impl From<DefaultBootMode> for core::DefaultBootMode {
         match value {
             DefaultBootMode::Quick => Self::Quick,
             DefaultBootMode::Cold => Self::Cold,
+        }
+    }
+}
+
+impl From<core::HardwareConfig> for HardwareConfig {
+    fn from(value: core::HardwareConfig) -> Self {
+        let orientation = match value.orientation {
+            Some(core::ScreenOrientation::Portrait) => Some(ScreenOrientation::Portrait),
+            Some(core::ScreenOrientation::Landscape) => Some(ScreenOrientation::Landscape),
+            _ => None,
+        };
+        let gpu_mode = match value.gpu_mode {
+            Some(core::GpuMode::Auto) => Some(GpuMode::Auto),
+            Some(core::GpuMode::Host) => Some(GpuMode::Host),
+            Some(core::GpuMode::Software) => Some(GpuMode::Software),
+            Some(core::GpuMode::Off) => Some(GpuMode::Off),
+            _ => None,
+        };
+        Self {
+            ram_mib: value.ram_mib,
+            cpu_count: value.cpu_count,
+            screen_width: value.screen_width,
+            screen_height: value.screen_height,
+            screen_density: value.screen_density,
+            orientation,
+            storage_mib: value.storage_mib,
+            sdcard_mib: value.sdcard_mib,
+            vm_heap_mib: value.vm_heap_mib,
+            gpu_mode,
+            device_frame: value.device_frame,
         }
     }
 }
@@ -1956,5 +2169,83 @@ mod tests {
         let error = operation.result().await.unwrap_err();
         assert!(matches!(error, BindingError::CapabilityUnavailable(_)));
         operation.cancel();
+    }
+
+    #[test]
+    fn enriched_device_profile_corrupted_and_logs_map_across_ffi() {
+        let dev_id = format!("{}ffi_dev", core::test_avd_prefix());
+        let bad_id = format!("{}ffi_bad", core::test_avd_prefix());
+        let core_device = core::Device {
+            id: core::AvdId::new(&dev_id).unwrap(),
+            ini_path: PathBuf::from(format!("/avd/{dev_id}.ini")),
+            avd_path: PathBuf::from(format!("/avd/{dev_id}.avd")),
+            display_name: core::Field::present("FFI Phone".into()),
+            profile: core::Field::present(core::ProfileId::new("pixel_9").unwrap()),
+            image: core::Field::present(
+                core::PackageId::parse("system-images/android-36/google_apis/arm64-v8a").unwrap(),
+            ),
+            target: core::Field::present("android-36".into()),
+            hardware: core::HardwareConfig {
+                ram_mib: Some(4096),
+                orientation: Some(core::ScreenOrientation::Landscape),
+                gpu_mode: Some(core::GpuMode::Software),
+                ..core::HardwareConfig::default()
+            },
+            default_boot: core::Field::present(core::DefaultBootMode::Cold),
+            size_bytes: core::Field::present(2048),
+        };
+        let ffi_device = Device::from(core_device);
+        assert_eq!(ffi_device.ini_path, format!("/avd/{dev_id}.ini"));
+        assert_eq!(ffi_device.avd_path, format!("/avd/{dev_id}.avd"));
+        assert_eq!(ffi_device.hardware.ram_mib, Some(4096));
+        assert_eq!(
+            ffi_device.hardware.orientation,
+            Some(ScreenOrientation::Landscape)
+        );
+        assert_eq!(ffi_device.hardware.gpu_mode, Some(GpuMode::Software));
+        assert_eq!(ffi_device.default_boot.value, Some(DefaultBootMode::Cold));
+        assert_eq!(ffi_device.size_bytes.value, Some(2048));
+
+        let ffi_profile = Profile::from(core::Profile {
+            id: core::ProfileId::new("desktop_large").unwrap(),
+            display_name: core::Field::present("Large Desktop".into()),
+            oem: core::Field::present("Google".into()),
+            tag: core::Field::present("android-desktop".into()),
+            form_factor: core::Field::present(core::FormFactor::Desktop),
+        });
+        assert_eq!(ffi_profile.oem.value.as_deref(), Some("Google"));
+        assert_eq!(ffi_profile.tag.value.as_deref(), Some("android-desktop"));
+        assert_eq!(ffi_profile.form_factor.value, Some(FormFactor::Desktop));
+
+        let ffi_corrupt = CorruptedDevice::from(core::CorruptedDevice {
+            id: core::AvdId::new(&bad_id).unwrap(),
+            ini_path: PathBuf::from(format!("/avd/{bad_id}.ini")),
+            avd_path: core::Field::Unavailable,
+            code: core::CorruptedDeviceCode::MissingPath,
+            message: "missing path".into(),
+        });
+        assert_eq!(ffi_corrupt.code, CorruptedDeviceCode::MissingPath);
+
+        let ffi_logs = EmulatorLogs::from(core::EmulatorLogs {
+            id: core::AvdId::new(&dev_id).unwrap(),
+            stdout_path: core::Field::present(PathBuf::from("/logs/stdout.log")),
+            stderr_path: core::Field::Unavailable,
+            stdout_tail: core::Field::present("hello".into()),
+            stderr_tail: core::Field::Unavailable,
+        });
+        assert_eq!(
+            ffi_logs.stdout_path.value.as_deref(),
+            Some("/logs/stdout.log")
+        );
+        assert_eq!(ffi_logs.stdout_tail.value.as_deref(), Some("hello"));
+
+        for code in [
+            core::ReasonCode::StaleLock,
+            core::ReasonCode::GpuInitializationFailed,
+            core::ReasonCode::InvalidArguments,
+            core::ReasonCode::InsufficientDiskSpace,
+        ] {
+            assert!(!matches!(ReasonCode::from(code), ReasonCode::Unknown));
+        }
     }
 }

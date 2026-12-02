@@ -37,8 +37,9 @@ pub use config::{
     LicenseAcceptance, Policy, Timeouts, ToolPreference, KNOWN_IMPLEMENTATIONS,
 };
 pub use device::{
-    BootStatus, DefaultBootMode, Device, GpuMode, HardwareConfig, Package, PackageFilter, Profile,
-    RunningInstance, ScreenOrientation, Snapshot, StartOptions,
+    BootStatus, CorruptedDevice, CorruptedDeviceCode, DefaultBootMode, Device, EmulatorLogs,
+    FormFactor, GpuMode, HardwareConfig, Package, PackageFilter, Profile, RunningInstance,
+    ScreenOrientation, Snapshot, StartOptions,
 };
 pub use environment::{
     AccelerationBackend, AccelerationStatus, CapabilityMatrix, EnvironmentDiagnostic,

@@ -34,10 +34,10 @@ for profile in profiles {
 }
 ```
 
-两条候选路径的差异通过 `Field<String>` 明确表达，不伪造数据：
+两条候选路径的差异通过 `Field<T>` 明确表达，不伪造数据：
 
-- **`avdmanager`**：调用 `avdmanager list device`（通过 `ToolEnvironment.java_home` 注入已验证的 `JAVA_HOME`），解析 `Available devices definitions:` 下每个条目的引号机型 ID（含带空格的机型如 `Galaxy Nexus`）与 `Name:` 显示名称，返回完整机型目录（手机、平板、折叠屏、桌面、电视、手表、车机、XR 等），`display_name` 为 `present`。
-- **`android_cli`**：调用 `android --sdk=<SDK> emulator create --list-profiles`，返回六个固定预设档位（`large_desktop`、`medium_desktop`、`medium_phone`、`medium_tablet`、`small_desktop`、`small_phone`）。该命令不提供显示名称，因此 `display_name` 为 `unavailable`，avdkit 不把 `medium_phone` 猜成 `Medium Phone`。
+- **`avdmanager`**：调用 `avdmanager list device`（通过 `ToolEnvironment.java_home` 注入已验证的 `JAVA_HOME`），解析 `Available devices definitions:` 下每个条目的引号机型 ID（含带空格的机型如 `Galaxy Nexus`）、`Name:` 显示名称、`OEM :` 厂商与可选 `Tag :` 系统镜像标签，并归纳出 `form_factor`（`phone`、`tablet`、`foldable`、`tv`、`wear`、`automotive`、`desktop`、`xr`）。不带 `Tag` 约束的通用机型将 `tag` 标为 `inapplicable`。
+- **`android_cli`**：调用 `android --sdk=<SDK> emulator create --list-profiles`，返回六个固定预设档位（`large_desktop`、`medium_desktop`、`medium_phone`、`medium_tablet`、`small_desktop`、`small_phone`）。该命令不提供显示名称、厂商与标签，因此 `display_name`、`oem`、`tag` 为 `unavailable`，`form_factor` 从预设 ID 推导（`phone`、`tablet`、`desktop`）。
 
 内部路径：
 
@@ -106,29 +106,39 @@ avdkit_test_phone.ini → id = avdkit_test_phone
 索引文件提供：
 
 - 文件名 → `Device.id`
+- 索引文件路径 → `Device.ini_path`
+- `path` / `path.rel` → `Device.avd_path`（以及 `config.ini` 的位置）
 - `target` → `Device.target`
-- `path` / `path.rel` → `config.ini` 的位置
 
-`config.ini` 提供：
+`config.ini` 与数据目录提供：
 
 - `avd.ini.displayname` → `Device.display_name`
 - `hw.device.name` → `Device.profile`
 - `image.sysdir.1` → `Device.image`
 - `target` → 索引文件缺少 target 时的备选值
+- `hw.ramSize`、`hw.cpu.ncore`、`hw.lcd.width` / `height` / `density`、`hw.initialOrientation`、`disk.dataPartition.size`、`hw.sdCard` / `sdcard.size`、`vm.heapSize`、`hw.gpu.enabled` / `hw.gpu.mode`、`showDeviceFrame` → `Device.hardware`（`HardwareConfig`）
+- `fastboot.forceColdBoot` / `forceFastBoot` / `forceChosenSnapshotBoot` → `Device.default_boot`（`Field<DefaultBootMode>`）
+- `.avd` 目录内普通文件总字节数 → `Device.size_bytes`（`Field<u64>`）
 
 系统镜像路径 `system-images/android-36/google_apis/arm64-v8a/` 会转换为结构化 `PackageId`，而不是作为不透明字符串返回。
 
-## 缺失字段和损坏文件
+## 缺失字段与损坏设备隔离
 
 - AVD 根目录不存在：设备列表为空
-- 指定 ID 的索引不存在：`device_not_found`
-- 指定 ID 的索引路径存在但不是普通文件：`precondition_failed`
-- 索引既没有 `path` 也没有 `path.rel`：`precondition_failed`
+- 指定 ID 的索引不存在：`get_device` 返回 `device_not_found`
+- 指定 ID 的索引或数据目录损坏：`get_device` 返回 `precondition_failed`
 - `config.ini` 不存在：设备仍返回，但配置字段为 `unavailable`
-- 文件存在但无法读取：`internal`，消息包含失败路径和 I/O 原因
-- 单个配置键不存在或无法解析：对应公共字段为 `unavailable`
+- 底层文件系统 I/O 失败：`internal`，消息包含失败路径和 I/O 原因
+- 单个配置键不存在或无法解析：对应公共字段为 `unavailable`（或 `HardwareConfig` 中对应项为 `None`）
 
-列表会忽略文件名不能构成合法 AVD ID 的 `.ini`。合法 ID 的索引一旦无法读取或缺少路径，整个列表查询返回相应错误，不返回不完整的部分结果。列表按 AVD ID 排序，因此文件系统枚举顺序不会影响 Rust 或 JSON 输出。
+`list_devices()` 会忽略文件名不能构成合法 AVD ID 的 `.ini`，并自动隔离损坏的 AVD 条目，确保单台损坏设备不会阻塞正常设备的列表与管理。被隔离的损坏条目可通过 `list_corrupted_devices()` 实时查询，每项 `CorruptedDevice` 包含 `id`、`ini_path`、可选的 `avd_path` 以及稳定损坏分类 `code`（`CorruptedDeviceCode`）：
+
+- `invalid_index`：`.ini` 索引不是普通文件或内容不是合法 UTF-8
+- `missing_path`：`.ini` 索引既未定义 `path` 也未定义 `path.rel`
+- `missing_directory`：索引指向的 `.avd` 目录不存在或不是目录
+- `unreadable_config`：`.avd/config.ini` 存在但不是可读的 UTF-8 普通文件
+
+当 `policy.file_operations` 启用时，调用 `delete_device(id)` 可直接清理损坏设备的 `.ini` 索引、默认与重定位 `.avd` 目录及残留日志。列表结果按 AVD ID 排序，因此文件系统枚举顺序不会影响 Rust 或 JSON 输出。
 
 完整设备的 JSON 形态：
 

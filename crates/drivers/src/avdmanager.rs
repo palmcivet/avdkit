@@ -1,4 +1,4 @@
-use model::{Error, ErrorCode, Field, Profile, ProfileId};
+use model::{Error, ErrorCode, Field, FormFactor, Profile, ProfileId};
 use process::Output;
 
 use crate::{
@@ -53,26 +53,56 @@ fn parse_verbose_devices(output: &Output, lines: &[&str]) -> Result<Vec<Profile>
     let mut profiles = Vec::new();
     let mut current_id: Option<ProfileId> = None;
     let mut current_name: Option<String> = None;
+    let mut current_oem: Option<String> = None;
+    let mut current_tag: Option<String> = None;
 
     let flush = |profiles: &mut Vec<Profile>,
                  current_id: &mut Option<ProfileId>,
-                 current_name: &mut Option<String>| {
+                 current_name: &mut Option<String>,
+                 current_oem: &mut Option<String>,
+                 current_tag: &mut Option<String>| {
         if let Some(id) = current_id.take() {
-            let display_name = current_name
-                .take()
-                .filter(|name| !name.is_empty())
-                .map_or(Field::Unavailable, Field::present);
-            profiles.push(Profile { id, display_name });
+            let name_str = current_name.take().filter(|name| !name.is_empty());
+            let oem_str = current_oem.take().filter(|oem| !oem.is_empty());
+            let tag_str = current_tag.take().filter(|tag| !tag.is_empty());
+            let form_factor = FormFactor::classify_catalog_entry(
+                id.as_str(),
+                name_str.as_deref(),
+                tag_str.as_deref(),
+            )
+            .map_or(Field::Unavailable, Field::present);
+            let display_name = name_str.map_or(Field::Unavailable, Field::present);
+            let oem = oem_str.map_or(Field::Unavailable, Field::present);
+            let tag = tag_str.map_or(Field::Inapplicable, Field::present);
+            profiles.push(Profile {
+                id,
+                display_name,
+                oem,
+                tag,
+                form_factor,
+            });
         }
     };
 
     for line in lines {
         if line.chars().all(|ch| ch == '-') {
-            flush(&mut profiles, &mut current_id, &mut current_name);
+            flush(
+                &mut profiles,
+                &mut current_id,
+                &mut current_name,
+                &mut current_oem,
+                &mut current_tag,
+            );
             continue;
         }
         if let Some(rest) = line.strip_prefix("id:") {
-            flush(&mut profiles, &mut current_id, &mut current_name);
+            flush(
+                &mut profiles,
+                &mut current_id,
+                &mut current_name,
+                &mut current_oem,
+                &mut current_tag,
+            );
             let id_str = parse_quoted_id(rest).ok_or_else(|| {
                 unrecognized(output, "avdmanager device entry is missing quoted id")
             })?;
@@ -81,17 +111,43 @@ fn parse_verbose_devices(output: &Output, lines: &[&str]) -> Result<Vec<Profile>
             current_id = Some(id);
             continue;
         }
-        if let Some(name) = line.strip_prefix("Name:") {
+        if let Some(name) = strip_field(line, "Name") {
             if current_id.is_none() {
                 return Err(unrecognized(
                     output,
                     "avdmanager device Name appeared before id",
                 ));
             }
-            current_name = Some(name.trim().to_owned());
+            current_name = Some(name.to_owned());
+            continue;
+        }
+        if let Some(oem) = strip_field(line, "OEM") {
+            if current_id.is_none() {
+                return Err(unrecognized(
+                    output,
+                    "avdmanager device OEM appeared before id",
+                ));
+            }
+            current_oem = Some(oem.to_owned());
+            continue;
+        }
+        if let Some(tag) = strip_field(line, "Tag") {
+            if current_id.is_none() {
+                return Err(unrecognized(
+                    output,
+                    "avdmanager device Tag appeared before id",
+                ));
+            }
+            current_tag = Some(tag.to_owned());
         }
     }
-    flush(&mut profiles, &mut current_id, &mut current_name);
+    flush(
+        &mut profiles,
+        &mut current_id,
+        &mut current_name,
+        &mut current_oem,
+        &mut current_tag,
+    );
 
     if profiles.is_empty() {
         return Err(unrecognized(
@@ -100,6 +156,11 @@ fn parse_verbose_devices(output: &Output, lines: &[&str]) -> Result<Vec<Profile>
         ));
     }
     Ok(profiles)
+}
+
+fn strip_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    rest.strip_prefix(':').map(str::trim)
 }
 
 fn parse_quoted_id(rest: &str) -> Option<&str> {
@@ -200,21 +261,80 @@ mod tests {
         .output();
         let profiles = parse_devices(&output).unwrap();
         assert_eq!(profiles.len(), 8);
-        let pixel = profiles
-            .iter()
-            .find(|profile| profile.id.as_str() == "pixel_9")
-            .unwrap();
-        assert_eq!(
-            pixel.display_name.as_value().map(String::as_str),
-            Some("Pixel 9")
+
+        let check = |id: &str,
+                     expected_name: &str,
+                     expected_oem: &str,
+                     expected_tag: Field<String>,
+                     expected_ff: FormFactor| {
+            let profile = profiles.iter().find(|p| p.id.as_str() == id).unwrap();
+            assert_eq!(
+                profile.display_name.as_value().map(String::as_str),
+                Some(expected_name)
+            );
+            assert_eq!(
+                profile.oem.as_value().map(String::as_str),
+                Some(expected_oem)
+            );
+            assert_eq!(profile.tag, expected_tag);
+            assert_eq!(profile.form_factor, Field::present(expected_ff));
+        };
+
+        check(
+            "ai_glasses_displayless",
+            "Audio Glasses",
+            "Google",
+            Field::present("ai-glasses".into()),
+            FormFactor::Xr,
         );
-        let medium = profiles
-            .iter()
-            .find(|profile| profile.id.as_str() == "medium_phone")
-            .unwrap();
-        assert_eq!(
-            medium.display_name.as_value().map(String::as_str),
-            Some("Medium Phone")
+        check(
+            "automotive_1024p_landscape",
+            "Automotive (1024p landscape)",
+            "Google",
+            Field::present("android-automotive-playstore".into()),
+            FormFactor::Automotive,
+        );
+        check(
+            "Galaxy Nexus",
+            "Galaxy Nexus",
+            "Google",
+            Field::Inapplicable,
+            FormFactor::Phone,
+        );
+        check(
+            "desktop_large",
+            "Large Desktop",
+            "Google",
+            Field::present("android-desktop".into()),
+            FormFactor::Desktop,
+        );
+        check(
+            "medium_phone",
+            "Medium Phone",
+            "Generic",
+            Field::Inapplicable,
+            FormFactor::Phone,
+        );
+        check(
+            "medium_tablet",
+            "Medium Tablet",
+            "Generic",
+            Field::Inapplicable,
+            FormFactor::Tablet,
+        );
+        check(
+            "pixel_9",
+            "Pixel 9",
+            "Google",
+            Field::Inapplicable,
+            FormFactor::Phone,
+        );
+        check(
+            "wearos_large_round",
+            "Wear OS Large Round",
+            "Google",
+            Field::present("android-wear".into()),
+            FormFactor::Wear,
         );
     }
 

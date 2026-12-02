@@ -1,15 +1,17 @@
 use std::{
     collections::BTreeSet,
     fs,
+    io::{Read, Seek, SeekFrom},
     net::{Ipv4Addr, TcpListener},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use model::{
-    AvdId, BootStatus, Diagnostic, EnvironmentSnapshot, Error, ErrorCode, Event, Field,
-    OperationResult, RunningInstance, Serial, StartOptions,
+    AvdId, BootStatus, CapabilityId, Diagnostic, EmulatorLogs, EnvironmentSnapshot, Error,
+    ErrorCode, Event, Field, OperationResult, PackageId, Reason, ReasonCode, Remedy,
+    RunningInstance, Serial, StartOptions,
 };
 use process::CancellationToken;
 use tokio::{sync::mpsc, time::Instant};
@@ -28,6 +30,9 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FIRST_CONSOLE_PORT: u16 = 5554;
 const LAST_CONSOLE_PORT: u16 = 5584;
+const DEFAULT_LOG_TAIL_LINES: u32 = 200;
+const MIN_LOG_TAIL_BYTES: u64 = 64 * 1024;
+const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct LifecycleTimeouts {
@@ -212,6 +217,25 @@ pub(crate) async fn boot_status(
 ) -> Result<BootStatus, Error> {
     let cancellation = CancellationToken::new();
     boot_status_with_backend(&RealBackend::new(), snapshot, id, &cancellation, timeouts).await
+}
+
+pub(crate) async fn emulator_logs(
+    snapshot: &EnvironmentSnapshot,
+    id: &AvdId,
+    tail_lines: Option<u32>,
+) -> Result<EmulatorLogs, Error> {
+    if tail_lines == Some(0) {
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            "tail_lines must be greater than zero",
+        ));
+    }
+    let max_lines = tail_lines.unwrap_or(DEFAULT_LOG_TAIL_LINES) as usize;
+    let id = id.clone();
+    let avd_root = snapshot.paths.avd_root.clone();
+    let user_root = snapshot.paths.user_root.clone();
+    let logs_root = snapshot.paths.data_root.join("logs");
+    blocking(move || read_emulator_logs(&avd_root, &user_root, &logs_root, id, max_lines)).await
 }
 
 pub(crate) async fn start(
@@ -646,9 +670,9 @@ async fn start_with_backend(
     let user_root = snapshot.paths.user_root.clone();
     let id_for_check = id.clone();
     let requested_snapshot = options.snapshot.clone();
-    blocking(move || {
+    let (avd_directory, configured_image) = blocking(move || {
         let store = avdfs::AvdStore::new(avd_root, user_root);
-        store.get(&id_for_check)?;
+        let metadata = store.get(&id_for_check)?;
         if let Some(ref snapshot_id) = requested_snapshot {
             if !store.has_snapshot(&id_for_check, snapshot_id)? {
                 return Err(Error::new(
@@ -659,7 +683,7 @@ async fn start_with_backend(
                 ));
             }
         }
-        Ok(())
+        Ok((metadata.directory, metadata.image))
     })
     .await?;
 
@@ -680,9 +704,11 @@ async fn start_with_backend(
 
     let emulator = tool_path(&snapshot, model::TOOL_EMULATOR)?;
     let environment = drivers::ToolEnvironment::from(&snapshot);
-    let log_folder =
-        allocated_port.map_or_else(|| id.as_str().to_owned(), |port| format!("{id}-{port}"));
-    let log_directory = snapshot.paths.data_root.join("logs").join(log_folder);
+    let device_log_root = snapshot.paths.data_root.join("logs").join(id.as_str());
+    let log_directory = allocated_port.map_or_else(
+        || device_log_root.clone(),
+        |port| device_log_root.join(format!("port-{port}")),
+    );
     let stdout_path = log_directory.join("stdout.log");
     let stderr_path = log_directory.join("stderr.log");
     blocking({
@@ -693,8 +719,8 @@ async fn start_with_backend(
 
     send_started(&events, "launch", "launch emulator in a detached session");
     let args = emulator_args(&id, &options, allocated_port);
-    let invocation =
-        drivers::Invocation::emulator(emulator, args.clone()).with_environment(&environment);
+    let invocation = drivers::Invocation::emulator(emulator.clone(), args.clone())
+        .with_environment(&environment);
     let mut child = backend.spawn_detached(
         invocation.command(),
         &stdout_path,
@@ -709,6 +735,17 @@ async fn start_with_backend(
         format!("emulator process {launched_pid} started"),
     );
 
+    let fail_context = LaunchFailureContext {
+        id: &id,
+        args: &args,
+        emulator_path: &emulator,
+        avd_directory: &avd_directory,
+        configured_image: configured_image.as_ref(),
+        stdout_path: &stdout_path,
+        stderr_path: &stderr_path,
+        launched_pid,
+    };
+
     let started = Instant::now();
     let mut phase = StartPhase::Discovery;
     send_started(
@@ -721,7 +758,15 @@ async fn start_with_backend(
             return Err(Error::new(ErrorCode::Cancelled, "emulator start cancelled"));
         }
         if let Some(status) = child.try_exit()? {
-            return Err(launch_error(&id, &args, status, &stdout_path, &stderr_path));
+            return Err(classify_startup_failure(
+                backend.as_ref(),
+                &snapshot,
+                &fail_context,
+                StartupTermination::Exited(status),
+                timeouts.adb_query,
+                &cancellation,
+            )
+            .await);
         }
 
         if let StartPhase::Discovery = phase {
@@ -736,10 +781,15 @@ async fn start_with_backend(
                 send_started(&events, "wait_adb", "wait for adb connection");
                 phase = StartPhase::Adb(serial);
             } else if started.elapsed() >= timeouts.discovery {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    "timed out waiting for emulator discovery",
-                ));
+                return Err(classify_startup_failure(
+                    backend.as_ref(),
+                    &snapshot,
+                    &fail_context,
+                    StartupTermination::DiscoveryTimedOut,
+                    timeouts.adb_query,
+                    &cancellation,
+                )
+                .await);
             }
         }
 
@@ -784,16 +834,26 @@ async fn start_with_backend(
             } else if matches!(phase, StartPhase::Adb(_))
                 && started.elapsed() >= timeouts.adb_connect
             {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    "timed out waiting for emulator adb connection",
-                ));
+                return Err(classify_startup_failure(
+                    backend.as_ref(),
+                    &snapshot,
+                    &fail_context,
+                    StartupTermination::AdbConnectTimedOut,
+                    timeouts.adb_query,
+                    &cancellation,
+                )
+                .await);
             }
             if matches!(phase, StartPhase::Boot(_)) && started.elapsed() >= timeouts.boot {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    "timed out waiting for Android to boot",
-                ));
+                return Err(classify_startup_failure(
+                    backend.as_ref(),
+                    &snapshot,
+                    &fail_context,
+                    StartupTermination::BootTimedOut,
+                    timeouts.adb_query,
+                    &cancellation,
+                )
+                .await);
             }
         }
 
@@ -1383,24 +1443,408 @@ fn normalize_serial(value: &str) -> String {
     }
 }
 
-fn launch_error(
-    id: &AvdId,
-    args: &[String],
-    status: Option<i32>,
-    stdout_path: &Path,
-    stderr_path: &Path,
+struct LaunchFailureContext<'a> {
+    id: &'a AvdId,
+    args: &'a [String],
+    emulator_path: &'a Path,
+    avd_directory: &'a Path,
+    configured_image: Option<&'a PackageId>,
+    stdout_path: &'a Path,
+    stderr_path: &'a Path,
+    launched_pid: u32,
+}
+
+#[derive(Clone, Copy)]
+enum StartupTermination {
+    Exited(Option<i32>),
+    DiscoveryTimedOut,
+    AdbConnectTimedOut,
+    BootTimedOut,
+}
+
+impl StartupTermination {
+    fn allows_attribution(self, kind: drivers::emulator::LaunchFailureKind) -> bool {
+        use drivers::emulator::LaunchFailureKind as Kind;
+        match self {
+            Self::Exited(_) | Self::DiscoveryTimedOut => true,
+            Self::AdbConnectTimedOut => matches!(
+                kind,
+                Kind::AccelerationUnavailable
+                    | Kind::GpuInitializationFailed
+                    | Kind::InsufficientDiskSpace
+            ),
+            Self::BootTimedOut => {
+                matches!(
+                    kind,
+                    Kind::GpuInitializationFailed | Kind::InsufficientDiskSpace
+                )
+            }
+        }
+    }
+}
+
+async fn classify_startup_failure(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    ctx: &LaunchFailureContext<'_>,
+    termination: StartupTermination,
+    adb_query: Duration,
+    cancellation: &CancellationToken,
 ) -> Error {
-    let mut error = Error::new(
-        ErrorCode::LaunchFailed,
-        format!("emulator for {id} exited before Android was ready"),
-    );
-    error.diagnostic = Some(Box::new(Diagnostic {
-        command: Some(format!("emulator {}", args.join(" "))),
-        stdout: fs::read_to_string(stdout_path).ok(),
-        stderr: fs::read_to_string(stderr_path).ok(),
-        exit_status: status,
+    let stdout_path = ctx.stdout_path.to_path_buf();
+    let stderr_path = ctx.stderr_path.to_path_buf();
+    let (stdout, stderr) = blocking(move || {
+        Ok((
+            read_bounded_tail_bytes(&stdout_path, MIN_LOG_TAIL_BYTES).ok(),
+            read_bounded_tail_bytes(&stderr_path, MIN_LOG_TAIL_BYTES).ok(),
+        ))
+    })
+    .await
+    .unwrap_or((None, None));
+
+    let exit_status = match termination {
+        StartupTermination::Exited(status) => status,
+        StartupTermination::DiscoveryTimedOut
+        | StartupTermination::AdbConnectTimedOut
+        | StartupTermination::BootTimedOut => None,
+    };
+    let diagnostic = Some(Box::new(Diagnostic {
+        command: Some(format!("emulator {}", ctx.args.join(" "))),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        exit_status,
     }));
+
+    let matched = drivers::emulator::classify_launch_failure(
+        stdout.as_deref().unwrap_or_default(),
+        stderr.as_deref().unwrap_or_default(),
+    )
+    .filter(|matched| termination.allows_attribution(matched.kind));
+
+    if let Some(matched) = matched {
+        use drivers::emulator::LaunchFailureKind as Kind;
+        let (code, message, reason) = match matched.kind {
+            Kind::LockConflict => {
+                if another_instance_is_live(
+                    backend,
+                    snapshot,
+                    ctx.id,
+                    ctx.launched_pid,
+                    adb_query,
+                    cancellation,
+                )
+                .await
+                {
+                    let msg = format!("Android virtual device {} is already running", ctx.id);
+                    let reason = Reason::with_remedies(
+                        ReasonCode::CapabilityUnavailable,
+                        msg.clone(),
+                        vec![Remedy::library_operation(
+                            format!(
+                                "stop the running emulator for {} or start with multi_instance enabled",
+                                ctx.id
+                            ),
+                            None,
+                            CapabilityId::RuntimeStop,
+                        )],
+                    );
+                    (ErrorCode::DeviceRunning, msg, reason)
+                } else {
+                    let msg = format!(
+                        "emulator for {} could not start because stale lock files remain in {}",
+                        ctx.id,
+                        ctx.avd_directory.display()
+                    );
+                    let quoted_dir =
+                        ::environment::shell_quote(&ctx.avd_directory.to_string_lossy());
+                    let reason = Reason::with_remedies(
+                        ReasonCode::StaleLock,
+                        msg.clone(),
+                        vec![Remedy::manual(
+                            format!(
+                                "remove residual *.lock files under {}",
+                                ctx.avd_directory.display()
+                            ),
+                            Some(format!("find {quoted_dir} -name '*.lock' -delete")),
+                        )],
+                    );
+                    (ErrorCode::LaunchFailed, msg, reason)
+                }
+            }
+            Kind::AccelerationUnavailable => {
+                let msg = format!(
+                    "emulator for {} failed to initialize hardware virtualization acceleration",
+                    ctx.id
+                );
+                let reason = Reason::with_remedies(
+                    ReasonCode::AccelerationUnavailable,
+                    msg.clone(),
+                    ::environment::runtime_acceleration_remedies(
+                        &snapshot.host,
+                        &matched.matched_line,
+                    ),
+                );
+                (ErrorCode::LaunchFailed, msg, reason)
+            }
+            Kind::GpuInitializationFailed => {
+                let msg = format!("emulator for {} failed to initialize GPU rendering", ctx.id);
+                let quoted_emu = ::environment::shell_quote(&ctx.emulator_path.to_string_lossy());
+                let quoted_id = ::environment::shell_quote(ctx.id.as_str());
+                let reason = Reason::with_remedies(
+                    ReasonCode::GpuInitializationFailed,
+                    msg.clone(),
+                    vec![
+                        Remedy::library_operation(
+                            "switch the AVD's GPU mode to software rendering (`swiftshader_indirect`) via `plan_edit`",
+                            None,
+                            CapabilityId::DevicesPlanEdit,
+                        ),
+                        Remedy::manual(
+                            "launch the emulator with software GPU rendering",
+                            Some(format!("{quoted_emu} -avd {quoted_id} -gpu swiftshader_indirect")),
+                        ),
+                    ],
+                );
+                (ErrorCode::LaunchFailed, msg, reason)
+            }
+            Kind::InvalidArguments => {
+                let msg = format!(
+                    "emulator for {} rejected invalid startup arguments ({})",
+                    ctx.id, matched.matched_line
+                );
+                let reason = Reason::with_remedies(
+                    ReasonCode::InvalidArguments,
+                    msg.clone(),
+                    vec![Remedy::manual(
+                        "inspect emulator startup flags and AVD config.ini entries",
+                        None,
+                    )],
+                );
+                (ErrorCode::LaunchFailed, msg, reason)
+            }
+            Kind::InsufficientDiskSpace => {
+                let msg = format!(
+                    "emulator for {} failed due to insufficient free disk space",
+                    ctx.id
+                );
+                let reason = Reason::with_remedies(
+                    ReasonCode::InsufficientDiskSpace,
+                    msg.clone(),
+                    vec![Remedy::manual(
+                        format!(
+                            "free disk space on the filesystem hosting {} or remove unused snapshots and system images",
+                            ctx.avd_directory.display()
+                        ),
+                        None,
+                    )],
+                );
+                (ErrorCode::LaunchFailed, msg, reason)
+            }
+            Kind::BrokenSystemImage => {
+                let msg = format!(
+                    "emulator for {} could not locate a valid system image",
+                    ctx.id
+                );
+                let remedies = if let Some(image) = ctx.configured_image {
+                    vec![::environment::sdk_package_remedy(
+                        &snapshot.paths.sdk_root,
+                        &image.render_slash(),
+                        &format!("system image {}", image.render_semicolon()),
+                    )]
+                } else {
+                    vec![Remedy::manual(
+                        "install the system image referenced by the AVD's config.ini",
+                        None,
+                    )]
+                };
+                let reason =
+                    Reason::with_remedies(ReasonCode::CapabilityUnavailable, msg.clone(), remedies);
+                (ErrorCode::LaunchFailed, msg, reason)
+            }
+        };
+        let mut error = Error::new(code, message).with_reasons(vec![reason]);
+        error.diagnostic = diagnostic;
+        return error;
+    }
+
+    let mut error = match termination {
+        StartupTermination::Exited(_) => Error::new(
+            ErrorCode::LaunchFailed,
+            format!("emulator for {} exited before Android was ready", ctx.id),
+        ),
+        StartupTermination::DiscoveryTimedOut => Error::new(
+            ErrorCode::Timeout,
+            "timed out waiting for emulator discovery",
+        ),
+        StartupTermination::AdbConnectTimedOut => Error::new(
+            ErrorCode::Timeout,
+            "timed out waiting for emulator adb connection",
+        ),
+        StartupTermination::BootTimedOut => {
+            Error::new(ErrorCode::Timeout, "timed out waiting for Android to boot")
+        }
+    };
+    error.diagnostic = diagnostic;
     error
+}
+
+async fn another_instance_is_live(
+    backend: &dyn Backend,
+    snapshot: &EnvironmentSnapshot,
+    id: &AvdId,
+    launched_pid: u32,
+    adb_query: Duration,
+    cancellation: &CancellationToken,
+) -> bool {
+    let Ok(probe) = probe_runtime(backend, snapshot, adb_query, cancellation).await else {
+        return false;
+    };
+    let (instances, unattached) = probe.for_device(id);
+    instances
+        .iter()
+        .any(|instance| instance.pid.as_value().copied() != Some(launched_pid))
+        || unattached.iter().any(|record| record.pid != launched_pid)
+}
+
+fn read_emulator_logs(
+    avd_root: &Path,
+    user_root: &Path,
+    logs_root: &Path,
+    id: AvdId,
+    max_lines: usize,
+) -> Result<EmulatorLogs, Error> {
+    let selected_dir = select_latest_log_directory(logs_root, id.as_str())?;
+    let has_index = avdfs::AvdStore::new(avd_root, user_root).has_index(&id)?;
+    if !has_index && selected_dir.is_none() {
+        return Err(Error::new(
+            ErrorCode::DeviceNotFound,
+            format!("Android virtual device {id} was not found"),
+        ));
+    }
+
+    let (stdout_path, stdout_tail) = match selected_dir
+        .as_ref()
+        .map(|dir| dir.join("stdout.log"))
+        .filter(|path| path.is_file())
+    {
+        Some(path) => {
+            let tail = read_log_tail(&path, max_lines)?;
+            (Field::present(path), Field::present(tail))
+        }
+        None => (Field::Unavailable, Field::Unavailable),
+    };
+
+    let (stderr_path, stderr_tail) = match selected_dir
+        .as_ref()
+        .map(|dir| dir.join("stderr.log"))
+        .filter(|path| path.is_file())
+    {
+        Some(path) => {
+            let tail = read_log_tail(&path, max_lines)?;
+            (Field::present(path), Field::present(tail))
+        }
+        None => (Field::Unavailable, Field::Unavailable),
+    };
+
+    Ok(EmulatorLogs {
+        id,
+        stdout_path,
+        stderr_path,
+        stdout_tail,
+        stderr_tail,
+    })
+}
+
+pub(crate) fn remove_device_logs(data_root: &Path, id: &AvdId) -> Result<(), Error> {
+    avdfs::remove_path_if_present(&data_root.join("logs").join(id.as_str()))
+}
+
+fn select_latest_log_directory(logs_root: &Path, id: &str) -> Result<Option<PathBuf>, Error> {
+    let device_logs_root = logs_root.join(id);
+    let entries = match fs::read_dir(&device_logs_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(&device_logs_root, error)),
+    };
+    let mut candidates = vec![device_logs_root.clone()];
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(&device_logs_root, error)),
+        };
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("port-"))
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
+        {
+            candidates.push(path);
+        }
+    }
+    let mut best: Option<(Option<SystemTime>, PathBuf)> = None;
+    for path in candidates {
+        let log_modified = [path.join("stderr.log"), path.join("stdout.log")]
+            .into_iter()
+            .filter_map(|candidate| fs::metadata(candidate).and_then(|m| m.modified()).ok())
+            .max();
+        if log_modified.is_none() && path != device_logs_root {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_time, best_path)) => {
+                log_modified > *best_time || (log_modified == *best_time && path > *best_path)
+            }
+        };
+        if replace {
+            best = Some((log_modified, path));
+        }
+    }
+    Ok(best.map(|(_, path)| path))
+}
+
+fn read_bounded_tail_bytes(path: &Path, max_bytes: u64) -> Result<String, Error> {
+    let mut file = fs::File::open(path).map_err(|error| io_error(path, error))?;
+    let len = file
+        .metadata()
+        .map_err(|error| io_error(path, error))?
+        .len();
+    let offset = len.saturating_sub(max_bytes);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| io_error(path, error))?;
+    }
+    let mut buffer = Vec::with_capacity((len - offset) as usize);
+    file.read_to_end(&mut buffer)
+        .map_err(|error| io_error(path, error))?;
+    let slice = if offset > 0 {
+        if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+            &buffer[newline_pos + 1..]
+        } else {
+            let start = buffer
+                .iter()
+                .take(3)
+                .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+                .count();
+            &buffer[start..]
+        }
+    } else {
+        &buffer[..]
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> Result<String, Error> {
+    let max_bytes = (max_lines as u64)
+        .saturating_mul(512)
+        .clamp(MIN_LOG_TAIL_BYTES, MAX_LOG_TAIL_BYTES);
+    let decoded = read_bounded_tail_bytes(path, max_bytes)?;
+    let lines = decoded.lines().collect::<Vec<_>>();
+    let start = lines.len().saturating_sub(max_lines);
+    Ok(lines[start..].join("\n"))
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> Error {
@@ -2511,6 +2955,263 @@ mod tests {
         assert_eq!(stopped, vec![graceful_id, hung_id]);
         assert!(graceful_snap.is_dir());
         assert!(!hung_snap.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attributes_emulator_launch_failures_and_reads_bounded_logs() {
+        struct CustomStderrBackend {
+            stderr_text: String,
+            exit_immediately: bool,
+            other_live_pid: Option<u32>,
+        }
+
+        struct CustomChild {
+            exit_immediately: bool,
+        }
+
+        impl ChildProcess for CustomChild {
+            fn id(&self) -> u32 {
+                9001
+            }
+
+            fn try_exit(&mut self) -> Result<Option<Option<i32>>, Error> {
+                Ok(self.exit_immediately.then_some(Some(1)))
+            }
+        }
+
+        impl Backend for CustomStderrBackend {
+            fn execute<'a>(
+                &'a self,
+                invocation: drivers::Invocation,
+                _cancellation: &'a CancellationToken,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, Result<process::Output, Error>> {
+                Box::pin(async move {
+                    if invocation.args == ["devices", "-l"] {
+                        return Ok(output("List of devices attached\n"));
+                    }
+                    Ok(output(""))
+                })
+            }
+
+            fn spawn_detached(
+                &self,
+                _spec: CommandSpec,
+                stdout_path: &Path,
+                stderr_path: &Path,
+                _cancellation: &CancellationToken,
+            ) -> Result<Box<dyn ChildProcess>, Error> {
+                fs::write(stdout_path, "line1\nline2\nline3\n").unwrap();
+                fs::write(stderr_path, &self.stderr_text).unwrap();
+                Ok(Box::new(CustomChild {
+                    exit_immediately: self.exit_immediately,
+                }))
+            }
+
+            fn process_executable(&self, pid: u32) -> Result<Option<PathBuf>, Error> {
+                Ok((Some(pid) == self.other_live_pid).then(|| {
+                    PathBuf::from("/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64")
+                }))
+            }
+
+            fn signal(&self, _pid: u32, _signal: platform::ProcessSignal) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let root = temp_root("launch-attribution");
+        let id = test_id("attr");
+        let mut snap = snapshot(&root);
+        snap.host.platform = Platform::Linux;
+        configured_avd(&snap, &id);
+        fs::write(
+            snap.paths.avd_root.join(format!("{id}.avd/config.ini")),
+            "target=android-36\nimage.sysdir.1=system-images/android-36/google_apis/arm64-v8a/\n",
+        )
+        .unwrap();
+
+        // Before launch, logs are unavailable; missing device returns DeviceNotFound
+        let missing_logs = emulator_logs(&snap, &test_id("nonexistent"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_logs.code, ErrorCode::DeviceNotFound);
+        assert_eq!(
+            emulator_logs(&snap, &id, Some(0)).await.unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        let initial_logs = emulator_logs(&snap, &id, None).await.unwrap();
+        assert!(initial_logs.stdout_path.as_value().is_none());
+        assert!(initial_logs.stderr_tail.as_value().is_none());
+
+        // 1. Stale lock conflict (no live process)
+        let stale_err = start_with_backend(
+            id.clone(),
+            StartOptions::default(),
+            snap.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(CustomStderrBackend {
+                stderr_text: "ERROR   | Running multiple emulators with the same AVD\n".into(),
+                exit_immediately: true,
+                other_live_pid: None,
+            }),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::LaunchFailed);
+        assert_eq!(stale_err.reasons[0].code, ReasonCode::StaleLock);
+        assert!(stale_err.reasons[0].remedies[0]
+            .command
+            .as_deref()
+            .unwrap()
+            .contains("-name '*.lock' -delete"));
+
+        // 2. GPU failure while hung (classified even when hitting discovery timeout!)
+        let gpu_err = start_with_backend(
+            id.clone(),
+            StartOptions::default(),
+            snap.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(CustomStderrBackend {
+                stderr_text: "ERROR   | Failed to initialize backend EGL display\n".into(),
+                exit_immediately: false,
+                other_live_pid: None,
+            }),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(gpu_err.code, ErrorCode::LaunchFailed);
+        assert_eq!(gpu_err.reasons[0].code, ReasonCode::GpuInitializationFailed);
+        assert_eq!(
+            gpu_err.reasons[0].remedies[0].operation,
+            Some(CapabilityId::DevicesPlanEdit)
+        );
+
+        // 3. KVM permission denied at runtime
+        let kvm_err = start_with_backend(
+            id.clone(),
+            StartOptions::default(),
+            snap.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(CustomStderrBackend {
+                stderr_text: "qemu-system-aarch64: /dev/kvm: Permission denied\n".into(),
+                exit_immediately: true,
+                other_live_pid: None,
+            }),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(kvm_err.code, ErrorCode::LaunchFailed);
+        assert_eq!(kvm_err.reasons[0].code, ReasonCode::AccelerationUnavailable);
+        assert!(kvm_err.reasons[0].remedies[0]
+            .command
+            .as_deref()
+            .unwrap()
+            .contains("usermod -aG kvm"));
+
+        // 4. Broken system image suggests PackagesInstall remedy
+        let img_err = start_with_backend(
+            id.clone(),
+            StartOptions::default(),
+            snap.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(CustomStderrBackend {
+                stderr_text: "PANIC: Broken AVD system path. Check your ANDROID_SDK_ROOT\n".into(),
+                exit_immediately: true,
+                other_live_pid: None,
+            }),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(img_err.code, ErrorCode::LaunchFailed);
+        assert_eq!(img_err.reasons[0].code, ReasonCode::CapabilityUnavailable);
+        assert_eq!(
+            img_err.reasons[0].remedies[0].operation,
+            Some(CapabilityId::PackagesInstall)
+        );
+
+        // 5. Emulator logs query returns paths and bounded tail lines
+        let captured = emulator_logs(&snap, &id, Some(2)).await.unwrap();
+        assert!(captured
+            .stdout_path
+            .as_value()
+            .unwrap()
+            .ends_with("stdout.log"));
+        assert!(captured
+            .stderr_path
+            .as_value()
+            .unwrap()
+            .ends_with("stderr.log"));
+        assert_eq!(
+            captured.stdout_tail.as_value().map(String::as_str),
+            Some("line2\nline3")
+        );
+        assert!(captured
+            .stderr_tail
+            .as_value()
+            .unwrap()
+            .contains("Broken AVD system path"));
+
+        // 6. Lock conflict with a genuinely live other emulator maps to DeviceRunning
+        fs::create_dir_all(&snap.paths.runtime_root).unwrap();
+        fs::write(
+            snap.paths.runtime_root.join("pid_7000.ini"),
+            format!("avd.id={id}\nport.serial=5554\n"),
+        )
+        .unwrap();
+        let live_conflict = start_with_backend(
+            id.clone(),
+            StartOptions {
+                multi_instance: true,
+                ..StartOptions::default()
+            },
+            snap.clone(),
+            mpsc::unbounded_channel().0,
+            CancellationToken::new(),
+            Arc::new(CustomStderrBackend {
+                stderr_text: "ERROR   | Running multiple emulators with the same AVD\n".into(),
+                exit_immediately: true,
+                other_live_pid: Some(7000),
+            }),
+            fast_timeouts(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(live_conflict.code, ErrorCode::DeviceRunning);
+        assert_eq!(
+            live_conflict.reasons[0].remedies[0].operation,
+            Some(CapabilityId::RuntimeStop)
+        );
+        let multi_logs = emulator_logs(&snap, &id, Some(2)).await.unwrap();
+        assert!(multi_logs
+            .stderr_path
+            .as_value()
+            .unwrap()
+            .to_string_lossy()
+            .contains(&format!("{id}/port-")));
+
+        // Removing logs for `id` does not touch sibling `<id>-2` device logs
+        let sibling_id = test_id("attr-2");
+        let sibling_log = snap
+            .paths
+            .data_root
+            .join("logs")
+            .join(sibling_id.as_str())
+            .join("stdout.log");
+        fs::create_dir_all(sibling_log.parent().unwrap()).unwrap();
+        fs::write(&sibling_log, "sibling\n").unwrap();
+        remove_device_logs(&snap.paths.data_root, &id).unwrap();
+        assert!(!snap.paths.data_root.join("logs").join(id.as_str()).exists());
+        assert!(sibling_log.is_file());
+
         fs::remove_dir_all(root).unwrap();
     }
 }
