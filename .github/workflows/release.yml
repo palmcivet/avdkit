@@ -1,4 +1,4 @@
-name: Swift release
+name: Release
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         type: string
 
 concurrency:
-  group: swift-release
+  group: release
   cancel-in-progress: false
 
 permissions:

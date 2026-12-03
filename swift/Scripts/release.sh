@@ -5,7 +5,7 @@ usage() {
     cat <<'EOF'
 usage: swift/Scripts/release.sh <version> [--publish]
 
-Build the Swift package for MAJOR.MINOR.PATCH. The Swift release workflow
+Build the Swift package for MAJOR.MINOR.PATCH. The Release workflow
 runs this script with --publish. That creates the annotated tags v<version>
 on HEAD and <version> on release/swift, pushes them, and publishes the
 GitHub Release. Without --publish, nothing is pushed.

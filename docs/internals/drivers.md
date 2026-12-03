@@ -58,7 +58,7 @@ Android CLI 1.0.x 与 `sdkmanager` 20.0 均已实测在部分错误场景（如 
 
 ### Android CLI
 
-已实现版本号、`info sdk` 路径、`emulator create --list-profiles` 的六个预设机型、`sdk list --all` 的远程可安装包列表，以及首次运行未完成、AVD 不存在、名称冲突、SDK 包不存在、缺少远端仓库索引、更新触发降级和归档校验失败的错误识别。这些解析与错误分类均已接入环境探测、`Kit` 查询和长任务执行器。实测行为见 [Android CLI SDK 包管理](../findings/android-cli-sdk.md)。
+已实现版本号、`info sdk` 路径、`emulator create --list-profiles` 的六个预设机型、`sdk list --all` 的远程可安装包列表，以及首次运行未完成、AVD 不存在、名称冲突、SDK 包不存在、缺少远端仓库索引、更新触发降级和归档校验失败的错误识别。这些解析与错误分类均已接入环境探测、`Kit` 查询和长任务执行器。实测行为见 [Android CLI SDK 包管理](../findings/android-cli-sdk.md)、[Android CLI 模拟器与 AVD](../findings/android-cli-emulator.md) 与 [Android CLI 环境与调用](../findings/android-cli-environment.md)。
 
 ### sdkmanager
 

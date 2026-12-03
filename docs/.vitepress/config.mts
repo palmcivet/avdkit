@@ -79,7 +79,8 @@ export default defineConfig({
           items: [
             { text: 'cmdline-tools', link: '/findings/cmdline-tools' },
             { text: 'Android CLI SDK 包管理', link: '/findings/android-cli-sdk' },
-            { text: 'Android CLI 环境变量', link: '/findings/android-cli-environment' },
+            { text: 'Android CLI 模拟器与 AVD', link: '/findings/android-cli-emulator' },
+            { text: 'Android CLI 环境与调用', link: '/findings/android-cli-environment' },
             { text: 'UniFFI 与 Swift 6', link: '/findings/uniffi-swift' },
           ],
         },
