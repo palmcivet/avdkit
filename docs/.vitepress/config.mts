@@ -49,6 +49,7 @@ export default defineConfig({
           text: '契约参考',
           items: [
             { text: '能力、原因与补救', link: '/reference/capabilities' },
+            { text: 'JSON 数据契约', link: '/reference/json' },
             { text: '错误与 JSON', link: '/reference/errors' },
           ],
         },

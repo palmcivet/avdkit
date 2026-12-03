@@ -39,7 +39,7 @@ flowchart LR
 
 ### 公共契约：`model`
 
-`model` 定义所有出口共用的记录、枚举、错误码、能力和计划。这里的类型可以序列化，但不执行 I/O，也不依赖 workspace 中的其他 crate。
+`model` 定义所有出口共用的记录、枚举、错误码、能力和计划。这里的类型可以序列化，但不执行 I/O，也不依赖 workspace 中的其他 crate。JSON 形状见 [JSON 数据契约](../reference/json.md)。
 
 字段进入 `model`，意味着 Rust API 和语言绑定要共享它的语义。工具临时输出不应直接进入这一层。
 

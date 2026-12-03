@@ -40,7 +40,7 @@
 
 ## JSON 序列化
 
-公开模型都可以序列化，字段统一使用 `snake_case`。Rust API 和 UniFFI 边界（例如 `ErrorRecord.details_json`、计划 JSON 以及未知变体的负载）共用同一套 `model` 类型与序列化格式。
+公开模型都可以序列化，字段统一使用 `snake_case`。Rust API 和 UniFFI 边界（例如 `ErrorRecord.details_json`、计划 JSON 以及未知变体的负载）共用同一套 `model` 类型与序列化格式。`EnvironmentReport`、`Device`、`Plan`、`Event`、`OperationResult` 的字段形状见 [JSON 数据契约](json.md)。
 
 ## 可扩展枚举
 

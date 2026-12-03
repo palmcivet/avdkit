@@ -146,4 +146,4 @@ let plan = kit.plan_create(draft)?;
 }
 ```
 
-调用方不需要猜测 `null`、空字符串或默认值分别代表什么。错误码与 JSON 格式见[错误](../reference/errors.md)。
+调用方不需要猜测 `null`、空字符串或默认值分别代表什么。字段形状见 [JSON 数据契约](../reference/json.md)，错误码见[错误](../reference/errors.md)。
