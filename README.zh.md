@@ -2,7 +2,10 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
-[![Test](https://github.com/palmcivet/avdkit/actions/workflows/test.yml/badge.svg)](https://github.com/palmcivet/avdkit/actions/workflows/test.yml)
+[![Test](https://img.shields.io/github/actions/workflow/status/palmcivet/avdkit/test.yml?branch=main&label=Test&style=flat-square)](https://github.com/palmcivet/avdkit/actions/workflows/test.yml)
+[![Docs](https://img.shields.io/badge/docs-website-3eaf7c?style=flat-square)](https://palmcivet.github.io/avdkit/)
+[![Rust](https://img.shields.io/badge/Rust-1.80%2B-DEA584?logo=rust&logoColor=black&style=flat-square)](https://www.rust-lang.org/)
+[![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white&style=flat-square)](https://www.swift.org/)
 
 可编程的 Android 虚拟设备（AVD）生命周期管理库，面向 Rust，并提供 Swift 绑定。把 Android 官方 CLI 工具封装成一套可查询、可回滚、可信赖的接口。调用前可以查询本机能力，执行失败支持回滚，覆盖 SDK 包管理、设备创建与修改、启动就绪、停止和快照等场景。
 

@@ -1,76 +1,119 @@
 # 进程执行
 
-查询和长任务最终都会调用 Android 官方进程。`drivers` 只描述“要执行什么”，`process` 统一保证“怎样安全执行”。工具输出代表成功还是失败，仍由驱动判断。
+本文说明 `crates/process` 怎样创建子进程。
+工具输出算成功还是失败，仍由 `drivers` 判断。见 [工具驱动](drivers.md)。
 
-如果每个驱动直接使用 `tokio::process::Command`，很快会出现不同实现：有的命令忘记超时，有的只杀直接子进程，有的继承意外的 stdin，有的丢失 stderr，Swift Task 与 `Operation` 的取消也无法衔接。
+如果每个驱动自己调用 `tokio::process::Command`，超时、进程组和 stdin 会各写一套。
+Swift 的 `Task` 取消也接不到 `Operation`。
 
-## 一次调用的生命周期
+## 一次调用
 
-普通工具调用经历：
+### 顺序
+
+短命令的顺序：
+
+1. 已经取消则直接返回 `cancelled`，不启动进程。
+2. 子进程进入独立进程组（`process_group(0)`）。
+3. 有固定 stdin 就写入管道，否则 stdin 接空设备。
+4. 同时等待进程结束、超时或取消。
+5. 正常结束时解除进程组保护。失败、超时或取消时，向整组发 `SIGKILL`。
+
+### 命令描述
+
+`CommandSpec` 携带程序路径、参数、本次要覆盖的环境变量、可选工作目录和可选 stdin 字节。
+执行器不清空继承来的环境。
+`PATH` 等变量仍可使用。
+SDK 和 AVD 变量由驱动显式覆盖。
+参数不经过 shell。
+
+### stdin
+
+固定 stdin 的写入与 stdout、stderr 的读取并发。
+子进程提前退出、还没读完 stdin 时，忽略 `BrokenPipe`。
+驱动仍然拿得到真实退出码和错误输出。
+`avdmanager` 和 `sdkmanager` 的非交互确认走这条路径。
+
+## 输出
+
+### `Output`
+
+正常结束时，`Output` 有可选的数字退出码、原始 stdout 和原始 stderr。
+信号终止时可以没有数字退出码。
+字节按 UTF-8 容错转成字符串，局部无效字节不会让整次调用失败。
+
+`process` 不把退出码 0 当成成功，也不把非零退出码映射成业务错误。
+Android CLI 在部分失败场景下仍会退出 0。见 [工具驱动](drivers.md)。
+
+### 超时与启动失败
+
+| 方法 | 用途 |
+| --- | --- |
+| `run`、`run_with_timeout` | 读完整输出。 |
+| `run_cancellable`、`run_cancellable_with_timeout` | 同上，并可取消。 |
+| `run_streaming`、`run_streaming_with_timeout` | 边读边回调，同时留下完整 `Output`。 |
+
+超时的错误码是 `timeout`。
+可执行文件不存在是 `tool_not_found`。
+其他启动或等待中的 I/O 错误是 `internal`。
+这些错误表示驱动没有一份完整输出可以解释。
+工具已经跑完但格式未知，用的是驱动层的 `tool_output_unrecognized`。
+
+### 流式读取
+
+有 `StreamObserver` 时，输出按 LF 和 CR 切段，回调给执行器做成 `Event::Log`。
+无论有没有回调，stdout 和 stderr 都并发读取，避免管道写满后子进程堵住。
+
+## 取消与进程组
+
+### 取消
+
+`CancellationToken` 可以克隆。
+任一克隆调用 `cancel` 后，状态保持为已取消。
+重复取消没有额外动作。
+还没启动的调用不会创建进程。
+正在等待的调用返回 `cancelled`。
 
 ```text
-CommandSpec
-  → 检查是否已经取消
-  → 创建独立进程组
-  → 写入固定 stdin 或连接空设备
-  → 同时等待进程、超时或取消
-  → 捕获 stdout / stderr / 终止状态
-  → 正常退出时解除进程组保护
-```
-
-超时、取消或调用 future 被丢弃时，进程组保护器负责终止本次调用拥有的整个进程组。
-
-## `CommandSpec`
-
-`CommandSpec` 是驱动和执行器之间的中性描述：程序路径、独立参数、本次覆盖的环境变量、可选工作目录和可选 stdin 字节。执行器不会清空整个继承环境。PATH 等变量仍可使用，但 SDK 和 AVD 相关变量由驱动显式覆盖。参数不通过 shell 拼接。stdin 缺省连接空设备；提供固定 stdin 字节（如 `avdmanager` 或 `sdkmanager` 的非交互确认输入）时，写入任务与 stdout/stderr 读取和子进程等待并发运行，并在子进程提前退出未读取 stdin 时忽略 `BrokenPipe`，保证驱动仍能拿到真实退出码和错误输出。
-
-## `Output` 只记录事实
-
-命令正常结束后，`Runner` 返回可选数字退出码、原始 stdout 和原始 stderr。被信号终止时可能没有数字退出码。字节按 UTF-8 容错转换，避免工具输出中的局部无效字节使整个调用失败。
-
-`process` 不把“退出码 0”解释为成功，也不把非零退出码直接映射为领域错误。原因是 Android CLI 已实测会在 AVD 不存在、名称冲突和包不存在时仍返回 0。驱动必须验证每条命令自己的成功特征。
-
-## 超时与错误
-
-`Runner` 提供批量读取的 `run`、`run_with_timeout`、`run_cancellable`、`run_cancellable_with_timeout`，以及流式读取的 `run_streaming`、`run_streaming_with_timeout`。
-
-超时返回稳定错误码 `timeout`。可执行文件不存在返回 `tool_not_found`；其他启动和等待 I/O 错误返回 `internal`。这些错误表示进程没有产生可供驱动解释的完整结果。工具已经运行但输出格式未知时，使用的是驱动层的 `tool_output_unrecognized`。
-
-## 从 `Operation.cancel()` 到进程组
-
-`CancellationToken` 可以克隆。任意克隆调用 `cancel()` 后，状态永久保持为已取消；重复取消没有额外副作用；尚未开始的调用不会启动进程；正在等待的调用返回 `cancelled`。
-
-```text
-Swift Task / 调用方取消
+Swift Task 取消
   → Operation.cancel()
   → CancellationToken
   → Runner
   → ProcessGroup
 ```
 
-UniFFI 生成的 Swift async 桥接不会自动传播 `Task.cancel()`。Swift 易用层使用 `withTaskCancellationHandler` 调用 `Operation.cancel()`；独立实验结果见 [UniFFI 与 Swift 6](../findings/uniffi-swift.md)，正式绑定还用临时 Android CLI 工具进程重复验证同一链路。
+UniFFI 的 Swift async 桥接不会传播 `Task.cancel()`。
+Swift 手写层用 `withTaskCancellationHandler` 调用 `Operation.cancel()`。
+实验结果见 [UniFFI 与 Swift 6](../findings/uniffi-swift.md)。
 
-创建计划执行已经用这条链路运行 Android CLI；取消创建会终止工具进程组，并在需要时清理部分创建的 AVD。
+创建计划已经用这条链路调用 Android CLI。
+取消创建会终止工具进程组，并在需要时清掉部分创建的 AVD。
 
-## 为什么终止进程组
+### 终止整组
 
-Android 工具可能再启动 shell、下载进程或 Java 进程。只对直接子进程调用 kill，后代进程可能继续持有 SDK 锁、写入下载缓存、占用管道，或在调用方已经收到取消结果后继续修改磁盘。
+Android 工具可能再启动 shell、下载进程或 Java 进程。
+只杀掉直接子进程时，后代还可能占着 SDK 锁，或写下载缓存。
+调用方已经收到取消之后，它们仍可能改磁盘。
 
-Unix 上，`platform` 在启动前为每次普通调用建立独立进程组。正常结束后保护器解除；异常路径向整个组发送终止信号。
+启动前把子进程放进新进程组。
+结束保护时对负的组 ID 发 `SIGKILL`。
+组已经不存在（`ESRCH`）视为完成。
 
-平台差异只存在于 `platform` crate。未实现的平台上，脱离启动、进程存在查询、进程身份查询和进程组信号都返回“不支持”错误，由 `process::platform_error` 映射为 `platform_not_supported`，而不是静默成功。普通短命令在这些平台上仍可执行，只是依靠 `kill_on_drop` 终止直接子进程，不对后代进程分组。能力矩阵不会开放这些平台上的领域操作。
+### 平台限制
 
-## 普通工具调用与 emulator 启动不同
+查询进程对应的可执行文件只在 macOS 和 Linux 上实现。
+其他目标返回不支持，并映射成 `platform_not_supported`。
+建进程组、查询进程是否存在、向进程组发信号，直接使用 Unix 调用，没有这条回退。
+能力矩阵不会在未支持的主机上打开业务操作。见 [路由](../explanation/environment.md#routing)。
 
-`Runner` 拥有短生命周期命令：查询、安装、删除和控制命令应当随调用结束而结束。
+## 两类进程
 
-emulator 主进程则要在启动它的调用进程或宿主应用退出后继续运行。`spawn_detached` 让它成为新会话首进程，把 stdout、stderr 写入文件且不设置 `kill_on_drop`；之后由运行实例发现与停止流程接管，见[运行时](../../guide/runtime.md)。
+### 短命令
 
-## 流式输出与完整捕获并存
+`Runner` 拥有短命令。查询、安装、删除和控制命令应随调用结束而结束，所以 `kill_on_drop` 为真。
 
-`Runner` 同时支持两种读取模式：
+### 模拟器
 
-- 环境探测与短查询不需要中间事件，在命令结束后直接使用完整 `Output`。
-- SDK 包安装、移除与更新等长任务通过 `run_streaming_with_timeout` 注册 `StreamObserver`：子进程输出按 LF（`\n`）与 CR（`\r`）实时切分并回调给执行器以产生 `Event::Log`，同时完整字节仍累积为最终 `Output`，供命令结束后的驱动错误分类与诊断使用。
-
-无论是否注册流式回调，stdout 和 stderr 都始终并发读取，避免子进程因为管道写满而阻塞。
+模拟器主进程要在启动它的调用结束之后继续存在。
+这种启动使用新会话（`setsid`）。
+stdout 和 stderr 写入文件，并且不会在调用结束时杀掉该进程。
+之后由发现和停止接手。见 [运行时](../../guide/runtime.md)。

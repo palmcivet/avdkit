@@ -9,7 +9,7 @@
 
 验证代码位于 `experiments/uniffi-swift/`，通过 `validate.sh` 重复执行。实验导出一个同步函数和一个持有取消信号的异步对象；异步方法启动独立进程组，组内包含一个 shell 和一个子进程。
 
-## Swift 6
+## 编译
 
 UniFFI 生成的 Swift 代码与验证程序在以下设置下编译通过：
 
@@ -17,13 +17,21 @@ UniFFI 生成的 Swift 代码与验证程序在以下设置下编译通过：
 - 完整严格并发检查；
 - 警告视为错误。
 
+### `Sendable`
+
 生成的对象协议继承 `Sendable`，生成的对象类标记为 `@unchecked Sendable`。因此对象可以被 Swift 任务和取消处理器捕获，不需要修改生成代码。
+
+### Tokio
 
 使用 Tokio API 的导出异步方法必须标记 `async_runtime = "tokio"`。只启用 UniFFI 的 `tokio` Cargo feature 不够；省略该标记时，方法会在创建 Tokio 子进程时因没有 reactor 而 panic。
 
 ## 取消
 
+### 生成代码
+
 直接取消等待 UniFFI async 方法的 Swift `Task`，不会取消 Rust future。生成的异步桥接使用 continuation 轮询 Rust future，但没有安装 Swift task cancellation handler。取消后等待 250 毫秒，实验中的 shell 和子进程仍然存活。
+
+### 手写链路
 
 可工作的链路是：
 
@@ -41,10 +49,10 @@ UniFFI 生成的 Swift 代码与验证程序在以下设置下编译通过：
 
 最小实验包含 UniFFI、Tokio runtime、进程支持和取消链路。绑定生成器通过 Cargo feature 与分发库隔离，不计入产物。macOS arm64 release 构建的实测结果：
 
-- 未剥离的 Rust 静态库：19,849,984 bytes；
-- 剥离符号后的静态库：13,167,416 bytes；
+- 未剥离的 Rust 静态库：18.93 MiB；
+- 剥离符号后的静态库：12.56 MiB；
 - 仅含 macOS arm64 切片的 XCFramework：约 12.6 MiB；
-- XCFramework ZIP：4,593,408 bytes；
-- 链接并执行验证逻辑的 Swift 可执行文件：1,036,136 bytes。
+- XCFramework ZIP：4.38 MiB；
+- 链接并执行验证逻辑的 Swift 可执行文件：0.99 MiB。
 
 这些数字是最小验证程序的基线，不代表完整 avdkit 的最终大小。加入领域模型、驱动和其他实现后需要重新测量。

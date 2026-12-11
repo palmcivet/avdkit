@@ -1,115 +1,240 @@
 # 环境与路由
 
-环境快照把一次领域调用需要依赖的主机、路径、工具和已安装包固定下来。领域路由只根据这份快照和 `KitConfig` 选择实现，不在操作过程中重新读取 PATH 或切换 SDK。
+本文说明快照为什么在一次调用里保持不变，值按什么顺序选定，以及能力怎样选到工具。
 
-## 环境来源
+## 快照
 
-探测首先读取当前进程环境。macOS 还启动用户的登录 shell 并读取其环境，用于覆盖 GUI 应用没有继承终端配置的场景。
+### 一次调用只读一份
 
-PATH 的合并规则是保留进程路径顺序，再追加登录 shell 中尚未出现的目录。其他变量由当前进程优先；只在进程没有该值时采用登录 shell。公开快照只记录与 Android 和平台路径有关的变量（`PATH`、`HOME`、`XDG_DATA_HOME`、`XDG_RUNTIME_DIR`、`JAVA_HOME`、`ANDROID_*`、`SHELL`），不暴露其他进程环境。
+一次 `Kit` 调用只读构造时或上次刷新时的 `EnvironmentSnapshot`。
+`Router` 不在操作中途重读 `PATH`，也不改用另一份 SDK。
+这样同一次创建、安装或启动不会混用两套工具。
 
-每个记录值带有来源：
+### 登录 shell
+
+macOS 上，GUI 进程常常继承不到终端里的环境。
+所以探测还会启动用户的登录 shell，命令是 `SHELL -l -c env`。
+`SHELL` 为空时用 `/bin/zsh`。
+Linux 不读登录 shell。
+
+## 值的选定
+
+### 记下的名字
+
+公开快照只记录这些名字：`PATH`、`HOME`、`XDG_DATA_HOME`、`XDG_RUNTIME_DIR`、`JAVA_HOME`、`ANDROID_HOME`、`ANDROID_SDK_ROOT`、`ANDROID_USER_HOME`、`ANDROID_AVD_HOME`、`SHELL`。
+其他进程环境不进入快照。
+
+来源用 `ValueSource`：
 
 - `process_environment`：当前进程
 - `login_shell`：macOS 登录 shell
 - `caller_override`：`KitConfig`
-- `android_cli`：Android CLI 查询
-- `platform_default`：平台预设值
+- `android_cli`：`android info sdk`
+- `platform_default`：平台预设路径，或从 `java.home` 推出的 `JAVA_HOME`
 
-进程和登录 shell 对同一个 `ANDROID_*` 变量或 `JAVA_HOME` 给出不同值时，探测仍按优先级继续，但会生成 `source_conflict` 诊断。
+### 合并
 
-## SDK 根目录选择
+子进程实际用的合并表里，同名变量以当前进程为准。
+快照的 `environment` 会同时留下进程值和登录 shell 值，各自带来源。
 
-SDK 根目录使用固定优先级：
+`PATH` 单独合并。
+先保留进程里的目录顺序。
+再追加登录 shell 里还没有的目录。
+
+`ANDROID_*` 或 `JAVA_HOME` 在进程和登录 shell 里不一样时，探测继续。
+同时写一条 `source_conflict` 诊断。
+登录 shell 失败也是诊断，不让整次探测失败。
+
+### SDK 根目录 {#sdk-root}
+
+按这个顺序取第一个路径：
 
 1. `KitConfig.sdk_root`
 2. `ANDROID_HOME`
-3. `ANDROID_SDK_ROOT`（官方已废弃，仅作兼容）
+3. `ANDROID_SDK_ROOT`。官方已废弃这个名字，只作兼容。
 4. `android info sdk`
 5. 平台默认路径
 
-库调用官方工具时同时注入 `ANDROID_HOME` 与 `ANDROID_SDK_ROOT`，两者都指向选中的 SDK，避免工具按自己的优先级读到另一份 SDK。
+选中的路径写入 `paths.sdk_root`。
+来源写入 `sdk_root_source`。
+更低优先级里不同的路径留在 `source_conflict` 诊断中。
+调用方因此能看出为什么用的是这一份 SDK。
 
-选中的路径和来源分别进入 `paths.sdk_root` 与 `sdk_root_source`。所有较低优先级的不同路径都保留在冲突诊断中，因此调用方能解释“为什么使用这个 SDK”，而不需要复现库内选择逻辑。
+之后的工具调用同时注入 `ANDROID_HOME` 和 `ANDROID_SDK_ROOT`。
+两者都指向这份选中的 SDK。
+官方工具就不会再按自己的顺序读到另一份。
 
-Android CLI 从合并后的 PATH 查找。探测执行 `android --version`（当 `policy.android_cli_metrics` 为 `no_metrics` 时附带 `--no-metrics`），只有命令成功且版本可解析时才将工具标记为 `available`。服务条款或首次运行提示映射为 `tool_not_ready` 并附带执行 `<android> --version` 的 `Manual` 补救建议；缺失时附带平台对应的安装命令补救建议。`android info sdk` 失败是非致命诊断，SDK 仍可从其他来源选择。
+探测阶段的 `android --version` 和 `android info sdk` 不传 `--sdk`。
+这两条命令要问的就是工具自己看到的 SDK。
+`android_cli_metrics` 为 `no_metrics` 时，它们才附带 `--no-metrics`。
 
-## SDK 文件扫描与无子进程刷新
+`android --version` 成功且版本能解析，工具才标成 `available`。
+服务条款或首次执行提示映射为 `tool_not_ready`，补救是再执行一次 `<android> --version`。
+找不到 `android` 时，补救是平台对应的安装命令。
+`android info sdk` 失败只记诊断。SDK 仍可从更高优先级或平台默认路径选出。
 
-选定 SDK 后扫描以下位置：
+### 磁盘扫描
 
-- `emulator/source.properties` 与 emulator 可执行文件
-- `platform-tools/source.properties` 与 adb
-- `cmdline-tools/*/source.properties` 及对应的 sdkmanager、avdmanager
-- `system-images/**/source.properties`
-- `platforms/**/source.properties`
-- `build-tools/**/source.properties`
+选定 SDK 之后，读取这些 `source.properties`：
 
-`Pkg.Revision` 转换为统一的 `Revision`。部分官方包不写 `Pkg.Path`，此时从 `source.properties` 的 SDK 相对目录推导包 ID。已安装工具包、平台、构建工具和系统镜像进入 `installed_packages`，`Kit::list_installed()` 直接返回这份快照数据。缺失或元数据损坏的 SDK 工具条目自带指向 `packages_install` 的 `LibraryOperation` 补救建议。
+- `emulator/` 和 `emulator` 可执行文件
+- `platform-tools/` 和 `adb`
+- `cmdline-tools/*/`，以及其中的 `sdkmanager`、`avdmanager`
+- `system-images/**`
+- `platforms/**`
+- `build-tools/**`
 
-`cmdline-tools`（`sdkmanager` 与 `avdmanager`）依赖本机 Java 17 或更高版本。环境探测与 Android CLI 版本探测并发执行 Java 探针（`java -XshowSettings:properties -version`）：
+`Pkg.Revision` 转成 `Revision`。
+有的包不写 `Pkg.Path`。
+这时用 `source.properties` 相对 SDK 的目录当作包 ID。
+扫到的包进入 `installed_packages`。
+`Kit::list_installed` 直接返回这份数据，不再启动子进程。
 
-- 显式设置了 `JAVA_HOME` 时优先校验：要求路径为绝对路径、`$JAVA_HOME/bin/java` 可执行且主版本号不低于 17；目录无效、版本过低或执行失败时记录针对 `JAVA_HOME` 的 `probe_failed` 诊断。
-- 未配置 `JAVA_HOME` 时从合并后的 `PATH` 查找 `java`：满足 Java 17+ 时从 `java.home` 属性推导 `JAVA_HOME`（来源记为 `platform_default`）写入快照环境；未找到、退出非零（如未装 JDK 的 macOS `/usr/bin/java` 系统桩）或版本低于 17 时，仅标记 Java 不可用，不向 `snapshot.diagnostics` 注入环境级故障诊断。
-- 当 SDK 中存在多个 `cmdline-tools/*` 子目录时，分别选取版本最高的 `sdkmanager` 与 `avdmanager`。若 Java 17+ 不可用，这两个工具的状态标记为 `unavailable`（原因码 `tool_not_ready`，附带安装 Java 的 `Manual` 补救建议）。
-- 调用工具时，`ToolEnvironment` 从环境快照提取最高优先级且未触发 `probe_failed` 的 `JAVA_HOME` 注入子进程；探测失败的 `JAVA_HOME` 不会被注入。
-- `tools/bin` 下的旧工具单独进入 `legacy_tools`，状态为 `report_only`，不会成为任何操作的实现，并附带安装 `cmdline-tools/latest` 的补救建议。
+#### cmdline-tools
 
-当 `install`、`remove`、`update` 或启用 `implicit_install` 的 `create_device` 修改了本地 SDK 包后，`Kit` 会通过 `refresh_sdk_state` 在 blocking pool 上直接重扫 SDK 目录、复用快照已有的 Java 就绪结论并重算能力矩阵，无需重新派生登录 shell、Java 或 `android --version` 子进程。
+多个 `cmdline-tools/*` 时，`sdkmanager` 和 `avdmanager` 各自取修订号最高、且 `bin` 下真有该文件的一份。
+`tools/bin` 里的旧程序进入 `legacy_tools`，状态是 `report_only`。
+它们不会成为任何能力的实现。
+补救是安装 `cmdline-tools` 的当前包。
 
-探测同时扫描库数据目录下的 `plans/*.json` 持久计划日志。若某个日志记录的持有进程已退出，该条目进入 `snapshot.incomplete_plans`，并产生一条 `incomplete_plan` 诊断，供调用方展示并通过 `recover_incomplete_plans()` 统一回滚或清理。
+#### 未完成计划
 
-## 主机平台与 ABI
+同时读取库数据目录的 `plans/*.json`。
+持有进程不是当前进程，且该进程已不存在时，条目进入 `incomplete_plans`，并带一条 `incomplete_plan` 诊断。
+调用方用 `recover_incomplete_plans` 回滚或清掉这些计划。
 
-平台差异只出现在 `platform` crate。公开 `Platform` 枚举只区分已识别的操作系统族：
+### Java {#java}
 
-- `mac_os`：Apple macOS
-- `linux`：Linux
-- `unsupported`：其他操作系统（含编译到 Windows 等非目标主机时）
+`sdkmanager` 和 `avdmanager` 需要 Java 17 或更高。
+Java 探针和 Android CLI 版本探测一起做。
+探针命令是 `java -XshowSettings:properties -version`。
 
-非 macOS / Linux 主机一律记为 `unsupported`，领域能力返回 `platform_not_supported`。
+#### 已有 `JAVA_HOME`
 
-平台层在运行时读取主机架构，而不是在其他 crate 中按编译目标分支。已知架构转换为 Android ABI：
+`JAVA_HOME` 有值时先检查它：
 
-- Arm64 对应 `arm64-v8a`
-- x86_64 对应 `x86_64`
-- 未识别架构将 ABI 标记为 `unavailable`
+- 路径必须是绝对路径。
+- `$JAVA_HOME/bin/java` 必须存在。
+- 主版本必须不低于 17。
+- 目录无效、版本过低或探针失败时，写针对 `JAVA_HOME` 的 `probe_failed`。
 
-`Host.supported` 由运行时平台与架构共同决定：当前仅对 **macOS arm64** 与 **Linux arm64** 开放支持，`x86_64` 等未实现组合仍可完成环境探测并返回能力矩阵，但领域能力包含 `platform_not_supported`。
+#### 没有 `JAVA_HOME`
 
-## 宿主机硬件虚拟化加速
+没有 `JAVA_HOME` 时，从合并后的 `PATH` 找 `java`：
 
-环境探测同步检查宿主机虚拟化加速并将结果写入 `snapshot.acceleration`（`AccelerationStatus`）：
+- 主版本不低于 17 时，用 `java.home` 写入快照。来源是 `platform_default`。父目录是 `/usr` 时不采用。
+- 找不到、退出码非 0，或版本低于 17 时，只把 Java 标成不可用。
+- 这种失败不往 `snapshot.diagnostics` 里加环境级诊断。
 
-- **macOS**：读取 `sysctlbyname("kern.hv_support")` 探测 `Hypervisor.framework`（后端 `hvf`）
-- **Linux**：打开 `/dev/kvm` 校验设备存在性与当前进程读写权限（后端 `kvm`）；区分设备不存在与权限不足，分别给出开启宿主机虚拟化/容器透传 `--device /dev/kvm` 或将当前用户加入 `kvm` 用户组的 `Manual` 补救建议
+#### 工具状态
 
-硬件加速仅门控模拟器启动（`runtime_start` 与 `runtime_start_custom`）；无 `/dev/kvm` 的构建容器仍可执行 SDK 包管理与 AVD 文件创建/编辑操作。
+Java 不可用时，已找到的 `sdkmanager` 和 `avdmanager` 状态改为 `unavailable`。
+原因码是 `tool_not_ready`，补救是安装 Java 的手动步骤。
 
-## 领域路由与偏好覆盖
+#### 注入子进程
 
-`core` 中的 `Router` 根据环境快照、`Policy` 和 `ToolPreference` 推导每项能力的状态。默认候选为：
+注入 `JAVA_HOME` 时，按 `caller_override`、`process_environment`、`login_shell`、`platform_default` 取第一个非空值。
+若 `JAVA_HOME` 已经触发 `probe_failed`，则不注入。
 
-- 环境、能力与刷新：`platform_probe`
-- 设备列表和详情：`avd_files`
-- 机型目录：`avdmanager`（要求 `avdmanager`），备选 `android_cli`（要求 `android`）
-- 已安装包：`installed_sdk_files`
-- 运行发现与开机状态：`runtime_discovery`（要求 `adb`）
-- 启动：`emulator_binary`（要求宿主机硬件加速就绪、`emulator` 与 `adb`）
-- 停止：`adb_emu_kill`（要求 `adb`），备选 `android_cli`（要求 `android`）
-- 远程包查询：`android_cli`（要求 `android`），备选 `sdkmanager`（要求 `sdkmanager`）
-- 包安装、移除与更新：`android_cli`（要求 `android` 与 `policy.explicit_install`），备选 `sdkmanager`（要求 `sdkmanager` 与 `policy.explicit_install`）
-- 创建（含自定义硬件）：`avdmanager`（要求 `avdmanager`、`emulator`、`adb` 与 `policy.file_operations`），备选 `android_cli`（要求 `android`、`emulator`、`adb`、标准 AVD 目录布局与 `policy.file_operations`）
-- 删除：`avdmanager`（要求 `avdmanager` 与 `adb`），备选 `android_cli`（要求 `android`、`adb` 与标准 AVD 目录布局）
-- 编辑、重命名/迁移、克隆与未完成计划恢复：`avd_files`（要求 `adb` 与 `policy.file_operations`）
-- 快照列表：`avd_files`
-- 快照保存与加载：`adb_emu_snapshot`（要求 `adb`）
-- 快照删除：`adb_emu_snapshot`（要求 `adb`），备选 `avd_files`（要求 `policy.file_operations`）
+## 主机
 
-当 `KitConfig.tool_preference.entries` 非空时，路由器以稳定排序将出现在偏好表中的候选提前（按偏好表顺序排列），未出现在偏好表中的候选保留原有相对顺序作为回退。第一个前提全部满足的候选成为能力的实现；都不满足时，能力汇总所有候选中未满足前提的 `Reason` 及各自的 `Remedy`。
+### 平台与 ABI
 
-## 异步边界
+`Platform` 只区分三档：`mac_os`、`linux`、`unsupported`。
+CPU 架构在执行时用 `uname` 读取，不在其他 crate 里按编译目标分支。
+Arm64 对应 ABI `arm64-v8a`。
+x86_64 对应 ABI `x86_64`。
+认不出的架构把 ABI 标成 `unavailable`。
 
-登录 shell、Java 探针和 Android CLI 通过统一进程执行层运行，受 `KitConfig.timeouts.command_seconds`（默认 30 秒）和进程组清理约束。平台描述、SDK 目录扫描和 `source.properties` 读取进入 Tokio blocking pool，不占用异步 worker。
+`Host.supported` 目前只在 macOS arm64 和 Linux arm64 上为真。
+其他组合仍会完成探测并返回能力矩阵。
+除 `environment`、`capabilities`、`refresh` 以外，能力带上 `platform_not_supported`。
 
-`Kit::new_async()` 和 `refresh()` 使用完整异步探测。同步的 `Kit::new()` 在独立运行时完成同一条探测路径，因此同步与异步构造不会生成语义不同的快照。
+### 硬件加速
+
+硬件加速写入 `snapshot.acceleration`：
+
+- macOS 读 `sysctlbyname("kern.hv_support")`，后端是 `hvf`。
+- Linux 打开 `/dev/kvm`，后端是 `kvm`。区分设备不存在和当前进程没有读写权限。
+
+它只挡住 `runtime_start` 和 `runtime_start_custom`。
+没有 `/dev/kvm` 时，包管理和 AVD 文件操作仍可做。
+
+## 路由 {#routing}
+
+### 能力与预检
+
+能力描述的是主机、工具和 `Policy` 这些静态条件。
+某台设备是否已启动、名字是否冲突、镜像是否已安装，留在对应操作的预检里。
+预检失败返回 `precondition_failed`，不返回空结果，也不留下一个挂起的 `Operation`。
+
+### 偏好顺序
+
+`ToolPreference.entries` 非空，且该能力有多个候选时，`Router` 把出现在表里的候选按表序提前。
+没出现的候选保持原来的相对顺序。
+第一个前提都满足的候选成为实现。
+都不满足时，能力收集各候选缺的 `Reason` 和 `Remedy`。
+表里没有的能力返回 `not_implemented`。
+
+### 默认候选
+
+主机 `supported` 为假时，下表除前三行以外都带 `platform_not_supported`。
+`environment`、`capabilities`、`refresh` 仍可用。
+
+| 能力 | 默认顺序 | 前提 |
+| --- | --- | --- |
+| `environment`、`capabilities`、`refresh` | `platform_probe` | 无 |
+| `packages_list_installed` | `installed_sdk_files` | 无 |
+| `packages_list_available` | `android_cli`，然后 `sdkmanager` | 对应工具可用 |
+| `packages_install`、`packages_remove`、`packages_update` | `android_cli`，然后 `sdkmanager` | 工具可用，且 `explicit_install` |
+| `devices_list`、`devices_get` | `avd_files` | 无 |
+| `devices_profiles` | `avdmanager`，然后 `android_cli` | 对应工具可用 |
+| `devices_plan_create`、`devices_plan_create_custom_hardware` | `avdmanager`，然后 `android_cli` | 见下 |
+| `devices_plan_edit`、`devices_plan_move`、`devices_plan_duplicate` | `avd_files` | `adb`，且 `file_operations` |
+| `devices_delete` | `avdmanager`，然后 `android_cli` | 见下 |
+| `runtime_running`、`runtime_boot_status` | `runtime_discovery` | `adb` |
+| `runtime_start`、`runtime_start_custom` | `emulator_binary` | 硬件加速、`emulator`、`adb` |
+| `runtime_stop`、`runtime_stop_all` | `adb_emu_kill`，然后 `android_cli` | 对应工具可用 |
+| `runtime_logs` | `avd_files` | 无 |
+| `snapshots_list` | `avd_files` | 无 |
+| `snapshots_save`、`snapshots_load` | `adb_emu_snapshot` | `adb` |
+| `snapshots_delete` | `adb_emu_snapshot`，然后 `avd_files` | `adb`。文件实现还要 `file_operations`。 |
+
+#### 创建设备
+
+创建设备的两个实现：
+
+- `avdmanager` 需要 `avdmanager`、`emulator`、`adb` 和 `file_operations`。
+- `android_cli` 需要 `android`、`emulator`、`adb`、标准 AVD 目录和 `file_operations`。
+
+标准 AVD 目录指设备位于 Android 用户目录下。
+Android CLI 会忽略单独的 `ANDROID_AVD_HOME`。
+
+#### 删除设备
+
+删除设备的两个实现：
+
+- `avdmanager` 需要 `avdmanager` 和 `adb`。
+- `android_cli` 需要 `android`、`adb` 和标准 AVD 目录。
+
+#### 未完成计划的恢复
+
+`recover_incomplete_plans` 不在上表里。
+它单独要求 `adb` 和 `file_operations`。
+
+## 刷新
+
+### 完整探测
+
+`Kit::new_async` 和 `Kit::refresh` 走完整探测。
+登录 shell、Java 探针和 `android --version` 受 `timeouts.command_seconds` 约束，默认 30 秒。
+平台描述、SDK 目录扫描和 `source.properties` 读文件走 Tokio blocking pool。
+
+`Kit::new` 在当前线程走同一条探测。
+同步构造和异步构造得到的快照语义相同。
+
+### 包变更之后
+
+`install`、`remove`、`update`，以及打开了 `implicit_install` 的创建设备，改完本地包之后只重扫 SDK 目录。
+这次刷新复用已有的 Java 结论，并重算能力矩阵。
+它不重新启动登录 shell，也不再执行 Java 探针或 `android --version`。
