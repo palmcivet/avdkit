@@ -15,4 +15,4 @@
 
 脚本需要 Rust、Swift 6 和完整 Xcode。产物写入忽略版本控制的 `target/`。实验不调用 Android 工具，也不创建或修改 AVD。
 
-这里保留的 `CancellationProbe` 只用于验证跨语言运行时行为，不是公开 API 设计。实测结论见 [`docs/findings/uniffi-swift.md`](../../docs/findings/uniffi-swift.md)。
+这里保留的 `CancellationProbe` 只用于验证跨语言运行时行为，不是公开 API 设计。实测结论见 [UniFFI 与 Swift 6](../../docs/development/findings/uniffi-swift.md)。

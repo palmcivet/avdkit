@@ -1,4 +1,4 @@
-# `cmdline-tools` 实测行为
+# cmdline-tools 实测行为
 
 实测环境：Podman Linux arm64 容器（Ubuntu 24.04，Eclipse Temurin OpenJDK `17.0.16`），`cmdline-tools` `20.0`（build `14742923`）与 `23.0`（build `16111833`）。
 

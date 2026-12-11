@@ -58,19 +58,19 @@ Android CLI 1.0.x 与 `sdkmanager` 20.0 均已实测在部分错误场景（如 
 
 ### Android CLI
 
-已实现版本号、`info sdk` 路径、`emulator create --list-profiles` 的六个预设机型、`sdk list --all` 的远程可安装包列表，以及首次运行未完成、AVD 不存在、名称冲突、SDK 包不存在、缺少远端仓库索引、更新触发降级和归档校验失败的错误识别。这些解析与错误分类均已接入环境探测、`Kit` 查询和长任务执行器。实测行为见 [Android CLI SDK 包管理](../findings/android-cli-sdk.md)、[Android CLI 模拟器与 AVD](../findings/android-cli-emulator.md) 与 [Android CLI 环境与调用](../findings/android-cli-environment.md)。
+已实现版本号、`info sdk` 路径、`emulator create --list-profiles` 的六个预设机型、`sdk list --all` 的远程可安装包列表，以及首次运行未完成、AVD 不存在、名称冲突、SDK 包不存在、缺少远端仓库索引、更新触发降级和归档校验失败的错误识别。这些解析与错误分类均已接入环境探测、`Kit` 查询和长任务执行器。实测行为见 [Android CLI SDK 包管理行为](../findings/android-cli-sdk.md)、[Android CLI 模拟器与 AVD 行为](../findings/android-cli-emulator.md) 与 [Android CLI 环境与调用行为](../findings/android-cli-environment.md)。
 
 ### sdkmanager
 
-已实现 `--list` 的可安装包解析（兼容经典管道对齐表格与新版空白分隔输出，跳过 `Loading local repository` 等进度帧及末尾 `Available Updates:` 区块）、流式进度条比例解析（将清单拉取与更新计算阶段映射为不定进度 `None`，将下载与解压阶段映射为 `0.0..=1.0` 比例），以及包不存在（含 `--uninstall` 退出码为 0 的 `Warning: Unable to find package`）、许可未接受跳过安装（退出码为 0）、远端索引不可用、Java 环境未就绪和校验和失败的错误分类。实测行为见 [cmdline-tools](../findings/cmdline-tools.md)。
+已实现 `--list` 的可安装包解析（兼容经典管道对齐表格与新版空白分隔输出，跳过 `Loading local repository` 等进度帧及末尾 `Available Updates:` 区块）、流式进度条比例解析（将清单拉取与更新计算阶段映射为不定进度 `None`，将下载与解压阶段映射为 `0.0..=1.0` 比例），以及包不存在（含 `--uninstall` 退出码为 0 的 `Warning: Unable to find package`）、许可未接受跳过安装（退出码为 0）、远端索引不可用、Java 环境未就绪和校验和失败的错误分类。实测行为见 [cmdline-tools 实测行为](../findings/cmdline-tools.md)。
 
 ### avdmanager
 
-已实现 `list device` 的完整机型定义解析（提取引号内的机型 ID、`Name:` 显示名称、`OEM :` 厂商与可选 `Tag :` 标签，支持含空格或括号的机型 ID 并推导 `FormFactor`），以及 `create avd` / `delete avd` 的成功校验和名称冲突、AVD 不存在、系统镜像无效、机型不存在、缺少 `emulator` 包、`hardware-properties.ini` 不可读与 Java 环境未就绪的错误分类。实测行为见 [cmdline-tools](../findings/cmdline-tools.md)。
+已实现 `list device` 的完整机型定义解析（提取引号内的机型 ID、`Name:` 显示名称、`OEM :` 厂商与可选 `Tag :` 标签，支持含空格或括号的机型 ID 并推导 `FormFactor`），以及 `create avd` / `delete avd` 的成功校验和名称冲突、AVD 不存在、系统镜像无效、机型不存在、缺少 `emulator` 包、`hardware-properties.ini` 不可读与 Java 环境未就绪的错误分类。实测行为见 [cmdline-tools 实测行为](../findings/cmdline-tools.md)。
 
 ### emulator
 
-已实现 `emulator -list-avds` 的名称解析与启动失败输出特征分类（识别非法参数、实例锁冲突、磁盘空间不足、系统镜像路径损坏、HVF / KVM 虚拟化加速失败及 GPU / EGL / Vulkan / gfxstream 初始化失败，同时要求子系统名称伴随明确失败谓词以排除正常启动日志）。`-list-avds` 解析器允许空列表，并过滤可能混入 stdout 的 `INFO`、`WARNING` 和 `ERROR` 日志行。设备列表与详情由 `avdfs` 读取，见[设备](../guide/devices.md)。
+已实现 `emulator -list-avds` 的名称解析与启动失败输出特征分类（识别非法参数、实例锁冲突、磁盘空间不足、系统镜像路径损坏、HVF / KVM 虚拟化加速失败及 GPU / EGL / Vulkan / gfxstream 初始化失败，同时要求子系统名称伴随明确失败谓词以排除正常启动日志）。`-list-avds` 解析器允许空列表，并过滤可能混入 stdout 的 `INFO`、`WARNING` 和 `ERROR` 日志行。设备列表与详情由 `avdfs` 读取，见[设备与机型](../../guide/devices.md)。
 
 ### adb
 

@@ -108,7 +108,7 @@ You can dry-run the same version locally before publishing. A dry run creates an
 1. Update the matching topic pages for the intended audience
     - `guide/` — how to use the library
     - `reference/` — contracts and schemas
-    - `explanation/` — architecture
-    - `internals/` — internal implementation
-2. Record observed behavior of official tools (`android`, `sdkmanager`, `avdmanager`, `emulator`, `adb`) under `docs/findings/`. Stick to reproducible facts; do not mix in library design decisions
+    - `development/explanation/` — architecture
+    - `development/internals/` — internal implementation
+2. Record observed behavior of official tools under `docs/development/findings/`. Stick to reproducible facts; do not mix in library design decisions
 3. If you change a public serializable shape in `model`, update the golden tests and `docs/reference/` together

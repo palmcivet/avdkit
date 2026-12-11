@@ -1,4 +1,4 @@
-# Android CLI 模拟器与 AVD 文件行为
+# Android CLI 模拟器与 AVD 行为
 
 实测环境：macOS arm64，Android CLI `1.0.15985488`（launcher `1.0.16261425`）、emulator `37.1.11`、platform-tools `37.0.1`。
 

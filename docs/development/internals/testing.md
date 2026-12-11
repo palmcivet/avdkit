@@ -17,7 +17,7 @@ Rust 调用方只依赖 `avdkit` 包。它重新导出的公共模型在 `model`
 
 其他 crate 是内部实现层，不构成支持调用方直接依赖的 Rust API。平台层内部使用的类型因此定义在 `platform`，而不是 `model`。
 
-会增长的公开枚举标注 `#[non_exhaustive]`，新增变体只需次版本号，见[错误](../reference/errors.md)。workspace 内的出口在匹配这些枚举时需要通配分支；FFI 的映射规则见 [Swift](../guide/swift.md)。
+会增长的公开枚举标注 `#[non_exhaustive]`，新增变体只需次版本号，见[错误](../../reference/errors.md)。workspace 内的出口在匹配这些枚举时需要通配分支；FFI 的映射规则见 [Swift 绑定](../../guide/swift.md)。
 
 `Error` 把罕见且较大的 `diagnostic` 装箱，使结构保持在 128 字节以内。所有 crate 都不再关闭 Clippy 的 `result_large_err` 检查，`model` 中有测试固定这一上限。
 

@@ -153,4 +153,4 @@ adb 不可用但 Android CLI 可用时，固定路由回退到 `android emulator
 
 启动、开机探测、停止命令和轮询使用同一个 `CancellationToken`。查询命令有短超时，可能挂起的 `emu avd name` 不会阻塞整个发现流程。
 
-新会话建立、进程身份查询和进程组信号只在 `platform` crate 中实现。未实现的平台上，这些原语返回“不支持”错误并映射为 `platform_not_supported`，不会静默报告成功。进程执行细节见[进程执行](../internals/process.md)。
+新会话建立、进程身份查询和进程组信号只在 `platform` crate 中实现。未实现的平台上，这些原语返回“不支持”错误并映射为 `platform_not_supported`，不会静默报告成功。进程执行细节见[进程执行](../development/internals/process.md)。

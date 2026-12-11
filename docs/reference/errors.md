@@ -1,4 +1,4 @@
-# 错误与 JSON
+# 错误
 
 所有出口共享 `model` 中的 `Error` 和字段命名。调用方应匹配稳定码，而不是解析底层工具文本。
 
@@ -36,7 +36,7 @@
 | `platform_not_supported` | 当前主机没有实现 |
 | `internal` | 库内部或底层 I/O 失败 |
 
-`ErrorCode` 标注 `#[non_exhaustive]`。Rust 调用方匹配时需要通配分支；Swift 把未知错误码映射为 `internal`，见 [Swift](../guide/swift.md)。
+`ErrorCode` 标注 `#[non_exhaustive]`。Rust 调用方匹配时需要通配分支；Swift 把未知错误码映射为 `internal`，见 [Swift 绑定](../guide/swift.md)。
 
 ## JSON 序列化
 

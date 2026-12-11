@@ -1,30 +1,30 @@
 <script setup lang="ts">
-import { onMounted, ref, useId, watch } from 'vue'
-import { useData } from 'vitepress'
+import { onMounted, ref, useId, watch } from 'vue';
+import { useData } from 'vitepress';
 
 const props = defineProps<{
-  code: string
-}>()
+  code: string;
+}>();
 
-const { isDark } = useData()
-const id = useId()
-const svg = ref('')
+const { isDark } = useData();
+const id = useId();
+const svg = ref('');
 
 async function renderDiagram() {
-  const mermaid = (await import('mermaid')).default
+  const mermaid = (await import('mermaid')).default;
   mermaid.initialize({
     startOnLoad: false,
     theme: isDark.value ? 'dark' : 'default',
-  })
+  });
   const { svg: rendered } = await mermaid.render(
     `mermaid-${id.replace(/[^a-zA-Z0-9_-]/g, '')}`,
-    decodeURIComponent(props.code),
-  )
-  svg.value = rendered
+    decodeURIComponent(props.code)
+  );
+  svg.value = rendered;
 }
 
-onMounted(renderDiagram)
-watch(isDark, renderDiagram)
+onMounted(renderDiagram);
+watch(isDark, renderDiagram);
 </script>
 
 <template>

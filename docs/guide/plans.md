@@ -43,7 +43,7 @@ let mut operation = kit.execute_plan(plan);
     - `policy.implicit_install` 为 `true` 时，预检先确认存在可用的包安装工具（`android_cli` 或 `sdkmanager`，不受 `policy.explicit_install` 限制）并按 `policy.license_acceptance` 检查 SDK 许可协议，随后在 `create` 步骤内自动下载并安装缺失镜像，并在操作结束后刷新 `Kit` 缓存的 SDK 状态。
 - `edit_device`、`move_device`、`duplicate_device` 基于 `avd_files` 实现，要求 `adb` 可用以便确认涉及的源或目标 AVD 均未在运行，并在写入前核对源文件完整性及目标名称、目标目录不冲突。
 
-运行判断与 `running()` 共用同一套发现逻辑，见[运行时](runtime.md)。`avdmanager` 与 Android CLI 的实测差异见 [cmdline-tools](../findings/cmdline-tools.md) 与 [Android CLI 环境变量](../findings/android-cli-environment.md)。
+运行判断与 `running()` 共用同一套发现逻辑，见[运行时](runtime.md)。`avdmanager` 与 Android CLI 的实测差异见 [cmdline-tools 实测行为](../development/findings/cmdline-tools.md) 与 [Android CLI 环境与调用行为](../development/findings/android-cli-environment.md)。
 
 同一进程先在对应的 `avd_root` 作用域下按涉及的全部 AVD ID（`avdmanager` 创建只含目标 ID，`android_cli` 创建含档位 ID 与目标 ID，迁移与克隆含源和目标 ID，排序去重后）取得进程内写锁，避免死锁与并发写冲突，同时允许同一进程内管理不同 `avd_root` 的多个 `Kit` 实例互不阻塞。随后在 AVD 根目录以原子 `create_new` 建立目录锁文件 `.<产品名>-<key>.lock`。锁文件记录持有者 PID；遇到已存在的锁时，只有能确认该 PID 已退出才回收重试，否则返回 `precondition_failed`。
 

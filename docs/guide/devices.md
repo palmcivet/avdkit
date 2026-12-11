@@ -61,7 +61,7 @@ Kit.profiles
 - `tool_output_unrecognized`：工具版本输出了尚未覆盖的格式
 - `internal`：启动或等待进程时发生其他 I/O 错误
 
-对于 `tool_output_unrecognized`，应把 `diagnostic` 中的 stdout、stderr 和退出状态连同本次已知调用参数录制为新的脱敏 fixture。驱动契约见[工具驱动](../internals/drivers.md)。
+对于 `tool_output_unrecognized`，应把 `diagnostic` 中的 stdout、stderr 和退出状态连同本次已知调用参数录制为新的脱敏 fixture。驱动契约见[工具驱动](../development/internals/drivers.md)。
 
 ## 设备列表与详情
 

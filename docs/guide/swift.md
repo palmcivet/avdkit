@@ -1,10 +1,10 @@
-# Swift
+# Swift 绑定
 
 Rust 门面和 Swift 绑定共享 `model` 中的稳定语义。Swift 出口只负责语言运行时适配，不重新解释 Android 工具输出。
 
 ## 引入依赖
 
-Swift 包支持 macOS 13 及以上（Apple Silicon `arm64`），直接通过 Swift Package Manager 引入仓库版本标签（`package` 为仓库名的小写形式，包名为 `Avdkit`）：
+Swift 包支持 macOS 13 及以上的 Apple Silicon。通过 Swift Package Manager 引入仓库版本标签，标签不带 `v` 前缀。包标识是仓库名的小写形式 `avdkit`，包名是 `Avdkit`：
 
 ```swift
 dependencies: [
@@ -14,7 +14,7 @@ targets: [
     .target(
         name: "App",
         dependencies: [
-            .product(name: "Avdkit", package: "<仓库名>"),
+            .product(name: "Avdkit", package: "avdkit"),
         ]
     ),
 ]
@@ -57,4 +57,4 @@ Swift 包在生成绑定上增加两个接口：
 
 两者在 Swift 任务或流终止时调用幂等的 `Operation.cancel()`。`value()` 使用 `withTaskCancellationHandler`，并在 Rust future 返回后调用 `Task.checkCancellation()`，因此调用方看到标准 `CancellationError`。
 
-UniFFI 生成的 Swift async 桥接不会自动传播 `Task.cancel()`。必须由手写易用层把 Swift 取消接到 `Operation.cancel()`。实测记录见 [UniFFI 与 Swift 6](../findings/uniffi-swift.md)。
+UniFFI 生成的 Swift async 桥接不会自动传播 `Task.cancel()`。必须由手写易用层把 Swift 取消接到 `Operation.cancel()`。实测记录见 [UniFFI 与 Swift 6](../development/findings/uniffi-swift.md)。

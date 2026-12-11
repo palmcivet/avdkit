@@ -1,21 +1,60 @@
-import { defineConfig } from 'vitepress'
+import { defineConfig, type DefaultTheme } from 'vitepress';
+
+const designSidebar: DefaultTheme.SidebarItem[] = [
+  {
+    text: '架构设计',
+    items: [
+      { text: '分层架构', link: '/development/explanation/architecture' },
+      { text: '环境与路由', link: '/development/explanation/environment' },
+    ],
+  },
+  {
+    text: '内部实现',
+    items: [
+      { text: '进程执行', link: '/development/internals/process' },
+      { text: '工具驱动', link: '/development/internals/drivers' },
+      { text: '测试', link: '/development/internals/testing' },
+    ],
+  },
+  {
+    text: '实测记录',
+    items: [
+      { text: 'cmdline-tools 实测行为', link: '/development/findings/cmdline-tools' },
+      {
+        text: 'Android CLI SDK 包管理行为',
+        link: '/development/findings/android-cli-sdk',
+      },
+      {
+        text: 'Android CLI 模拟器与 AVD 行为',
+        link: '/development/findings/android-cli-emulator',
+      },
+      {
+        text: 'Android CLI 环境与调用行为',
+        link: '/development/findings/android-cli-environment',
+      },
+      { text: 'UniFFI 与 Swift 6', link: '/development/findings/uniffi-swift' },
+    ],
+  },
+];
 
 export default defineConfig({
+  base: '/avdkit/',
   lang: 'zh-CN',
   title: 'avdkit',
-  description: 'Android 虚拟设备生命周期管理库',
+  description:
+    '可编程的 Android 虚拟设备（AVD）生命周期管理库，面向 Rust，并提供 Swift 绑定。',
   cleanUrls: true,
 
   markdown: {
     config(md) {
-      const defaultFence = md.renderer.rules.fence!
+      const defaultFence = md.renderer.rules.fence!;
       md.renderer.rules.fence = (tokens, idx, options, env, self) => {
-        const token = tokens[idx]
+        const token = tokens[idx];
         if (token.info.trim() === 'mermaid') {
-          return `<Mermaid code="${encodeURIComponent(token.content)}" />`
+          return `<Mermaid code="${encodeURIComponent(token.content)}" />`;
         }
-        return defaultFence(tokens, idx, options, env, self)
-      }
+        return defaultFence(tokens, idx, options, env, self);
+      };
     },
   },
 
@@ -23,9 +62,11 @@ export default defineConfig({
     nav: [
       { text: '使用指南', link: '/guide/getting-started', activeMatch: '^/guide/' },
       { text: '契约参考', link: '/reference/capabilities', activeMatch: '^/reference/' },
-      { text: '架构设计', link: '/explanation/architecture', activeMatch: '^/explanation/' },
-      { text: '内部实现', link: '/internals/process', activeMatch: '^/internals/' },
-      { text: '实测记录', link: '/findings/cmdline-tools', activeMatch: '^/findings/' },
+      {
+        text: '设计与实现',
+        link: '/development/explanation/architecture',
+        activeMatch: '^/development/',
+      },
     ],
 
     sidebar: {
@@ -50,41 +91,11 @@ export default defineConfig({
           items: [
             { text: '能力、原因与补救', link: '/reference/capabilities' },
             { text: 'JSON 数据契约', link: '/reference/json' },
-            { text: '错误与 JSON', link: '/reference/errors' },
+            { text: '错误', link: '/reference/errors' },
           ],
         },
       ],
-      '/explanation/': [
-        {
-          text: '架构设计',
-          items: [
-            { text: '分层架构', link: '/explanation/architecture' },
-            { text: '环境与路由', link: '/explanation/environment' },
-          ],
-        },
-      ],
-      '/internals/': [
-        {
-          text: '内部实现',
-          items: [
-            { text: '进程执行', link: '/internals/process' },
-            { text: '工具驱动', link: '/internals/drivers' },
-            { text: '测试', link: '/internals/testing' },
-          ],
-        },
-      ],
-      '/findings/': [
-        {
-          text: '实测记录',
-          items: [
-            { text: 'cmdline-tools', link: '/findings/cmdline-tools' },
-            { text: 'Android CLI SDK 包管理', link: '/findings/android-cli-sdk' },
-            { text: 'Android CLI 模拟器与 AVD', link: '/findings/android-cli-emulator' },
-            { text: 'Android CLI 环境与调用', link: '/findings/android-cli-environment' },
-            { text: 'UniFFI 与 Swift 6', link: '/findings/uniffi-swift' },
-          ],
-        },
-      ],
+      '/development/': designSidebar,
     },
 
     search: {
@@ -124,4 +135,4 @@ export default defineConfig({
     lightModeSwitchTitle: '切换到浅色模式',
     darkModeSwitchTitle: '切换到深色模式',
   },
-})
+});

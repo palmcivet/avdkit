@@ -11,7 +11,7 @@
 - `Option<T>` 写成值或 `null`。例外：`IncompletePlan.backup_root` 为 `null` 时省略该键，缺键反序列化为 `null`。
 - 下列位置在键缺失时使用默认值：`EnvironmentSnapshot.incomplete_plans`（空数组）、`Device.hardware`（全部覆盖项为 `null`）、`StartOptions`（未给出的布尔字段为 `false`，`snapshot` 为 `null`）。`HardwareConfig` 一旦作为对象出现，十一个键都必须在场。
 - 整数与布尔值使用 JSON 数字和布尔值。`Event::Progress.ratio` 是 `0` 到 `1` 的数字，或表示不确定进度的 `null`。
-- 会随工具或操作增长的枚举标注 `#[non_exhaustive]`。JSON 只列出当前变体；Rust 反序列化遇到未知标签会失败。Swift 对 `Event` 与 `OperationResult` 把整段 JSON 放进 `unknown`，见 [Swift](../guide/swift.md)。
+- 会随工具或操作增长的枚举标注 `#[non_exhaustive]`。JSON 只列出当前变体；Rust 反序列化遇到未知标签会失败。Swift 对 `Event` 与 `OperationResult` 把整段 JSON 放进 `unknown`，见 [Swift 绑定](../guide/swift.md)。
 
 枚举有三种写法：
 
@@ -23,7 +23,7 @@
 
 ## `Field`
 
-工具没有统一提供的信息用三态字段，而不是 `null` 或空串。语义见[概念](../guide/concepts.md)。
+工具没有统一提供的信息用三态字段，而不是 `null` 或空串。语义见[核心概念](../guide/concepts.md)。
 
 ```json
 { "state": "present", "value": "arm64-v8a" }

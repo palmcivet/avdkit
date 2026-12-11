@@ -1,8 +1,6 @@
-# 概念
+# 核心概念
 
-avdkit 在调用官方工具之前先回答三个问题：当前主机有哪些工具和路径、这个操作现在能否执行、调用方是否允许相应副作用。真正执行时，领域操作再选择工具、构造命令、验证输出，并把工具特有结果转换为稳定的公共模型。
-
-配置细节见[策略](policy.md)。分层与 crate 边界见[架构](../explanation/architecture.md)。
+本文介绍 avdkit 的三个核心概念：能力、策略和预检。
 
 ## 三个判断
 
@@ -56,7 +54,7 @@ let profiles = kit.profiles().await?;
 - `snapshot.diagnostics`：不阻止探测完成的来源冲突和探针失败
 - `capabilities`：基于这份快照推导的能力矩阵
 
-环境变量、PATH 或 SDK 内容变化后调用 `kit.refresh().await?`。`refresh()` 完整重建快照和能力矩阵，不做局部修改。一次领域操作始终基于一份一致的环境描述。探测规则见[环境与路由](../explanation/environment.md)。
+环境变量、PATH 或 SDK 内容变化后调用 `kit.refresh().await?`。`refresh()` 完整重建快照和能力矩阵，不做局部修改。一次领域操作始终基于一份一致的环境描述。探测规则见[环境与路由](../development/explanation/environment.md)。
 
 ## 先查能力，再展示或调用
 
@@ -87,7 +85,7 @@ match profile_capability.state {
 }
 ```
 
-即使调用方没有预先查询，具体方法也会再次检查能力。能力查询适合产品展示和调度，但不是安全检查的替代品。完整列表见[能力](../reference/capabilities.md)。
+即使调用方没有预先查询，具体方法也会再次检查能力。能力查询适合产品展示和调度，但不是安全检查的替代品。完整列表见[能力、原因与补救](../reference/capabilities.md)。
 
 ## 三种操作形态
 

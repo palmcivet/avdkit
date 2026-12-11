@@ -1,10 +1,10 @@
-# 架构
+# 分层架构
 
 本文解释代码为什么这样分层，以及一次调用如何从公开 API 到达 Android 官方工具。
 
 ## 心智模型
 
-avdkit 不是 Android CLI 的参数转发器。它在调用官方工具之前先回答三个问题：
+avdkit 把 Android 官方 CLI 工具封装成一套可查询、可回滚、可信赖的 AVD 生命周期接口。它在调用官方工具之前先回答三个问题：
 
 1. 当前主机有哪些工具和路径？
 2. 这个操作现在能否执行，不能时缺什么？
@@ -33,13 +33,11 @@ flowchart LR
 4. `process` 负责超时、输出捕获和进程组清理。
 5. 驱动验证输出格式，`core` 将结果转换为统一的 `Profile` 列表。
 
-调用方视角见[概念](../guide/concepts.md)。
-
 ## 分层
 
 ### 公共契约：`model`
 
-`model` 定义所有出口共用的记录、枚举、错误码、能力和计划。这里的类型可以序列化，但不执行 I/O，也不依赖 workspace 中的其他 crate。JSON 形状见 [JSON 数据契约](../reference/json.md)。
+`model` 定义所有出口共用的记录、枚举、错误码、能力和计划。这里的类型可以序列化，但不执行 I/O，也不依赖 workspace 中的其他 crate。JSON 形状见 [JSON 数据契约](../../reference/json.md)。
 
 字段进入 `model`，意味着 Rust API 和语言绑定要共享它的语义。工具临时输出不应直接进入这一层。
 
@@ -116,4 +114,4 @@ model     → 无 workspace 依赖
 - 运行实例、开机状态、启动与停止
 - AVD 快照列表、保存、加载、删除与快速启动快照失效清理
 
-未满足前提或受策略限制的路径返回结构化的 `capability_unavailable` 或 `precondition_failed`，而不是空结果或挂起的任务。清单见[能力](../reference/capabilities.md)。
+未满足前提或受策略限制的路径返回结构化的 `capability_unavailable` 或 `precondition_failed`，而不是空结果或挂起的任务。清单见[能力、原因与补救](../../reference/capabilities.md)。
