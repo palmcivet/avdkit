@@ -38,6 +38,7 @@ ESCAPED=$(printf '%s' "$URL" | sed 's/\\/\\\\/g; s/"/\\"/g')
 
 rm -rf "$DIST"
 mkdir -p "$DIST/Sources/Avdkit"
+cp "$ROOT/LICENSE" "$DIST/LICENSE"
 cp "$GENERATED" "$DIST/Sources/Avdkit/Generated.swift"
 cp "$CONVENIENCE" "$DIST/Sources/Avdkit/Operation+AsyncSequence.swift"
 
@@ -69,6 +70,7 @@ EOF
 
 FILES=$(find "$DIST" -type f | sed "s|^$DIST/||" | sort)
 EXPECTED=$(printf '%s\n' \
+    "LICENSE" \
     "Package.swift" \
     "Sources/Avdkit/Generated.swift" \
     "Sources/Avdkit/Operation+AsyncSequence.swift")

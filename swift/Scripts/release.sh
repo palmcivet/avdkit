@@ -144,6 +144,7 @@ tree=$(GIT_INDEX_FILE=$index git write-tree)
 
 files=$(git ls-tree -r --name-only "$tree" | sort)
 wanted=$(printf '%s\n' \
+    "LICENSE" \
     "Package.swift" \
     "Sources/Avdkit/Generated.swift" \
     "Sources/Avdkit/Operation+AsyncSequence.swift")

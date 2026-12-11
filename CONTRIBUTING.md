@@ -56,6 +56,8 @@ When `DEVELOPER_DIR` is unset, `swift/Scripts/_xcode.sh` selects the newest loca
 
 ### Documentation site preview and build
 
+Preview and build from `docs/`. Use Node.js 22 and pnpm 9, the same versions **Publish** installs. `base` in `docs/.vitepress/config.mts` is `/avdkit/`, and the local URLs include that prefix.
+
 ```sh
 cd docs
 pnpm install
@@ -75,7 +77,7 @@ The same repository serves Rust and Swift consumers through two non-conflicting 
 - Swift:
     - Versioned via Swift Package Manager
     - Unprefixed semver tags, **`MAJOR.MINOR.PATCH`** (for example `0.1.0`), pointing at the dedicated `release/swift` branch
-    - `release/swift` contains only `Package.swift`, `Sources/Avdkit/Generated.swift`, and `Sources/Avdkit/Operation+AsyncSequence.swift`—no Rust sources
+    - `release/swift` contains only `LICENSE`, `Package.swift`, `Sources/Avdkit/Generated.swift`, and `Sources/Avdkit/Operation+AsyncSequence.swift`—no Rust sources
     - Prebuilt binaries ship on the GitHub Release of the same name; the release version matches the Swift package version
 
 ### Publishing
@@ -103,12 +105,28 @@ You can dry-run the same version locally before publishing. A dry run creates an
 
 ## Documentation
 
-`docs/` is for library users and library developers. It does not record repository housekeeping, schedules, or transitional development notes. Whenever you finish a feature or fix a behavioral discrepancy, update `docs/` in the same change:
+`docs/` is for library users and library developers. It does not record repository housekeeping, schedules, or transitional development notes.
 
-1. Update the matching topic pages for the intended audience
-    - `guide/` — how to use the library
-    - `reference/` — contracts and schemas
-    - `development/explanation/` — architecture
-    - `development/internals/` — internal implementation
-2. Record observed behavior of official tools under `docs/development/findings/`. Stick to reproducible facts; do not mix in library design decisions
-3. If you change a public serializable shape in `model`, update the golden tests and `docs/reference/` together
+Whenever you finish a feature or fix a behavioral discrepancy, update `docs/` in the same change. Put behavioral explanation in the docs instead of long comments in code.
+
+Update the page for that audience. One page covers one job:
+
+- `guide/` — how to use the library
+- `reference/` — stable contracts. If a serializable shape in `model` changes, update the golden tests and this section together
+- `development/` — development notes
+    - `explanation/` — why the design is this way
+    - `internals/` — what the implementation does, so a new maintainer can follow the behavior
+    - `findings/` — observed behavior of official tools. Record reproducible facts only. Do not mix in library design decisions
+
+When writing:
+
+- Check the code first. Do not describe behavior the code does not have
+- Use ordinary technical terms, plus public types and command names. Do not coin terms
+- Do not keep an index of source paths and private functions. Naming what a crate is responsible for is fine
+- Prefer short sentences over long paragraphs, and do not paste large blocks of code
+
+Headings:
+
+- Each page has one title
+- Second-level headings are the main parts of the page. Third-level headings are topics inside a part. Use a fourth level only when a topic still splits. Do not go deeper than that
+- A heading has at least two child headings, or none. If it would have only one child, fold that child into the parent
