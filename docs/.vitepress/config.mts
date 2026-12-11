@@ -44,6 +44,7 @@ export default defineConfig({
   description:
     '可编程的 Android 虚拟设备（AVD）生命周期管理库，面向 Rust，并提供 Swift 绑定。',
   cleanUrls: true,
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/avdkit/hero.svg' }]],
 
   markdown: {
     config(md) {

@@ -1,156 +1,146 @@
 # 运行时
 
-运行时闭环组合 adb、平台发现文件和 emulator 进程。公开 API 不依赖 Android CLI 的对齐表格，也不把残留锁文件单独当作运行证据。
+本文说明怎么查看已启动的模拟器、启动、停止，以及管理快照。公开结果不依赖 Android CLI 的对齐表格，也不把残留锁文件单独当成设备已启动的证据。
 
-当前实现的运行时闭环覆盖 **macOS arm64** 与 **Linux arm64**。其他平台或架构可以完成环境探测，但领域能力包含 `platform_not_supported`。
+支持 macOS arm64 和 Linux arm64。其他平台或架构可以完成环境探测，但这些能力带 `platform_not_supported`。
 
 ```rust
-use avdkit::{SnapshotId, StartOptions};
-
 let instances = kit.running().await?;
 let status = kit.boot_status(&id).await?;
 let start = kit.start(id.clone(), StartOptions::default());
 let stop = kit.stop(id.clone());
-let stop_all = kit.stop_all();
-
-let snapshots = kit.list_snapshots(&id).await?;
-let snap = SnapshotId::new("ci_ready")?;
-let save = kit.save_snapshot(id.clone(), snap.clone());
-let load = kit.load_snapshot(id.clone(), snap.clone());
-let delete = kit.delete_snapshot(id, snap);
 ```
 
-## 运行实例发现
+## 已启动的实例
 
-环境快照中的 `paths.runtime_root` 由平台层提供：macOS 使用 `~/Library/Caches/TemporaryItems/avd/running`，Linux 优先使用 `$XDG_RUNTIME_DIR/avd/running`（未设置或为空时回退 `~/.cache/avd/running`），其中 `pid_<pid>.ini` 记录 `avd.id`、`port.serial` 等值。
+发现文件目录在 `paths.runtime_root`。macOS 是 `~/Library/Caches/TemporaryItems/avd/running`。Linux 优先用 `$XDG_RUNTIME_DIR/avd/running`。该变量为空时，用 `~/.cache/avd/running`。其中 `pid_<pid>.ini` 记录 `avd.id`、`port.serial` 等。
 
-`running()` 先执行 `adb devices -l`，再按以下顺序确定每个 emulator serial 的 AVD ID：
+`running()` 先执行 `adb devices -l`，再为每个 emulator serial 确定 AVD ID：
 
-1. 使用 serial 对应的发现文件，并确认文件名中的 PID 仍属于 emulator 进程
-2. 对 adb 状态为 `device` 的实例读取 `ro.boot.qemu.avd_name`
-3. 最后用两秒超时调用 `adb emu avd name`
+1. 用 serial 对应的发现文件，并确认文件名里的 PID 仍是 emulator。
+2. 对 adb 状态为 `device` 的实例读取 `ro.boot.qemu.avd_name`。
+3. 最后用两秒上限调用 `adb emu avd name`。
 
-失效发现文件被忽略。发现文件提供可靠 PID 时，`RunningInstance.pid` 为 `present`；通过 adb 回退得到名称时 PID 为 `unavailable`。离线实例只有在仍有有效发现文件时才能返回。
+库忽略失效的发现文件。发现文件给出可靠 PID 时，`RunningInstance.pid` 为 `present`。只从 adb 得到名称时，PID 为 `unavailable`。未连上 adb 的实例，只有仍有有效发现文件时才会返回。
 
-## 进程身份
-
-emulator 崩溃后，发现文件可能残留，文件名中的 PID 之后可能被系统分配给无关进程。仅凭 PID 存活就发信号，会误杀用户的其他进程。因此每次采信发现文件、判断停止是否完成、发送 SIGTERM 或 SIGKILL 之前，都通过平台层读取该 PID 当前的可执行文件：只有文件名等于平台的 emulator 可执行文件名，或以 `qemu-system-` 开头时，才视为 emulator。macOS 使用 `proc_pidpath`，Linux 读取 `/proc/<pid>/exe`；其他平台返回 `platform_not_supported`，而不是假定进程不存在。
+发现文件可能在模拟器退出后留下。文件名里的 PID 后来可能属于别的程序。所以采信发现文件、判断是否已退出、发送 `SIGTERM` 或 `SIGKILL` 之前，库都读取该 PID 当前的可执行文件。只有文件名等于本机的 `emulator`，或以 `qemu-system-` 开头，才当成 emulator。其他平台上，这个查询返回 `platform_not_supported`，而不是假定进程不存在。
 
 ## 开机状态
 
-`boot_status()` 没有找到实例时返回 `offline`；adb 尚未进入 `device` 状态或系统服务尚未就绪时返回 `booting`；超过连接或开机时间上限仍未就绪时返回 `stuck`。
+`boot_status()` 没有找到实例时返回 `offline`。adb 还不是 `device`，或系统服务还没就绪时，返回 `booting`。超过连接或开机时限仍未就绪时，返回 `stuck`。
 
 `ready` 同时要求：
 
-- `getprop sys.boot_completed` 输出 `1`
-- `pm path android` 成功并返回 Android framework 包路径
+- `getprop sys.boot_completed` 的输出是 `1`。
+- `pm path android` 成功，并返回 framework 包路径。
 
-`stuck` 通过存活发现文件的年龄无状态判定：模拟器进程存活但超过 60 秒仍未在 adb 进入 `device` 状态，或进入 `device` 状态后超过 300 秒仍未满足上述两项就绪条件时，报告 `stuck`。同一 AVD 存在多个实例时，任一实例处于 `stuck` 优先报告 `stuck`，否则任一实例尚未就绪时报告 `booting`。
+`stuck` 看发现文件的年龄，不在库里保存额外状态。默认下，进程还在、但超过 60 秒仍未在 adb 里变成 `device`，就是 `stuck`。已经是 `device`、但超过 300 秒仍不满足上面两项，也是 `stuck`。同一 AVD 有多个实例时，有一个 `stuck` 就报告 `stuck`。否则有一个还没就绪就报告 `booting`。
 
-开机期间的 offline、暂时 not found、命令失败或服务尚未发布都视为未就绪，而不是立即把启动操作判为工具错误。
+启动过程中的 offline、暂时找不到、命令失败或服务还没发布，都当成未就绪。不会立刻把启动判成工具错误。
 
-## 脱离启动与启动选项
+`boot_seconds` 可以改 300 秒这个窗口。若把它设得比 60 秒更小，上面的 60 秒也会缩短到同一个值。见 [策略与配置](policy.md)。
 
-`runtime_start` 与 `runtime_start_custom` 同时要求宿主机硬件虚拟化加速就绪（macOS `Hypervisor.framework` 或 Linux 可读写的 `/dev/kvm`）、`emulator` 与 `adb` 可用；缺少硬件加速或当前用户无 `/dev/kvm` 读写权限时，能力状态与 `start()` 立即返回 `capability_unavailable`（原因码 `acceleration_unavailable` 并附带补救建议），不会盲目拉起模拟器。
+## 启动
 
-默认启动直接执行 `emulator -avd <id>`（能力 `runtime_start`）；传入非默认 `StartOptions` 时检查 `runtime_start_custom` 并追加对应参数：
+`runtime_start` 和 `runtime_start_custom` 要求硬件加速、`emulator` 和 `adb` 都可用。macOS 看 Hypervisor.framework。Linux 看当前用户能否读写 `/dev/kvm`。不满足时，能力和 `start()` 都返回 `capability_unavailable`，原因码是 `acceleration_unavailable`。库不会因此去启动模拟器。
 
-- `snapshot: Some(id)`：预检确认 `<avd>.avd/snapshots/<id>/snapshot.pb` 清单文件存在后传入 `-snapshot <id>`；快照不存在或未完整落盘时在启动前返回 `precondition_failed`
-- `cold: true`：传入 `-no-snapshot-load`
-- `no_snapshot_save: true`：传入 `-no-snapshot-save`
-- `wipe_data: true`：传入 `-wipe-data`
-- `headless: true`：传入 `-no-window`
-- `multi_instance: true`：在 `5554..=5584` 偶数端口范围内跳过已发现实例与同进程并发预留端口，并通过本地回环绑定验证 `(port, port + 1)` 端口对空闲后传入 `-port <port> -read-only`
+默认选项执行 `emulator -avd <id>`，能力是 `runtime_start`。非默认的 `StartOptions` 检查 `runtime_start_custom`，并追加参数：
 
-选项组合在启动前执行静态校验：
+- `snapshot: Some(id)`：先确认 `snapshots/<id>/snapshot.pb` 存在，再传 `-snapshot <id>`。快照不存在或没写完时，启动前返回 `precondition_failed`。
+- `cold: true`：`-no-snapshot-load`。
+- `no_snapshot_save: true`：`-no-snapshot-save`。
+- `wipe_data: true`：`-wipe-data`。
+- `headless: true`：`-no-window`。
+- `multi_instance: true`：在 `5554..=5584` 的偶数端口里找空闲的 `(port, port + 1)`，再传 `-port <port> -read-only`。
 
-- `wipe_data` 与 `multi_instance` 互斥：`-read-only` 以只读共享底层数据镜像为前提，不能同时重置数据分区，组合传入返回 `invalid_input`
-- `cold` 与 `snapshot` 互斥：不能同时禁用快照加载又指定要加载的命名快照，组合传入返回 `invalid_input`
-- `wipe_data` 与 `snapshot` 互斥：不能同时重置用户数据分区又从已保存快照恢复状态，组合传入返回 `invalid_input`
+下面的组合在启动前返回 `invalid_input`：
 
-平台层让 emulator 成为新会话首进程，因此启动它的调用进程、Rust future 或宿主应用退出后，模拟器不会因继承父进程组而被终止。
+- `wipe_data` 和 `multi_instance`。只读共享不能同时清空数据分区。
+- `cold` 和 `snapshot`。不能既不加载快照、又指定要加载的快照。
+- `wipe_data` 和 `snapshot`。不能既清空用户数据、又从快照恢复。
 
-stdin 连接空设备，stdout 与 stderr 分别写入库数据目录 `<data_root>/logs/<id>/`（多实例下为 `<data_root>/logs/<id>/port-<port>/`）下的日志文件，不创建无人读取的管道。启动操作依次等待：
+模拟器放在新会话里启动。启动它的进程、future 或宿主应用退出后，模拟器继续留着。标准输出和标准错误写到 `<data_root>/logs/<id>/`。多实例时写到 `<data_root>/logs/<id>/port-<port>/`。
 
-1. 存活的发现文件，预设超时 15 秒
-2. adb 中对应的 serial，预设超时 60 秒
-3. 两项开机条件，预设总超时 300 秒（可通过 `KitConfig.timeouts.boot_seconds` 覆盖；若小于 15 秒或 60 秒，前两阶段窗口自动同步收敛）
+然后依次等待：
 
-使用默认选项且目标已经运行时，不启动第二个进程，而是按同样的开机条件等待现有实例就绪，预设超时同为 300 秒（或 `boot_seconds`）；等待期间实例消失则返回 `launch_failed`。因此 `DeviceStarted` 始终表示 Android 已就绪，与实例是否由本次调用启动无关。若传入了非默认的 `cold`、`no_snapshot_save`、`snapshot`、`wipe_data` 或 `headless`（且未启用 `multi_instance`）而目标已在运行，则返回 `device_running`，避免静默忽略调用方请求的启动方式。启用 `multi_instance` 时始终启动新实例，并按本次分配的端口与进程 PID 追踪该实例。
+1. 有效的发现文件。默认 15 秒。
+2. adb 里出现对应 serial。默认 60 秒。
+3. 上面两项开机条件。默认一共 300 秒，可用 `boot_seconds` 覆盖。若 `boot_seconds` 小于 15 或 60，前两段也会缩短到这个值。
 
-本次启动的 emulator 在等待期间提前退出或阶段超时时，执行器会结合当前所处启动阶段与捕获的 `stdout` / `stderr` 尾部特征进行归因，将日志和退出状态放入 `Diagnostic`：
+默认选项下，目标已经启动时，不再启动第二个进程，而是等待现有实例就绪。等待期间实例消失，返回 `launch_failed`。因此 `DeviceStarted` 表示 Android 已就绪，不表示一定是这次调用启动的。
 
-- 命中锁冲突特征（如 `Running multiple emulators with the same AVD`）时，会复核是否存在其他存活的同 AVD 进程：若确实存在运行实例则返回 `device_running`（建议 `runtime_stop` 或启用 `multi_instance`），若无存活进程则归因为 `launch_failed`（原因码 `stale_lock`，附带清理残留 `*.lock` 文件的命令建议）
-- 命中宿主机虚拟化故障（如 `/dev/kvm: Permission denied` 或 HVF 初始化失败）时，归因为 `launch_failed`（原因码 `acceleration_unavailable` 并附带宿主机对应的修复命令）
-- 命中 GPU / EGL / Vulkan / gfxstream 初始化失败（含进程未退出而卡死在发现或开机阶段的情形）时，归因为 `launch_failed`（原因码 `gpu_initialization_failed`，建议通过 `devices_plan_edit` 切换为软件渲染 `swiftshader_indirect`）
-- 命中非法命令行参数、磁盘空间不足或系统镜像路径损坏时，分别附加 `invalid_arguments`、`insufficient_disk_space` 或指向 `packages_install` 的 `capability_unavailable` 原因与补救建议
-- 归因遵循阶段因果约束：例如一旦模拟器已在 `adb` 连接并进入系统服务等待阶段，命令行参数、文件锁、系统镜像与硬件虚拟化加速在物理上均已就绪，不会因正常启动日志中的子系统名称被误判为早期故障
+若指定了非默认的 `cold`、`no_snapshot_save`、`snapshot`、`wipe_data` 或 `headless`，且没有开 `multi_instance`，而目标已经启动，则返回 `device_running`。这样不会悄悄忽略你要的启动方式。`multi_instance` 总是再启动一个实例，并按这次的端口和 PID 跟踪它。
 
-超时或取消会强制清理本次启动的进程组；已在运行的实例不属于本次操作，不会被清理。
+这次启动的进程若提前退出或某段超时，错误是 `launch_failed`，细节在 `Diagnostic` 和 `reasons` 里：
 
-## 模拟器日志查询
+- 锁冲突，且确实还有另一个同名实例：`device_running`。可以先 `stop`，或改用 `multi_instance`。
+- 锁冲突，但没有活着的实例：原因码 `stale_lock`。补救是清掉残留的 `*.lock`。
+- 虚拟化失败，例如 `/dev/kvm` 没有权限，或 HVF 初始化失败：`acceleration_unavailable`。
+- GPU、EGL、Vulkan 或 gfxstream 初始化失败：`gpu_initialization_failed`。可以用 `devices_plan_edit` 改成 `swiftshader_indirect`。
+- 非法参数、磁盘空间不足、系统镜像路径损坏：分别是 `invalid_arguments`、`insufficient_disk_space`，或指向 `packages_install` 的 `capability_unavailable`。
 
-`emulator_logs(&id, tail_lines)`（能力 `runtime_logs`，实现名 `avd_files`）读取库数据目录 `<data_root>/logs/<id>/` 下该 AVD 最近一次运行（含默认实例或 `port-<port>/` 多实例子目录）捕获的 `stdout.log` 与 `stderr.log`：
+已经连上 adb、进入等待系统服务之后，库不会再把日志里的子系统名字当成上面的早期失败。
 
-- 返回 `EmulatorLogs`，包含 `stdout_path`、`stderr_path`（`Field<PathBuf>`）以及按行截断的尾部内容 `stdout_tail`、`stderr_tail`（`Field<String>`）
-- `tail_lines` 为 `None` 时默认读取最后 200 行；传入 `Some(0)` 返回 `invalid_input`
-- 目标 AVD 索引存在但尚未启动过时，路径与尾部字段均为 `unavailable`；索引与日志均不存在时返回 `device_not_found`
-- 调用 `delete_device(id)` 删除设备时会一并清理该 AVD 对应的日志目录
+超时或取消会停掉这次启动的进程组。库不停掉这次操作开始之前就存在的实例。
 
-## 停止与强制终止
+## 停止
 
-默认优先路由到 `adb_emu_kill`（可通过 `KitConfig.tool_preference` 改为优先使用 `android_cli`）。有 adb 且选中 `adb_emu_kill` 时，`stop(id)` 对该 AVD 下所有已发现运行实例执行 `adb -s <serial> emu kill`，随后同时等待 serial 从 adb 消失以及发现文件中的 emulator 进程退出。两项都满足才报告成功。PID 已被无关进程复用时视为 emulator 已退出，也不会收到信号；若实例没有已知宿主 PID（仅通过 adb 回退识别），优雅等待超时后直接返回 `timeout`，不会进行无效的信号升级等待。
+默认实现是 `adb_emu_kill`。`tool_preference` 可以改成优先 `android_cli`。
 
-优雅停止十秒（可通过 `KitConfig.timeouts.stop_seconds` 覆盖）后仍未完成时：
+选中 `adb_emu_kill` 时，`stop(id)` 对该 AVD 下每个已发现实例执行 `adb emu kill`。然后等待 serial 从 adb 消失，并且发现文件里的 emulator 进程退出。两项都满足才算成功。别的程序已经占用这个 PID 时，库视为 emulator 已退出，也不会向它发信号。实例没有已知 PID 时，优雅等待超时后直接返回 `timeout`，不再发信号。
 
-1. 发送 `Warning`，说明强制停止可能损坏快照
-2. 向模拟器进程组发送 SIGTERM，再等待五秒
-3. 仍未退出则发送 SIGKILL，再等待五秒
-4. 进程退出后，仅对实际收到强制信号的 AVD 清理 `default_boot` 快速启动快照（删除 `snapshots/default_boot`、`read-snapshot.txt` 与 `snapshot.trace`），防止下次启动恢复损坏的状态
+默认再等 10 秒，可用 `stop_seconds` 覆盖。仍未退出时：
 
-adb 不可用但 Android CLI 可用时，固定路由回退到 `android emulator stop <id>`，仍用存活发现文件中的 PID 确认退出并在需要时升级信号。已经停止的目标按幂等成功处理。
+1. 发出 `Warning`。强制停止可能损坏快照。
+2. 向进程组发送 `SIGTERM`，再等 5 秒。
+3. 仍未退出则发送 `SIGKILL`，再等 5 秒。
+4. 只有实际收到强制信号的 AVD，才会清掉 `default_boot` 快速启动快照，避免下次启动恢复损坏的状态。
 
-`stop_all()`（能力 `runtime_stop_all`）使用同一停止与信号升级策略停止当前发现的全部运行实例，完成后返回 `OperationResult::DevicesStopped { ids }`；其中优雅退出的实例保留各自的 `default_boot` 快照，只有被信号强制终止的实例才会失效其快速启动快照。无运行实例时幂等返回空列表。
+没有 adb、但有 `android` 时，改用 `android emulator stop <id>`。仍然用发现文件里的 PID 确认退出，并在需要时升级信号。目标已经停止时，再调用一次也算成功。
 
-## 快照管理
+`stop_all()` 用同一套规则停止当前发现的全部实例。结果是 `DevicesStopped { ids }`。自己退出的实例保留 `default_boot`。收到强制信号的实例会让快速启动快照失效。没有已启动实例时，返回空列表。
 
-`SnapshotId` 在构造和反序列化时执行校验：不能为空，不能以 `.` 或 `-` 开头，不能包含 `/`、`\`、空白字符、控制字符、引号（`'`、`"`）或 `;`。
+## 日志
+
+`emulator_logs(&id, tail_lines)` 的能力是 `runtime_logs`，实现是 `avd_files`。它读取 `<data_root>/logs/<id>/` 下最近一次的 `stdout.log` 和 `stderr.log`。多实例时包含 `port-<port>/`。
+
+- 返回路径和按行截断的尾部。路径和尾部都是 `Field`。
+- `tail_lines` 为 `None` 时读最后 200 行。`Some(0)` 返回 `invalid_input`。
+- 索引在、但还没启动过时，路径和尾部都是 `unavailable`。索引和日志都不在时，返回 `device_not_found`。
+- `delete_device(id)` 会一并删除该设备的日志目录。
+
+## 快照
+
+`SnapshotId` 不能为空，不能以 `.` 或 `-` 开头，也不能包含 `/`、`\`、空白、控制字符、引号或分号。
 
 ### 列表
 
-`list_snapshots(&id)`（能力 `snapshots_list`，实现名 `avd_files`）直接扫描 `<avd>.avd/snapshots/` 下的子目录，不要求模拟器正在运行，也不依赖外部工具：
+`list_snapshots(&id)` 的能力是 `snapshots_list`，实现是 `avd_files`。它扫描 `<avd>.avd/snapshots/`，不要求模拟器已启动。
 
-- 目标 AVD 索引不存在时返回 `device_not_found`
-- `snapshots/` 目录不存在时返回空列表
-- 仅将包含 `snapshot.pb` 清单文件的子目录视为有效快照，忽略非目录项、非法快照名、未完整落盘的残缺目录以及扫描期间被并发删除的条目
-- 递归累加每个快照目录内普通文件的字节数，填入 `Snapshot.size_bytes`（`Field<u64>`），并按快照 ID 排序返回
+- 没有该设备的索引时，返回 `device_not_found`。
+- 没有 `snapshots/` 目录时，返回空列表。
+- 只有含 `snapshot.pb` 的子目录算有效快照。非法名字、没写完的目录，以及扫描期间消失的条目，都会跳过。
+- `size_bytes` 是该目录里普通文件的字节总和。结果按快照 ID 排序。
 
-### 保存与加载
+### 保存和加载
 
-`save_snapshot(id, snapshot)`（能力 `snapshots_save`）和 `load_snapshot(id, snapshot)`（能力 `snapshots_load`）通过 `adb_emu_snapshot` 实现，返回 `Operation`：
+`save_snapshot` 和 `load_snapshot` 的实现是 `adb_emu_snapshot`，返回 `Operation`。
 
-1. 获取目标 AVD 的进程内写锁与目录锁，并确认设备索引存在
-2. 探测目标 AVD 的运行实例：未运行、在 adb 中尚未进入 `device` 状态，或存在多个并行实例时返回 `precondition_failed`
-3. `save_snapshot` 额外要求该实例已满足开机就绪条件（`sys.boot_completed == 1` 且 `pm path android` 成功），避免保存半开机状态；`load_snapshot` 只要求实例已在 adb 连接，允许在开机过程中直接恢复到目标快照
-4. 执行 `adb -s <serial> emu avd snapshot save|load <snapshot>`（预设超时 5 分钟，可通过 `KitConfig.timeouts.snapshot_seconds` 覆盖），将输出转发为 `Event::Log`，完成后返回 `OperationResult::SnapshotSaved` 或 `SnapshotLoaded`；若保存中途失败，顺手清理可能已创建的同名空目录
+1. 确认设备索引存在，并取得该设备的写锁。
+2. 未启动、adb 还不是 `device`，或有多个并行实例时，返回 `precondition_failed`。
+3. 保存还要求实例已开机就绪，避免记下半开机的状态。加载只要求 adb 已连接，开机过程中也可以恢复到目标快照。
+4. 执行 `adb emu avd snapshot save` 或 `load`。默认 5 分钟，可用 `snapshot_seconds` 覆盖。输出变成 `Event::Log`。结果是 `SnapshotSaved` 或 `SnapshotLoaded`。保存中途失败时，清掉可能已经创建的同名空目录。
 
 ### 删除
 
-`delete_snapshot(id, snapshot)`（能力 `snapshots_delete`）默认优先路由到 `adb_emu_snapshot`，`adb` 不可用或 `tool_preference` 指定 `avd_files` 时走 `avd_files`：
+`delete_snapshot` 默认走 `adb_emu_snapshot`。没有 adb，或 `tool_preference` 指定 `avd_files` 时，走文件删除。
 
-- **单实例在线（`adb_emu_snapshot`）**：通过 `adb -s <serial> emu avd snapshot del <snapshot>` 删除，并在命令成功后清理可能残留的同名空目录，不触碰运行中实例正在使用的 `read-snapshot.txt`；若目标存在多个运行实例或实例尚未在 adb 连接，返回 `precondition_failed`。
-- **设备离线**：检查 `policy.file_operations`，在进程写锁与目录锁保护下直接删除 `<avd>.avd/snapshots/<snapshot>` 目录（不要求 `snapshot.pb` 存在，以便清理中断或损坏残留的半成品快照目录；目录本身不存在时返回 `precondition_failed`）；删除 `default_boot` 时一并清理 `read-snapshot.txt` 与 `snapshot.trace`。若无 `adb` 但存活发现文件表明该 AVD 仍在运行，返回 `device_running`。
+在线且只有一个实例时，执行 `adb emu avd snapshot del`。成功后清掉可能留下的同名空目录。不改正在使用的 `read-snapshot.txt`。多个实例，或实例还没连上 adb 时，返回 `precondition_failed`。
 
-### 快速启动快照失效
+设备未启动时，要求 `file_operations`。库直接删除 `snapshots/<snapshot>` 目录。不要求 `snapshot.pb` 存在，以便清掉写到一半的目录。目录本身不存在时返回 `precondition_failed`。删除 `default_boot` 时，一并清掉 `read-snapshot.txt` 和 `snapshot.trace`。没有 adb、但发现文件表明该设备仍在时，返回 `device_running`。
 
-以下场景会自动清理 `<avd>.avd/snapshots/default_boot`、`read-snapshot.txt` 与 `snapshot.trace`，确保下次默认启动自动退回冷启动，而不是恢复不兼容或已损坏的映像：
+下面几种情况会清掉 `default_boot`、`read-snapshot.txt` 和 `snapshot.trace`，让下次默认启动改为冷启动：
 
-- 停止操作超时并升级到 `SIGTERM` / `SIGKILL` 强制终止进程后
-- 创建计划改写系统镜像（`CreateTransaction::set_image`）后
-- 编辑计划修改硬件配置并提交事务（`EditTransaction::commit`）后；若编辑计划在后续步骤失败并触发回滚补偿，原有的 `default_boot` 快照保持不变
-
-## 取消与平台边界
-
-启动、开机探测、停止命令和轮询使用同一个 `CancellationToken`。查询命令有短超时，可能挂起的 `emu avd name` 不会阻塞整个发现流程。
-
-新会话建立、进程身份查询和进程组信号只在 `platform` crate 中实现。未实现的平台上，这些原语返回“不支持”错误并映射为 `platform_not_supported`，不会静默报告成功。进程执行细节见[进程执行](../development/internals/process.md)。
+- 停止超时并升级到 `SIGTERM` 或 `SIGKILL` 之后。
+- 创建计划改写了系统镜像之后。
+- 编辑计划改了硬件并提交之后。编辑若在后面的步骤失败并回滚，原来的 `default_boot` 保持不动。

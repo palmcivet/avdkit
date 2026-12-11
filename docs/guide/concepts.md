@@ -1,78 +1,77 @@
 # 核心概念
 
-本文介绍 avdkit 的三个核心概念：能力、策略和预检。
+本文说明调用前要看的三件事，以及三种返回方式。
 
-## 三个判断
+## 调用前的三步
 
-一次有副作用的操作依次经过：
+有副作用的调用按这个顺序判断：
 
-```text
-配置合法
-  → 静态能力可用
-  → 调用方策略允许
-  → 本次请求预检通过
-  → 执行
-```
+1. `KitConfig` 合法。
+2. 静态能力可用，且 `Policy` 允许。
+3. 这次请求的预检通过。
 
-**能力**来自环境快照与配置路由，描述静态前提：平台是否受支持、宿主机硬件虚拟化加速是否可用、所需工具（及 Java 运行时等前置依赖）是否就绪、调用方策略是否开放对应权限、对应实现是否已经接入。例如 `devices_profiles` 需要受支持平台（macOS arm64 或 Linux arm64），并优先使用 `avdmanager`（回退 `android_cli`）；候选工具缺失或未就绪时原因为 `tool_not_found` 或 `tool_not_ready`，启动模拟器缺少 HVF/KVM 时原因为 `acceleration_unavailable`，并附带结构化 `Remedy`。
+三步都过了才执行。
 
-**策略**来自 `KitConfig.policy`，控制库可以代表调用方产生哪些副作用（隐式安装、显式包管理、许可自动接受、AVD 文件改写、指标开关）。策略允许并不等于能力可用：把 `explicit_install` 设为允许，不会凭空安装缺失的工具；把 `explicit_install` 或 `file_operations` 设为禁止，则会在能力矩阵与执行入口同时关闭对应操作。
+### 能力
 
-**预检**使用请求参数和实时状态，例如名称是否冲突、AVD 是否正在运行、创建所需镜像是否已经安装（且未开启 `implicit_install`）。预检失败使用 `precondition_failed`、`name_conflict`、`package_not_found` 等错误码，并在适用时附带 `Reason.remedies`，不会改写能力矩阵。
+能力来自环境快照和 `ToolPreference`。它描述静态前提：平台、硬件加速、工具、Java，以及策略是否放开这一类操作。
 
-## `Kit` 是唯一领域入口
+例如 `devices_profiles` 要求 macOS arm64 或 Linux arm64。默认先用 `avdmanager`，不行再用 `android_cli`。工具缺失或未就绪时，原因是 `tool_not_found` 或 `tool_not_ready`。启动模拟器时没有 HVF 或 KVM，原因是 `acceleration_unavailable`。原因上可以带 `Remedy`。
 
-Rust 调用方只依赖包 `avdkit`。`Kit` 持有配置和当前环境快照，并提供所有领域操作。
+### 策略
+
+策略来自 `KitConfig.policy`。它决定库能不能替调用方安装包、接受许可、改写 AVD 文件，以及是否给 `android` 加上 `--no-metrics`。
+
+策略允许，不等于能力可用。把 `explicit_install` 打开，不会因此装上缺失的工具。把 `explicit_install` 或 `file_operations` 关掉，对应能力变为 `unavailable`，方法入口也会拒绝。
+
+各项开关见 [策略与配置](policy.md)。
+
+### 预检
+
+预检看这次请求和当时的状态。例如名称冲突、设备已启动、创建所需的镜像还没安装。
+
+失败时用 `precondition_failed`、`name_conflict`、`package_not_found` 等错误码。适用时带上 `Reason.remedies`。预检不改能力矩阵。
+
+## `Kit`
+
+Rust 调用方只依赖包 `avdkit`。`Kit` 持有配置和当前环境快照，并提供全部操作。
 
 ```rust
-use avdkit::{Kit, KitConfig};
-
 let kit = Kit::new_async(KitConfig::default()).await?;
-
 let environment = kit.environment().await?;
 let capabilities = kit.capabilities().await?;
-let profiles = kit.profiles().await?;
 ```
 
-创建 `Kit` 时会校验整份 `KitConfig`，合并进程与平台登录环境，探测主机、路径、工具版本和已安装 SDK 包，生成不可变快照，再由固定领域路由推导能力矩阵。
+创建 `Kit` 时先检查整份 `KitConfig`。然后探测主机、路径、工具和已安装的包，得到一份快照，再算出能力矩阵。
 
-`Kit` 实现 `Send + Sync`，可以放入 `Arc` 后由多个异步任务共享。查询返回的数据是快照副本，后续刷新不会修改调用方已经持有的值。
+`Kit` 是 `Send + Sync`，可以放进 `Arc` 给多个任务共用。查询返回的是快照副本。之后刷新不会改你已经拿到的值。
 
-异步应用使用 `new_async()`，环境探测进入 Tokio blocking pool。没有异步运行时的调用方可以使用同步的 `Kit::new()`；该方法在当前线程完成文件系统探测。
+异步应用用 `new_async()`。没有异步运行时的调用方用 `Kit::new()`。它在当前线程完成探测。
 
-## 环境快照
+## 环境报告
 
-`environment()` 返回 `EnvironmentReport`，其中包含：
+`environment()` 返回 `EnvironmentReport`。
 
-- `snapshot.host`：平台、CPU 架构以及当前是否受支持
-- `snapshot.host.android_abi`：运行时探测的 Android ABI
-- `snapshot.acceleration`：宿主机硬件虚拟化加速后端（`hvf` / `kvm`）、可用状态以及不可用时的原因与补救建议
-- `snapshot.paths` 与 `sdk_root_source`：SDK、Android 用户目录、AVD 目录、运行发现目录、库数据目录以及 SDK 选择来源
-- `snapshot.environment`：参与路径选择的环境值及其来源
-- `snapshot.tools`：每个官方工具的路径、版本、状态和包来源
-- `snapshot.installed_packages`：从 `source.properties` 扫描的工具包和系统镜像
-- `snapshot.diagnostics`：不阻止探测完成的来源冲突和探针失败
-- `capabilities`：基于这份快照推导的能力矩阵
+- `snapshot.host`：平台、CPU 架构，以及当前是否受支持。
+- `snapshot.host.android_abi`：探测到的 Android ABI。
+- `snapshot.acceleration`：加速后端（`hvf` 或 `kvm`）、是否可用、不可用时的原因和补救。
+- `snapshot.paths` 和 `sdk_root_source`：SDK、Android 用户目录、AVD 目录、发现目录、库数据目录，以及 SDK 的来源。
+- `snapshot.environment`：参与选择的环境值及其来源。
+- `snapshot.tools`：每个官方工具的路径、版本、状态和来源。
+- `snapshot.installed_packages`：从 `source.properties` 扫到的包和系统镜像。
+- `snapshot.diagnostics`：不阻止探测完成的来源冲突和探针失败。
+- `capabilities`：由这份快照算出的能力矩阵。
 
-环境变量、PATH 或 SDK 内容变化后调用 `kit.refresh().await?`。`refresh()` 完整重建快照和能力矩阵，不做局部修改。一次领域操作始终基于一份一致的环境描述。探测规则见[环境与路由](../development/explanation/environment.md)。
+环境变量、`PATH` 或 SDK 内容变了之后，调用 `kit.refresh().await?`。`refresh()` 整份重建快照和能力矩阵。同一次操作始终用同一份快照。选择规则见 [环境与路由](../development/explanation/environment.md)。
 
-## 先查能力，再展示或调用
+## 先查能力
 
-`capabilities()` 返回所有已声明能力，而不只是当前可用项。每项状态是：
+`capabilities()` 返回全部已声明的能力，不只是当前可用的。
 
-- `available`：带实现名，例如 `android_cli`
-- `unavailable`：带一个或多个结构化原因和可选补救方式
+- `available`：带实现名，例如 `android_cli`。
+- `unavailable`：带一个或多个原因，以及可选的补救。
 
 ```rust
-use avdkit::{CapabilityId, CapabilityState};
-
-let profile_capability = kit
-    .capabilities()
-    .await?
-    .into_iter()
-    .find(|item| item.id == CapabilityId::DevicesProfiles)
-    .expect("the matrix contains every declared capability");
-
 match profile_capability.state {
     CapabilityState::Available { implementation } => {
         println!("profiles use {implementation}");
@@ -85,63 +84,50 @@ match profile_capability.state {
 }
 ```
 
-即使调用方没有预先查询，具体方法也会再次检查能力。能力查询适合产品展示和调度，但不是安全检查的替代品。完整列表见[能力、原因与补救](../reference/capabilities.md)。
+就算没有先查询，具体方法仍会再查一次能力。能力查询适合界面和调度。它不能代替方法入口上的检查。矩阵没覆盖的情况见 [能力、原因与补救](../reference/capabilities.md)。
 
-## 三种操作形态
+## 三种返回
 
-avdkit 根据操作的时间和副作用采用三种 API 形态。
+### 直接返回数据
 
-### 查询：直接返回数据
+短查询是异步方法，返回 `Result<T, Error>`。环境、能力、SDK 包、设备、机型、快照列表、已启动实例和开机状态都是这种。
 
-短查询是异步方法，返回 `Result<T, Error>`。环境、能力、SDK 包、设备、机型、快照列表、运行实例和开机状态都采用这种形态。运行实例组合 adb 与存活发现文件，开机就绪同时验证系统属性和包管理器。
+### 返回 `Operation`
 
-### 长任务：返回 `Operation`
-
-安装、删除、启动、停止以及快照的保存、加载与删除可能持续数秒到数分钟，因此调用方法立即返回 `Operation`。调用方可以消费事件、发出取消并等待唯一的最终结果。
+安装、删除、启动、停止，以及快照的保存、加载和删除，可能要几秒到几分钟。方法立刻返回 `Operation`。你可以读事件、取消，并等待唯一的最终结果。
 
 ```rust
 let mut operation = kit.delete_device(id);
-
 while let Some(event) = operation.next_event().await {
     println!("{event:?}");
 }
-
 let result = operation.result().await?;
 ```
 
-`cancel()` 是幂等的。`Operation`、计划执行器、运行时执行器、驱动和进程执行层使用同一种取消令牌。创建和模拟器生命周期操作的取消会沿这条链路终止对应进程组，最终结果使用 `cancelled`。
+`cancel()` 可以重复调用，效果不变。丢掉 `Operation` 不会取消后台任务。要停就调用 `cancel()`。返回 `Operation` 的方法必须在当前 Tokio 运行时里调用。否则操作立刻以 `internal` 结束。启动前就失败的操作不产生事件。事件流直接结束，最终结果就是这个错误。`next_event()` 和 `result()` 接受共享引用。最终结果仍然只能取一次。
 
-`next_event()` 与 `result()` 使用共享引用，便于 UniFFI 对象安全地跨 Swift Task 使用；最终结果仍只能取得一次。返回 `Operation` 的方法必须在当前 Tokio 运行时内调用，否则操作立即以 `internal` 结束。丢弃 `Operation` 不会取消后台任务，需要停止时显式调用 `cancel()`。能力检查或参数校验在启动前失败的操作不产生事件，事件流直接结束，最终结果是该错误。
+### 先编译 `Plan`
 
-启动会在新会话中运行 emulator，等待发现、adb 和开机就绪；目标已在运行时不重复启动，而是等待现有实例就绪。停止先使用 adb，再按超时升级到进程组信号。删除优先调用 `avdmanager`（备选 Android CLI），并在完成后确认索引和目录都已消失。SDK 包安装、移除与更新同样以 `Operation` 执行，提供实时日志、下载进度和执行后磁盘校验，见[SDK 包](packages.md)。
-
-### 组合操作：先生成 `Plan`
-
-创建设备需要安装检查、调用官方工具创建基础配置，并统一写入镜像、显示名与自定义硬件参数。此类意图先编译为可序列化的 `Plan`：
+创建设备要调用官方工具，再写入镜像、显示名和硬件参数。这类意图先编译成可序列化的 `Plan`。
 
 ```rust
 let plan = kit.plan_create(draft)?;
 ```
 
-调用方可以在产生副作用前展示、记录或审批计划，再用 `execute_plan`（或带自定义步骤的 `execute_plan_with_custom_steps`）启动执行。`plan_*` 是纯编译，不依赖平台和工具；`execute_plan` 才检查对应计划能力。执行细节见[组合计划](plans.md)。
+产生副作用之前，可以显示、记下或审批这份计划。然后用 `execute_plan` 执行。有自定义步骤时用 `execute_plan_with_custom_steps`。`plan_*` 只做编译，不看平台和工具。`execute_plan` 才检查对应能力。见 [组合计划](plans.md)。
 
-## 可选字段不是 `null`
+## 可选字段
 
-不同工具能提供的信息不同。公共模型使用 `Field<T>` 表达三种情况：
+工具能提供的信息不一样。公共模型用 `Field<T>` 表示三种情况：
 
-- `present`：字段有可靠值
-- `unavailable`：当前实现或工具没有提供
-- `inapplicable`：这个字段对当前对象或状态没有意义
+- `present`：有可靠的值。
+- `unavailable`：当前实现或工具没有给出。
+- `inapplicable`：这个字段对当前对象没有意义。
 
-例如，`avdmanager list device` 提供机型显示名时，`display_name` 为 `present`；而回退到 Android CLI 的预设机型命令只返回 ID，不返回显示名称，`display_name` 则明确为 `unavailable`：
+`avdmanager list device` 能给出显示名时，`display_name` 为 `present`。退回 Android CLI 的预设机型时，命令只返回 ID，`display_name` 为 `unavailable`。
 
 ```json
-{
-  "id": "medium_phone",
-  "display_name": {
-    "state": "unavailable"
-  }
-}
+{ "id": "medium_phone", "display_name": { "state": "unavailable" } }
 ```
 
-调用方不需要猜测 `null`、空字符串或默认值分别代表什么。字段形状见 [JSON 数据契约](../reference/json.md)，错误码见[错误](../reference/errors.md)。
+不要把 `null`、空字符串或默认值当成这三种状态。字段形状见 [JSON 数据契约](../reference/json.md)。错误码见 [错误](../reference/errors.md)。

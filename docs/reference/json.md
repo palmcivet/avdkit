@@ -1,29 +1,10 @@
 # JSON 数据契约
 
-`model` 中的公开类型都可以序列化。Rust API、计划日志、环境快照以及 UniFFI 边界上的未知变体负载共用这一套 JSON。字段名一律 `snake_case`。
+字段名是 `snake_case`。Rust API、计划日志和 Swift 绑定使用同一套 JSON。按类型名查阅。字段的含义以 `model` 里该字段的文档为准。
 
-本节给出 `EnvironmentReport`、`Device`、`Plan`、`Event`、`OperationResult` 的形状。错误对象见[错误](errors.md)，能力标识与原因码的含义见[能力、原因与补救](capabilities.md)。
+## 标签
 
-## 约定
-
-- 路径（`PathBuf`）是 JSON 字符串。
-- `AvdId`、`ProfileId`、`Serial`、`SnapshotId` 是 JSON 字符串。反序列化会重新走构造器校验：空串失败；`AvdId` 不能是 `.`、`..`，也不能含 `/` 或 `\`；`SnapshotId` 不能以 `.` 或 `-` 开头，也不能含空白、控制字符、`/`、`\`、`"`、`'` 或 `;`。
-- `Option<T>` 写成值或 `null`。例外：`IncompletePlan.backup_root` 为 `null` 时省略该键，缺键反序列化为 `null`。
-- 下列位置在键缺失时使用默认值：`EnvironmentSnapshot.incomplete_plans`（空数组）、`Device.hardware`（全部覆盖项为 `null`）、`StartOptions`（未给出的布尔字段为 `false`，`snapshot` 为 `null`）。`HardwareConfig` 一旦作为对象出现，十一个键都必须在场。
-- 整数与布尔值使用 JSON 数字和布尔值。`Event::Progress.ratio` 是 `0` 到 `1` 的数字，或表示不确定进度的 `null`。
-- 会随工具或操作增长的枚举标注 `#[non_exhaustive]`。JSON 只列出当前变体；Rust 反序列化遇到未知标签会失败。Swift 对 `Event` 与 `OperationResult` 把整段 JSON 放进 `unknown`，见 [Swift 绑定](../guide/swift.md)。
-
-枚举有三种写法：
-
-| 写法 | 用途 | 示例 |
-| --- | --- | --- |
-| 字符串 | 封闭或可扩展的单元枚举 | `"mac_os"`、`"create_device"` |
-| `"kind"` 内部标签 | 带负载的结果、事件、计划意图 | `{ "kind": "device_stopped", "id": "phone_one" }` |
-| `"state"` 内部标签 | `Field` 与能力状态 | `{ "state": "present", "value": "..." }` |
-
-## `Field`
-
-工具没有统一提供的信息用三态字段，而不是 `null` 或空串。语义见[核心概念](../guide/concepts.md)。
+单元枚举写成字符串，例如 `"mac_os"`。带负载的结果、事件和计划意图用 `kind` 作标签。`Field` 和能力状态用 `state` 作标签。
 
 ```json
 { "state": "present", "value": "arm64-v8a" }
@@ -37,52 +18,84 @@
 { "state": "inapplicable" }
 ```
 
-`value` 的类型随字段变化：字符串、数字、路径、`PackageId` 或另一个枚举。
+`present` 的值可信。`unavailable` 表示当前工具没有提供。`inapplicable` 表示这个字段在该对象上不适用。不用 `null` 或空字符串表示这三种情况。
 
-## 标识符、版本与包
-
-`PackageId` 是结构化对象，不是分号路径。系统镜像的 `api` 不带 `android-` 前缀；路径渲染时再补上。
-
-| 字段 | JSON |
-| --- | --- |
-| `kind` | `system_image`、`platform`、`build_tools`、`emulator`、`platform_tools`、`command_line_tools`、`other` |
-| `api` | 字符串或 `null`。系统镜像、平台、构建工具必填 |
-| `tag` | 字符串或 `null`。系统镜像必填 |
-| `abi` | 字符串或 `null`。系统镜像必填 |
-| `qualifier` | 剩余路径后缀，或 `null`。`other` 必填 |
+能力项的 `state` 里面再嵌一层 `state`。
 
 ```json
 {
-  "kind": "system_image",
-  "api": "36",
-  "tag": "google_apis",
-  "abi": "arm64-v8a",
-  "qualifier": null
+  "id": "environment",
+  "state": { "state": "available", "implementation": "platform_probe" }
 }
 ```
 
-`Revision` 是对象：`components` 为去掉末尾无效 `0` 后的数字数组，`suffix` 为第一个 `-` 之后的文本或 `null`。空的 `suffix` 反序列化后变成 `null`。
+会增加变体的枚举，Rust 遇到未知标签会反序列化失败。Swift 对 `Event` 和 `OperationResult` 把整段 JSON 放进 `unknown`，见 [Swift 绑定](../guide/swift.md)。
 
-`Package`：
+## 标识符
 
-| 字段 | JSON |
+标识符是 JSON 字符串。反序列化会再走构造检查。空字符串失败。
+
+### `AvdId`
+
+不能是 `.` 或 `..`。不能含 `/` 或 `\`。
+
+### `ProfileId`
+
+只拒绝空字符串。
+
+### `Serial`
+
+只拒绝空字符串。
+
+### `SnapshotId`
+
+不能以 `.` 或 `-` 开头。不能含空白、控制字符、`/`、`\`、`"`、`'` 或 `;`。
+
+### `PackageId`
+
+对象，不是分号路径。系统镜像的 `api` 不带 `android-` 前缀。渲染成路径时再补上。
+
+| 字段 | 类型 |
+| --- | --- |
+| `kind` | `system_image`、`platform`、`build_tools`、`emulator`、`platform_tools`、`command_line_tools`、`other` |
+| `api` | 字符串或 `null` |
+| `tag` | 字符串或 `null` |
+| `abi` | 字符串或 `null` |
+| `qualifier` | 字符串或 `null` |
+
+系统镜像必须有 `api`、`tag` 和 `abi`。平台和构建工具必须有 `api`。`other` 必须有 `qualifier`。`kind` 为 `emulator`、`platform_tools` 或 `command_line_tools` 时，不要求 `api`、`tag`、`abi`。
+
+### `Revision`
+
+| 字段 | 类型 |
+| --- | --- |
+| `components` | 数字数组 |
+| `suffix` | 字符串或 `null` |
+
+`components` 会去掉末尾无意义的 `0`，但至少留一个数。空的 `suffix` 变成 `null`。
+
+### `Package`
+
+| 字段 | 类型 |
 | --- | --- |
 | `id` | `PackageId` |
 | `revision` | `Field<Revision>` |
 | `installed` | 布尔值 |
 
-## `EnvironmentReport`
+## 环境
 
-`environment()` 与 `refresh()` 返回同一份探测得到的快照和能力矩阵。
+### `EnvironmentReport`
 
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
 | `snapshot` | `EnvironmentSnapshot` |
 | `capabilities` | `CapabilityMatrix` |
 
+`environment()` 和 `refresh()` 都返回这个类型。
+
 ### `EnvironmentSnapshot`
 
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
 | `host` | `Host` |
 | `acceleration` | `AccelerationStatus` |
@@ -90,198 +103,216 @@
 | `sdk_root_source` | `ValueSource` |
 | `environment` | `EnvironmentValue` 数组 |
 | `tools` | `ToolStatus` 数组 |
-| `legacy_tools` | 只报告、不参与路由的 `ToolStatus` 数组 |
+| `legacy_tools` | `ToolStatus` 数组 |
 | `installed_packages` | `Package` 数组 |
-| `incomplete_plans` | `IncompletePlan` 数组；缺键视为 `[]` |
+| `incomplete_plans` | `IncompletePlan` 数组 |
 | `diagnostics` | `EnvironmentDiagnostic` 数组 |
 
-`Host`：
+`incomplete_plans` 缺键视为 `[]`。`legacy_tools` 只报告，不参与选择实现。
 
-| 字段 | JSON |
+### `Host`
+
+| 字段 | 类型 |
 | --- | --- |
 | `platform` | `mac_os`、`linux`、`unsupported` |
 | `architecture` | `arm64`、`x86_64`、`other` |
-| `android_abi` | `Field<String>`，例如 `arm64-v8a` |
-| `supported` | 当前平台与架构是否有实现 |
+| `android_abi` | `Field<String>` |
+| `supported` | 布尔值 |
 
-`AccelerationStatus`：
+### `AccelerationStatus`
 
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
-| `backend` | `hvf`、`kvm`，或未知时 `null` |
+| `backend` | `hvf`、`kvm` 或 `null` |
 | `available` | 布尔值 |
-| `reasons` | `Reason` 数组。可用时为空 |
+| `reasons` | `Reason` 数组 |
 
-`PlatformPaths` 的五个字段都是路径字符串：`sdk_root`、`user_root`、`avd_root`、`runtime_root`、`data_root`。
+`available` 为真时，`reasons` 为空数组。
 
-`ValueSource`：`caller_override`、`process_environment`、`login_shell`、`android_cli`、`platform_default`。
+### `PlatformPaths`
 
-`EnvironmentValue`：`name`、`value` 为字符串，`source` 为 `ValueSource`。
+五个字段都是路径字符串：`sdk_root`、`user_root`、`avd_root`、`runtime_root`、`data_root`。
 
-`ToolStatus`：
+### `ValueSource`
 
-| 字段 | JSON |
+`caller_override`、`process_environment`、`login_shell`、`android_cli`、`platform_default`。
+
+### `EnvironmentValue`
+
+| 字段 | 类型 |
 | --- | --- |
-| `name` | 可执行文件名 |
+| `name` | 字符串 |
+| `value` | 字符串 |
+| `source` | `ValueSource` |
+
+### `ToolStatus`
+
+| 字段 | 类型 |
+| --- | --- |
+| `name` | 字符串 |
 | `path` | 路径或 `null` |
 | `version` | `Field<Revision>` |
 | `state` | `missing`、`available`、`unavailable`、`report_only` |
-| `source` | `search_path`、`sdk_package`、`legacy_tools_bin`，或 `null` |
-| `package` | 提供该可执行文件的 `Package`，或 `null` |
+| `source` | `search_path`、`sdk_package`、`legacy_tools_bin` 或 `null` |
+| `package` | `Package` 或 `null` |
 | `reasons` | `Reason` 数组 |
-| `diagnostic` | `Diagnostic` 或 `null`。字段与[错误](errors.md)中的诊断相同：`command`、`stdout`、`stderr`、`exit_status` |
+| `diagnostic` | `Diagnostic` 或 `null` |
 
-`EnvironmentDiagnostic`：
+### `EnvironmentDiagnostic`
 
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
 | `code` | `source_conflict`、`probe_failed`、`incomplete_plan` |
 | `message` | 字符串 |
-| `values` | 相关的 `EnvironmentValue` 数组 |
+| `values` | `EnvironmentValue` 数组 |
 
-### 能力矩阵
+### `CapabilityMatrix`
 
-`CapabilityMatrix` 只有 `capabilities` 数组，顺序与声明顺序一致。每一项是 `{ "id", "state" }`。`state` 自己也用 `state` 作标签，因此可用与不可用嵌套两层：
+只有 `capabilities` 数组，顺序与 `CapabilityId` 的声明顺序一致。每一项是 `id` 加嵌套的 `state`。见上面的 [标签](#标签)。
 
-```json
-{
-  "id": "environment",
-  "state": {
-    "state": "available",
-    "implementation": "platform_probe"
-  }
-}
-```
+`Reason` 的字段是 `code`、`message`、`remedies`。`Remedy` 见 [能力、原因与补救](capabilities.md#remedy)。
 
-```json
-{
-  "id": "runtime_start",
-  "state": {
-    "state": "unavailable",
-    "reasons": [
-      {
-        "code": "not_implemented",
-        "message": "this operation is not implemented yet",
-        "remedies": []
-      }
-    ]
-  }
-}
-```
+## 设备
 
-`Reason` 含 `code`、`message`、`remedies`。`Remedy` 含 `message`、`command`（字符串或 `null`）、`kind`（`library_operation` 或 `manual`）、`operation`（能力 ID 或 `null`）。标识与原因码见[能力、原因与补救](capabilities.md)。
+### `Device`
 
-## `Device`
-
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
 | `id` | `AvdId` |
-| `ini_path` | 索引文件路径 |
-| `avd_path` | `.avd` 目录路径 |
+| `ini_path` | 路径 |
+| `avd_path` | 路径 |
 | `display_name` | `Field<String>` |
 | `profile` | `Field<ProfileId>` |
 | `image` | `Field<PackageId>` |
 | `target` | `Field<String>` |
-| `hardware` | `HardwareConfig`。缺键时为全部 `null` |
-| `default_boot` | `Field`，值为 `quick` 或 `cold` |
-| `size_bytes` | `Field<u64>`，`.avd` 目录字节数 |
+| `hardware` | `HardwareConfig` |
+| `default_boot` | `Field<DefaultBootMode>` |
+| `size_bytes` | `Field<u64>` |
 
-`HardwareConfig` 的覆盖项未设置时为 `null`：
+`hardware` 缺键时，全部覆盖项为 `null`。`default_boot` 的值是 `quick` 或 `cold`。`size_bytes` 是 `.avd` 目录的字节数。
 
-| 字段 | JSON |
+### `HardwareConfig`
+
+对象出现时，下面每个键都要在。未给出的覆盖项为 `null`。
+
+| 字段 | 类型 |
 | --- | --- |
-| `ram_mib`、`cpu_count` | 数字或 `null`。出现时必须大于 0 |
-| `screen_width`、`screen_height`、`screen_density` | 数字或 `null`。出现时必须大于 0 |
+| `ram_mib` | 数字或 `null` |
+| `cpu_count` | 数字或 `null` |
+| `screen_width` | 数字或 `null` |
+| `screen_height` | 数字或 `null` |
+| `screen_density` | 数字或 `null` |
 | `orientation` | `portrait`、`landscape` 或 `null` |
-| `storage_mib`、`vm_heap_mib` | 数字或 `null`。出现时必须大于 0 |
-| `sdcard_mib` | 数字或 `null`。`0` 表示禁用 SD 卡 |
+| `storage_mib` | 数字或 `null` |
+| `sdcard_mib` | 数字或 `null` |
+| `vm_heap_mib` | 数字或 `null` |
 | `gpu_mode` | `auto`、`host`、`software`、`off` 或 `null` |
 | `device_frame` | 布尔值或 `null` |
 
-## `Plan`
+数值覆盖项给出时必须大于 `0`。`sdcard_mib` 允许 `0`，表示禁用 SD 卡。`validate` 拒绝不合法的数值，返回 `invalid_input`。
 
-计划可以跨进程保存后再执行。工具参数和临时路径不在这份 JSON 里；执行时从 `intent` 重新编译，并核对 `id`、`kind`、内置步骤的顺序、步骤 `id`、`kind` 和补偿是否存在。`description` 只用于展示。行为见[组合计划](../guide/plans.md)。
+### `Profile`
 
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
-| `id` | 字符串。编译器当前写 `create:<avd>`、`edit:<avd>`、`move:<avd>`、`duplicate:<source>-><target>` |
+| `id` | `ProfileId` |
+| `display_name` | `Field<String>` |
+| `oem` | `Field<String>` |
+| `tag` | `Field<String>` |
+| `form_factor` | `Field<FormFactor>` |
+
+`form_factor` 的值是 `phone`、`tablet`、`foldable`、`tv`、`wear`、`automotive`、`desktop`、`xr`。
+
+### `CorruptedDevice`
+
+| 字段 | 类型 |
+| --- | --- |
+| `id` | `AvdId` |
+| `ini_path` | 路径 |
+| `avd_path` | `Field`，值为路径 |
+| `code` | `invalid_index`、`missing_path`、`missing_directory`、`unreadable_config` |
+| `message` | 字符串 |
+
+### `Snapshot`
+
+| 字段 | 类型 |
+| --- | --- |
+| `id` | `SnapshotId` |
+| `size_bytes` | `Field<u64>` |
+
+### `EmulatorLogs`
+
+| 字段 | 类型 |
+| --- | --- |
+| `id` | `AvdId` |
+| `stdout_path` | `Field`，值为路径 |
+| `stderr_path` | `Field`，值为路径 |
+| `stdout_tail` | `Field<String>` |
+| `stderr_tail` | `Field<String>` |
+
+### `RunningInstance`
+
+| 字段 | 类型 |
+| --- | --- |
+| `id` | `AvdId` |
+| `serial` | `Field<Serial>` |
+| `pid` | `Field<u32>` |
+
+### `BootStatus`
+
+`offline`、`booting`、`ready`、`stuck`。
+
+## 计划
+
+### `Plan`
+
+计划 JSON 不含工具参数和临时路径。执行时从 `intent` 重新编译，并检查结构。
+
+必须一致的部分是 `id`、`kind`、内置步骤的顺序，以及每步的 `id`、`kind` 和是否有补偿。`description` 只给人看，不参与检查。内置步骤必须在前。后面可以追加 `caller_custom` 步骤。追加步骤的 `id` 不能为空，不能与已有步骤重复，补偿必须是 `null`。
+
+当前编译出的 `id` 形如 `create:<avd>`、`edit:<avd>`、`move:<avd>`、`duplicate:<source>-><target>`。
+
+| 字段 | 类型 |
+| --- | --- |
+| `id` | 字符串 |
 | `kind` | `create_device`、`edit_device`、`move_device`、`duplicate_device` |
-| `intent` | 带 `kind` 标签的 `PlanIntent` |
+| `intent` | `PlanIntent` |
 | `steps` | `PlanStep` 数组 |
 
-`PlanStep`：`id`、`kind`（`tool_call`、`file_rewrite`、`caller_custom`）、`description`、`compensation`。补偿是 `{ "description": "..." }` 或 `null`。`caller_custom` 步骤的补偿必须为 `null`。
+`PlanStep` 的字段是 `id`、`kind`、`description`、`compensation`。`kind` 是 `tool_call`、`file_rewrite` 或 `caller_custom`。补偿是 `{ "description": "..." }` 或 `null`。
 
-`intent.kind` 与计划的 `kind` 使用同一组名字，负载是对应草稿：
+`intent` 用同一个 `kind`，负载是 `draft`：
 
-| `kind` | `draft` |
+| `kind` | `draft` 的字段 |
 | --- | --- |
-| `create_device` | `id`、`profile`、`image`、`display_name`（字符串或 `null`）、`hardware` |
-| `edit_device` | `id`、`display_name`（字符串或 `null`）、`hardware`、`default_boot`（`quick`、`cold` 或 `null`） |
-| `move_device` | `id`、`new_id`（`AvdId` 或 `null`）、`target_directory`（路径或 `null`） |
-| `duplicate_device` | `source_id`、`target_id`、`display_name`（字符串或 `null`） |
+| `create_device` | `id`、`profile`、`image`、`display_name`、`hardware` |
+| `edit_device` | `id`、`display_name`、`hardware`、`default_boot` |
+| `move_device` | `id`、`new_id`、`target_directory` |
+| `duplicate_device` | `source_id`、`target_id`、`display_name` |
 
-```json
-{
-  "id": "create:phone_one",
-  "kind": "create_device",
-  "intent": {
-    "kind": "create_device",
-    "draft": {
-      "id": "phone_one",
-      "profile": "medium_phone",
-      "image": {
-        "kind": "system_image",
-        "api": "36",
-        "tag": "google_apis",
-        "abi": "arm64-v8a",
-        "qualifier": null
-      },
-      "display_name": "Phone One",
-      "hardware": {
-        "ram_mib": null,
-        "cpu_count": null,
-        "screen_width": null,
-        "screen_height": null,
-        "screen_density": null,
-        "orientation": null,
-        "storage_mib": null,
-        "sdcard_mib": null,
-        "vm_heap_mib": null,
-        "gpu_mode": null,
-        "device_frame": null
-      }
-    }
-  },
-  "steps": [
-    {
-      "id": "create",
-      "kind": "tool_call",
-      "description": "create an AVD from profile medium_phone",
-      "compensation": {
-        "description": "remove the newly created AVD"
-      }
-    }
-  ]
-}
-```
+`display_name`、`new_id`、`target_directory`、`default_boot` 可以是 `null`。步骤怎么执行见 [组合计划](../guide/plans.md)。
 
 ### `IncompletePlan`
 
-中断计划写在库数据目录的计划日志里，并出现在 `snapshot.incomplete_plans`。
+出现在 `snapshot.incomplete_plans`。
 
-| 字段 | JSON |
+| 字段 | 类型 |
 | --- | --- |
 | `operation_id` | 字符串 |
 | `owner_pid` | 数字 |
 | `plan_id` | 字符串 |
 | `kind` | 与 `Plan.kind` 相同 |
 | `intent` | `PlanIntent` |
-| `completed_steps` | 已完成步骤 `id` 的字符串数组 |
-| `backup_root` | 路径。没有备份时省略该键 |
+| `completed_steps` | 字符串数组 |
+| `backup_root` | 路径 |
 
-## `Event`
+`backup_root` 缺键视为 `null`。值为 `null` 时，序列化省略这个键。
 
-长任务的增量事件。标签字段是 `kind`。
+## 事件和结果
+
+### `Event`
+
+标签字段是 `kind`。
 
 | `kind` | 其余字段 |
 | --- | --- |
@@ -289,67 +320,106 @@
 | `step_finished` | `step`、`message` |
 | `compensation_started` | `step`、`message` |
 | `compensation_finished` | `step`、`succeeded`、`message` |
-| `progress` | `ratio`：数字或 `null` |
-| `log` | `stream`（`stdout` 或 `stderr`）、`line`（去掉行尾换行） |
+| `progress` | `ratio` |
+| `log` | `stream`、`line` |
 | `warning` | `message` |
 
-```json
-{ "kind": "log", "stream": "stderr", "line": "waiting for boot" }
-```
+`ratio` 表示 `0` 到 `1` 的进度。`null` 表示进度未知。`stream` 是 `stdout` 或 `stderr`。`line` 不含行尾换行。
 
-```json
-{ "kind": "progress", "ratio": null }
-```
+### `OperationResult`
 
-## `OperationResult`
-
-长任务成功结束时的唯一结果。标签字段是 `kind`。
+标签字段是 `kind`。
 
 | `kind` | 其余字段 |
 | --- | --- |
 | `package_installed` | `package`：`PackageId` |
 | `package_removed` | `package`：`PackageId` |
-| `packages_updated` | `package`：指定包，或更新全部时为 `null` |
+| `packages_updated` | `package`：`PackageId` 或 `null` |
 | `device_deleted` | `id` |
 | `device_started` | `instance`：`RunningInstance` |
 | `device_stopped` | `id` |
-| `devices_stopped` | `ids`：`AvdId` 数组，无运行实例时为空数组 |
+| `devices_stopped` | `ids`：`AvdId` 数组 |
 | `plan_completed` | `plan_id` |
 | `plans_recovered` | `operation_ids`：字符串数组 |
 | `snapshot_saved` | `id`、`snapshot` |
 | `snapshot_loaded` | `id`、`snapshot` |
 | `snapshot_deleted` | `id`、`snapshot` |
 
-`RunningInstance`：`id` 为 `AvdId`，`serial` 为 `Field<Serial>`，`pid` 为 `Field<u32>`。
+`packages_updated.package` 为 `null` 时，表示更新全部已安装包。`devices_stopped.ids` 在没有实例时为 `[]`。
 
-```json
-{
-  "kind": "snapshot_saved",
-  "id": "phone_one",
-  "snapshot": "ci_ready"
-}
-```
+## 配置
 
-```json
-{
-  "kind": "device_started",
-  "instance": {
-    "id": "phone_one",
-    "serial": { "state": "present", "value": "emulator-5554" },
-    "pid": { "state": "present", "value": 12041 }
-  }
-}
-```
+反序列化不套用 Rust 的 `Default`，除非下面写明缺键规则。不合法的值由 `validate` 返回 `invalid_input`。
 
-## 同一契约下的其他记录
+### `KitConfig`
 
-下列类型使用同一套字段命名、`Field` 和枚举规则，随查询结果序列化。
-
-| 类型 | 字段 |
+| 字段 | 类型 |
 | --- | --- |
-| `Profile` | `id`；`display_name`、`oem`、`tag` 为 `Field<String>`；`form_factor` 为 `Field`，值为 `phone`、`tablet`、`foldable`、`tv`、`wear`、`automotive`、`desktop`、`xr` |
-| `CorruptedDevice` | `id`、`ini_path`、`avd_path`（`Field`，值为路径）、`code`（`invalid_index`、`missing_path`、`missing_directory`、`unreadable_config`）、`message` |
-| `Snapshot` | `id`；`size_bytes` 为 `Field<u64>` |
-| `StartOptions` | `cold`、`no_snapshot_save`、`wipe_data`、`headless`、`multi_instance` 为布尔值；`snapshot` 为 `SnapshotId` 或 `null`。缺键按 `false` / `null` 填充 |
-| `EmulatorLogs` | `id`；`stdout_path`、`stderr_path` 为 `Field`（路径）；`stdout_tail`、`stderr_tail` 为 `Field<String>` |
-| `BootStatus` | 字符串：`offline`、`booting`、`ready`、`stuck` |
+| `sdk_root` | 路径或 `null` |
+| `policy` | `Policy` |
+| `tool_preference` | `ToolPreference` |
+| `timeouts` | `Timeouts` |
+| `backup_dir` | 路径或 `null` |
+
+五个键都要在。`backup_dir` 给出时必须是绝对路径，不能是文件系统根，也不能含 `.` 或 `..`。
+
+### `Policy`
+
+| 字段 | 类型 |
+| --- | --- |
+| `implicit_install` | 布尔值 |
+| `explicit_install` | 布尔值 |
+| `license_acceptance` | `never` 或 `allow` |
+| `file_operations` | 布尔值 |
+| `android_cli_metrics` | `inherit` 或 `no_metrics` |
+
+五个键都要在。
+
+### `ToolPreference`
+
+| 字段 | 类型 |
+| --- | --- |
+| `entries` | 实现名字符串的数组 |
+
+合法名字见 [实现名](capabilities.md#实现名)。
+
+### `Timeouts`
+
+值是秒。`null` 表示用库内默认时长。`0` 不合法。
+
+| 字段 | 缺键 |
+| --- | --- |
+| `command_seconds` | 键必须在，值可以是 `null` |
+| `boot_seconds` | 可缺，视为 `null` |
+| `stop_seconds` | 可缺，视为 `null` |
+| `snapshot_seconds` | 可缺，视为 `null` |
+| `package_seconds` | 可缺，视为 `null` |
+
+### `StartOptions`
+
+缺键时，布尔字段为 `false`，`snapshot` 为 `null`。
+
+| 字段 | 类型 |
+| --- | --- |
+| `cold` | 布尔值 |
+| `no_snapshot_save` | 布尔值 |
+| `snapshot` | `SnapshotId` 或 `null` |
+| `wipe_data` | 布尔值 |
+| `headless` | 布尔值 |
+| `multi_instance` | 布尔值 |
+
+`wipe_data` 和 `multi_instance` 不能同时为真。
+
+### `PackageFilter`
+
+五个键都要在。
+
+| 字段 | 类型 |
+| --- | --- |
+| `kind` | `PackageKind` 或 `null` |
+| `api` | 字符串或 `null` |
+| `tag` | 字符串或 `null` |
+| `abi` | 字符串或 `null` |
+| `all_abis` | 布尔值 |
+
+`all_abis` 为 `false` 且 `abi` 为 `null` 时，系统镜像默认只保留主机 ABI。

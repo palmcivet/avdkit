@@ -1,16 +1,12 @@
 # 策略与配置
 
-当 `Kit` 收到操作请求时，能力、策略和预检共同决定“可以做”以及“是否应该做”。三者不能混为一谈，概念摘要见[核心概念](concepts.md)。
+本文说明 `KitConfig` 的检查、各项策略、工具偏好、超时和备份。能力和预检见 [核心概念](concepts.md)。
 
-本文说明 `KitConfig` 的校验规则、各项策略语义、路由偏好、超时与事务备份配置，以及不能关闭的安全契约。
+## 提交配置
 
-## `KitConfig` 与构造期校验
-
-调用方在创建 `Kit` 时一次性提交配置：
+创建 `Kit` 时一次提交整份配置。探测开始之前就会检查。非法参数让 `Kit::new` 和 `Kit::new_async` 立刻返回 `invalid_input`。不会只生效其中几项。
 
 ```rust
-use avdkit::{AndroidCliMetrics, Kit, KitConfig, LicenseAcceptance};
-
 let mut config = KitConfig::default();
 config.sdk_root = Some("/opt/android-sdk".into());
 config.policy.implicit_install = true;
@@ -19,82 +15,88 @@ config.policy.android_cli_metrics = AndroidCliMetrics::NoMetrics;
 config.tool_preference.entries = vec!["android_cli".into()];
 config.timeouts.command_seconds = Some(45);
 config.backup_dir = Some("/var/tmp/avdkit-backups".into());
-
 let kit = Kit::new_async(config).await?;
 ```
 
-配置在环境探测之前整体校验。非法参数会使 `Kit::new` / `Kit::new_async` 立即返回 `invalid_input`，不会出现部分字段生效、部分字段被忽略的状态：
+检查规则：
 
-- `tool_preference.entries` 只接受 `ImplementationId`（`KNOWN_IMPLEMENTATIONS`）中声明的稳定实现标识
-- `timeouts` 中的任意非空超时秒数必须大于 `0`
-- `backup_dir` 必须是規範化的非根绝对路径，不能包含 `.` 或 `..`
+- `tool_preference.entries` 只能填 `KNOWN_IMPLEMENTATIONS` 里的实现名。
+- `timeouts` 里每个非空秒数必须大于 0。
+- `backup_dir` 必须是绝对路径，不能是根目录，也不能包含 `.` 或 `..`。
 
-## 副作用策略（`Policy`）
+## 策略
 
-默认策略针对库和自动化调用设计：不做隐藏下载，不自动接受协议，但允许调用方明确请求包管理和 AVD 文件操作。
+默认策略不隐式下载，也不自动接受许可。它允许你显式管理包，也允许改写 AVD 文件。
 
-### 隐式依赖安装（`implicit_install`）
+### 隐式安装
 
 `implicit_install` 默认为 `false`。
 
-- 为 `false` 时：创建计划预检发现目标系统镜像未安装，直接返回 `package_not_found`，并在 `Error.reasons` 中附带指向 `packages_install` 的 `LibraryOperation` 补救建议。
-- 为 `true` 时：创建计划预检先确认有可用的包管理工具（`android_cli` 或 `sdkmanager`）并按 `license_acceptance` 检查 SDK 许可状态；进入 `create` 步骤后，先复用包安装链路下载并解压缺失的系统镜像（实时转发 `Event::Log` 与 `Event::Progress`），确认镜像在磁盘就绪后再调用 `avdmanager` 或 Android CLI 创建设备，并在操作结束时自动刷新缓存的 SDK 包快照。若后续步骤失败触发回滚，新创建的 AVD 会被清除，已安装入 SDK 的系统镜像保留并发出 `Event::Warning`。
+为 `false` 时，创建计划发现系统镜像未安装，直接返回 `package_not_found`。`Error.reasons` 里带一条指向 `packages_install` 的 `LibraryOperation` 补救。
 
-它与 `explicit_install` 相互独立：禁止“创建时顺便安装”不等于禁止调用方显式调用 `install`；反之，关闭 `explicit_install` 但开启 `implicit_install` 时，创建计划仍可按策略补齐镜像。
+为 `true` 时，预检先确认有 `android_cli` 或 `sdkmanager`，并按 `license_acceptance` 看许可。`create` 步骤里先下载并解压缺失的系统镜像，再创建设备。进度通过 `Event::Log` 和 `Event::Progress` 送出。结束时刷新缓存里的已安装包。后面的步骤若失败并回滚，库清掉这次创建的 AVD。已经装进 SDK 的系统镜像保留，并发出 `Event::Warning`。
 
-### 显式包管理（`explicit_install`）
+它和 `explicit_install` 互不代替。关掉「创建时顺便安装」，你仍可以调用 `install`。关掉 `explicit_install`、打开 `implicit_install` 时，创建计划仍可补镜像。
 
-`explicit_install` 默认为 `true`，控制调用方能否直接发起 `install`、`remove` 或 `update`。
+### 显式包管理
 
-设为 `false` 时，`packages_install`、`packages_remove` 和 `packages_update` 在能力矩阵中变为 `unavailable`（原因码 `capability_unavailable`，附带启用 `policy.explicit_install` 的 `Manual` 补救建议），只读的 `list_installed` 与 `list_available` 不受影响。
+`explicit_install` 默认为 `true`。它控制能不能直接调用 `install`、`remove` 和 `update`。
 
-### 许可协议接受（`license_acceptance`）
+设为 `false` 时，`packages_install`、`packages_remove` 和 `packages_update` 变为 `unavailable`。原因码是 `capability_unavailable`。补救是一条 `Manual`，说明要打开 `policy.explicit_install`。`list_installed` 和 `list_available` 不受影响。
 
-`license_acceptance` 默认为 `never`，可选 `allow`。已接受状态通过 `<sdk>/licenses/android-sdk-license` 中是否包含标准 SHA-1 哈希（`24333f8a63b6825ea9c5514f83c2829b004d1fee`）判断：
+### 许可
 
-- `never`：`install`、`update` 以及触发隐式安装的 `create_device` 在启动工具前预检许可文件；缺失、不可读或哈希不匹配时直接返回 `precondition_failed`，并在 `Error.reasons` 中给出写入许可哈希或开启 `allow` 的补救命令，不启动底层下载进程。
-- `allow`：在持有 SDK 包目录锁后，若标准哈希尚未存在，库以同目录临时文件写入、`sync_all` 后原子重命名的方式将标准哈希写入 `<sdk>/licenses/android-sdk-license`，再启动工具。
+`license_acceptance` 默认为 `never`，也可以是 `allow`。已接受的判断只看 `<sdk>/licenses/android-sdk-license` 是否包含标准 SHA-1：`24333f8a63b6825ea9c5514f83c2829b004d1fee`。
 
-### AVD 文件操作（`file_operations`）
+`never`：`install`、`update`，以及会隐式安装的创建，在启动工具前检查许可文件。文件缺失、不可读或哈希不符时，返回 `precondition_failed`。补救说明怎么写入哈希，或怎么改成 `allow`。库不会启动下载。
 
-`file_operations` 默认为 `true`，控制库是否可以直接改写 AVD 索引、配置与快照目录。
+`allow`：标准哈希还不在文件里时，库先把它写入 `<sdk>/licenses/android-sdk-license`，再启动工具。写入用同目录临时文件，`sync_all` 之后原子改名。
+
+### 文件操作
+
+`file_operations` 默认为 `true`。它控制库能不能改写 AVD 索引、配置和快照目录。
 
 设为 `false` 时：
 
-- 依赖文件改写的计划能力（`devices_plan_create`、`devices_plan_create_custom_hardware`、`devices_plan_edit`、`devices_plan_move`、`devices_plan_duplicate`）以及 `recover_incomplete_plans` 变为 `unavailable`（原因码 `capability_unavailable`）。
-- `snapshots_delete` 的 `avd_files` 离线备选路由不再可用；若 `adb` 可用，能力仍可通过 `adb_emu_snapshot` 对在线实例执行删除，但对离线设备调用 `delete_snapshot` 会返回 `precondition_failed`。
-- 只读文件查询（`devices_list`、`devices_get`、`snapshots_list`）不受影响。
+- `devices_plan_create`、`devices_plan_create_custom_hardware`、`devices_plan_edit`、`devices_plan_move`、`devices_plan_duplicate` 变为 `unavailable`。
+- `recover_incomplete_plans` 同样不可用。原因码是 `capability_unavailable`。
+- `snapshots_delete` 不再使用离线的文件实现。`adb` 可用时，仍可对已启动的实例在线删除。对未启动的设备调用 `delete_snapshot` 会返回 `precondition_failed`。
+- `devices_list`、`devices_get`、`snapshots_list` 这些只读查询不受影响。
 
-### Android CLI 指标策略（`android_cli_metrics`）
+### 指标
 
-`android_cli_metrics` 默认为 `inherit`（调用时不附加 `--no-metrics`）。设为 `no_metrics` 时，环境探测（`--version`、`info sdk`）与所有领域 Android CLI 调用都会自动注入 `--no-metrics`。
+`android_cli_metrics` 默认为 `inherit`。这时不附加 `--no-metrics`。设为 `no_metrics` 时，环境探测和之后的 `android` 命令都会带上 `--no-metrics`。
 
-## 工具偏好（`tool_preference`）
+## 工具偏好
 
-`KitConfig.tool_preference` 描述当同一能力存在多个候选实现时优先选用哪一个（例如 `devices_profiles`、`devices_plan_create`、`devices_delete` 在 `avdmanager` 与 `android_cli` 之间选择，`packages_*` 在 `android_cli` 与 `sdkmanager` 之间选择，`runtime_stop` 在 `adb_emu_kill` 与 `android_cli` 之间选择，`snapshots_delete` 在 `adb_emu_snapshot` 与 `avd_files` 之间选择）。它不会放宽 `Policy` 权限，因此单独放在 `Policy` 之外。
+`tool_preference` 只影响同一能力有多个实现时的顺序。例如机型、创建和删除在 `avdmanager` 与 `android_cli` 之间选择。包操作在 `android_cli` 与 `sdkmanager` 之间选择。停止在 `adb_emu_kill` 与 `android_cli` 之间选择。快照删除在 `adb_emu_snapshot` 与 `avd_files` 之间选择。
 
-路由器按 `tool_preference.entries` 中首次出现的顺序将匹配的候选排到前面，未提及的候选保持原有相对顺序作为回退。
+它不放宽 `Policy`。表里第一次出现的名字排在前面。没写到的候选保持原来的相对顺序，当作回退。
 
-## 超时（`timeouts`）与事务备份目录（`backup_dir`）
+## 超时和备份
 
-`Timeouts` 支持按类别覆盖预设超时（单位均为秒，缺省使用内置预设值）：
+### 超时
 
-| 字段 | 默认值 | 作用范围 |
+`Timeouts` 的单位是秒。空着就用下表的预设。
+
+| 字段 | 不填时 | 管什么 |
 | --- | --- | --- |
-| `command_seconds` | CLI 30s / `adb` 查询 5s | 环境探测、预设机型、`sdk list`、计划中的短工具命令以及运行时与快照中的 `adb` 探针 |
-| `boot_seconds` | 300s | 启动等待就绪与 `boot_status` 判定 `stuck` 的总开机窗口（若小于发现或 `adb` 连接预设窗口，自动同步收敛） |
-| `stop_seconds` | 10s | 优雅停止等待退出的时限（超时后升级到 `SIGTERM` / `SIGKILL`） |
-| `snapshot_seconds` | 300s | `adb emu avd snapshot save\|load\|del` 命令超时 |
-| `package_seconds` | 1800s | `android sdk` 或 `sdkmanager` 安装、更新、卸载流式操作超时 |
+| `command_seconds` | 普通命令 30 秒，adb 查询 5 秒 | 环境探测、短命令，以及运行时和快照里的 adb 查询。填了以后，这两类都用这个秒数。 |
+| `boot_seconds` | 300 秒 | 等待开机，以及 `boot_status` 判定 `stuck` 的窗口。小于 15 秒或 60 秒时，发现和 adb 连接的等待也会缩短到这个值。 |
+| `stop_seconds` | 10 秒 | 先等待进程自己退出。超时后再发 `SIGTERM` 和 `SIGKILL`。 |
+| `snapshot_seconds` | 300 秒 | `adb emu avd snapshot` 的保存、加载和在线删除。 |
+| `package_seconds` | 1800 秒 | `android sdk` 或 `sdkmanager` 的安装、更新和删除。 |
 
-`backup_dir` 覆盖创建、编辑、迁移计划在修改文件前存放原始文件备份的根目录（默认为 `<data_root>/backups`），每个操作使用独立的 `<backup_dir>/<operation_id>` 子目录。持久计划日志（`IncompletePlan`）会一并记录该操作实际使用的 `backup_root`，因此即使后续进程使用不同配置调用 `recover_incomplete_plans()`，也能准确还原并清理崩溃前的备份目录。
+### 备份目录
 
-## 不能关闭的安全规则
+`backup_dir` 是创建、编辑、迁移在改文件之前存放原文件的根目录。默认是 `<data_root>/backups`。每个操作使用 `<backup_dir>/<operation_id>`。未完成计划日志会记下这次实际用的 `backup_root`。所以后来用另一份配置调用 `recover_incomplete_plans()`，仍能找到并清掉崩溃前的备份。
 
-以下行为是 avdkit 的执行契约，不属于可配置策略：
+## 不能关掉的行为
 
-- Android CLI 与 `sdkmanager` 领域调用始终显式传入 `--sdk=<path>` / `--sdk_root=<path>`，避免 `~/.androidrc` 或脚本位置改变目标 SDK
-- 许可状态只根据 SDK 许可哈希文件判断，不解析随版本变化的交互提示
-- 不删除或改写用户全局文件（如 `~/.emulator_console_auth_token`）来绕过认证
-- 不把底层工具的退出码直接暴露为公共成功语义
-- 取消和超时始终清理本次调用拥有的整个进程组
+下面这些不是策略开关：
+
+- 管理这份 SDK 的 `android` 命令带 `--sdk=<选中的根目录>`。`sdkmanager` 带 `--sdk_root=<选中的根目录>`。这样 `~/.androidrc` 或脚本位置不会把命令带到另一份 SDK。
+- 许可只看许可文件里的哈希，不看会随版本变化的交互提示。
+- 不改用户全局文件来绕过认证，例如 `~/.emulator_console_auth_token`。
+- 不把官方工具的退出码直接当成成功。退出码为 0 仍可能失败。
+- 取消和超时会停掉这次调用创建的整个进程组。
