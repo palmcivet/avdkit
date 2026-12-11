@@ -11,8 +11,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "AvdkitFFI",
-            url: "https://github.com/palmcivet/avdkit/releases/download/0.0.2/AvdkitFFI.xcframework.zip",
-            checksum: "31366989e1c404b798bbd657301d65c2e5050af2e8c903a1b734f0f2c5a0e5b5"
+            url: "https://github.com/palmcivet/avdkit/releases/download/0.0.3/AvdkitFFI.xcframework.zip",
+            checksum: "67d1a164884e61ac2bfc2caf88efa182f79c626a31aa53f14798a65d74e6b759"
         ),
         .target(
             name: "Avdkit",
